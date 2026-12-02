@@ -1421,6 +1421,43 @@ impl SurfaceCanvas {
         }
     }
 
+    /// 绘制历史会话图标（时钟 + 回退箭头）
+    pub fn draw_history_icon(&mut self, x: i32, y: i32, color: u32) {
+        self.stroke_circle(x + 8, y + 9, 5.5, 1.45, color);
+        self.draw_line_aa(
+            (x + 8) as f32,
+            (y + 9) as f32,
+            (x + 8) as f32,
+            (y + 6) as f32,
+            1.35,
+            color,
+        );
+        self.draw_line_aa(
+            (x + 8) as f32,
+            (y + 9) as f32,
+            (x + 11) as f32,
+            y as f32 + 10.5,
+            1.35,
+            color,
+        );
+        self.draw_line_aa(
+            (x + 2) as f32,
+            (y + 5) as f32,
+            (x + 5) as f32,
+            (y + 2) as f32,
+            1.35,
+            color,
+        );
+        self.draw_line_aa(
+            (x + 2) as f32,
+            (y + 5) as f32,
+            (x + 2) as f32,
+            (y + 8) as f32,
+            1.35,
+            color,
+        );
+    }
+
     /// 绘制 IDEA 风格放大镜搜索图标
     pub fn draw_search_icon(&mut self, x: i32, y: i32, color: u32) {
         self.stroke_circle(x + 6, y + 6, 4.8, 1.5, color);

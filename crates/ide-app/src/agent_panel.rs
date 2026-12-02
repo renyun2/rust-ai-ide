@@ -1528,13 +1528,7 @@ impl IdeApplicationState {
         let sess_bar_h = 26;
         let sess_strip = Rect::new(rect.x + 8, sess_bar_y, rect.w - 16, sess_bar_h);
 
-        let list_label = if self.agent_sessions_popup_open {
-            self.tr("隐藏列表", "Hide list")
-        } else {
-            self.tr("显示列表", "Show list")
-        };
-        let (list_tw, _) = canvas.measure_text(list_label, FontStyle::ChatMetaBold);
-        let all_btn_w = (list_tw + 18).clamp(78, 140);
+        let all_btn_w = 22;
         let new_label = self.tr("+ 新会话", "+ New").to_string();
         let (new_tw, _) = canvas.measure_text(&new_label, FontStyle::ChatMetaBold);
         let new_btn_w = (new_tw + 16).clamp(72, 148);
@@ -1588,22 +1582,23 @@ impl IdeApplicationState {
             all_btn,
             5,
             if list_open {
-                blend_rgb(panel_surface, t.accent_blue, 0.18)
+                blend_rgb(panel_surface, t.accent_blue, 0.22)
             } else if all_hov {
                 pill_hover_bg
             } else {
                 blend_rgb(panel_surface, t.text_primary, 0.05)
             },
         );
-        canvas.draw_text_centered(
-            all_btn,
-            list_label,
-            if list_open || all_hov {
+        canvas.draw_history_icon(
+            all_btn.x + 3,
+            all_btn.y + 3,
+            if list_open {
+                t.accent_blue
+            } else if all_hov {
                 t.text_primary
             } else {
                 t.text_secondary
             },
-            FontStyle::ChatMetaBold,
         );
         self.hit_regions
             .push((all_btn, HitAction::ToggleAgentSessionsPopup));
@@ -4597,7 +4592,7 @@ impl IdeApplicationState {
         }
     }
 
-    pub(crate) fn render_agent_sessions_popup(&mut self, canvas: &mut SurfaceCanvas) {
+    pub(crate) fn render_agent_history_pane(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
         let zh = self.ui_lang == UiLanguage::ZhCn;
@@ -4606,11 +4601,43 @@ impl IdeApplicationState {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let offset = local_utc_offset_secs();
+        let query = self
+            .agent_history_search_input
+            .as_str()
+            .trim()
+            .to_lowercase();
+        let active_for_filter = self.agent_hub.active_session_idx;
+        let active_blob = if query.is_empty() {
+            String::new()
+        } else {
+            self.agent_hub
+                .messages
+                .iter()
+                .map(|message| message.content.to_lowercase())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let stamps: Vec<(usize, u64)> = self
             .agent_hub
             .sessions
             .iter()
             .enumerate()
+            .filter(|(idx, session)| {
+                if query.is_empty() {
+                    return true;
+                }
+                if session.title.to_lowercase().contains(&query) {
+                    return true;
+                }
+                if *idx == active_for_filter {
+                    active_blob.contains(&query)
+                } else {
+                    session
+                        .messages
+                        .iter()
+                        .any(|message| message.content.to_lowercase().contains(&query))
+                }
+            })
             .map(|(idx, session)| (idx, session.last_user_sent_ms))
             .collect();
         let logical = build_session_list_rows(
@@ -4675,42 +4702,109 @@ impl IdeApplicationState {
             .collect();
 
         let row_h = 28;
-        let header_h = 34;
-        let pw = 328.min((self.right_pane_rect.w - 16).max(240));
-        let px = self.right_pane_rect.x + self.right_pane_rect.w - pw - 8;
-        let py = self.right_pane_rect.y + 66;
-        let max_body = (self.right_pane_rect.y + self.right_pane_rect.h - py - header_h - 16)
-            .max(row_h * 4);
-        let max_visible = (max_body / row_h).clamp(4, 16) as usize;
-        let total_rows = prepared.len().max(1);
+        let header_h = 74;
+        let px = rect.x;
+        let py = rect.y;
+        let pw = rect.w;
+        let panel_surface = if t.kind == ThemeKind::IslandsLight {
+            t.panel_bg
+        } else {
+            blend_rgb(t.editor_bg, t.panel_bg, 0.25)
+        };
+        let list_top = py + header_h;
+        let list_h = (rect.h - header_h - 8).max(row_h);
+        let max_visible = (list_h / row_h).max(1) as usize;
+        let total_rows = prepared.len();
         let visible = total_rows.min(max_visible);
         let max_scroll = total_rows.saturating_sub(visible);
         if self.agent_sessions_list_scroll > max_scroll {
             self.agent_sessions_list_scroll = max_scroll;
         }
-        self.agent_sessions_list_max_visible = visible;
+        self.agent_sessions_list_max_visible = visible.max(1);
         self.agent_sessions_list_total_rows = total_rows;
-        let body_h = visible as i32 * row_h;
-        let ph = header_h + body_h + 8;
-        let box_rect = Rect::new(px, py, pw, ph);
-        self.active_overlay_rects.push(box_rect);
-        self.agent_sessions_list_rect = box_rect;
+        let body_h = list_h;
+        self.agent_sessions_list_rect = rect;
 
-        canvas.fill_rounded_shadow(box_rect, 8);
-        canvas.stroke_rounded_rect(box_rect, 8, t.accent_blue, t.popup_bg);
+        canvas.stroke_rounded_rect(rect, 8, t.border_color, panel_surface);
         let title = if zh {
-            format!("全部对话 · {total_sessions}")
+            format!("历史会话 · {total_sessions}")
         } else {
-            format!("All chats · {total_sessions}")
+            format!("History · {total_sessions}")
         };
-        canvas.draw_text_styled(
-            px + 12,
-            py + 9,
+        canvas.draw_text_ellipsis(
+            px + 14,
+            py + 12,
             &title,
+            t.text_primary,
+            pw - 52,
+            FontStyle::UiBold,
+        );
+        let new_btn = Rect::new(px + pw - 34, py + 8, 22, 22);
+        let new_hov = new_btn.contains(hx, hy);
+        if new_hov {
+            canvas.fill_rounded_rect(new_btn, 5, blend_rgb(panel_surface, t.accent_blue, 0.2));
+        }
+        canvas.draw_plus_icon(
+            new_btn.x + 5,
+            new_btn.y + 4,
+            if new_hov { t.accent_blue } else { t.text_primary },
+        );
+        self.hit_regions.push((new_btn, HitAction::NewAgentSession));
+
+        let search_box = Rect::new(px + 10, py + 38, pw - 20, 26);
+        self.agent_history_search_rect = search_box;
+        let search_focused = self.focus == FocusTarget::AgentHistorySearch;
+        canvas.stroke_rounded_rect(
+            search_box,
+            6,
+            if search_focused {
+                t.accent_blue
+            } else {
+                t.border_color
+            },
+            t.window_bg,
+        );
+        canvas.draw_search_icon(
+            search_box.x + 6,
+            search_box.y + 6,
+            if search_focused {
+                t.accent_blue
+            } else {
+                t.text_muted
+            },
+        );
+        let search_inner = Rect::new(
+            search_box.x + 22,
+            search_box.y,
+            (search_box.w - 44).max(40),
+            search_box.h,
+        );
+        let search_ph = self.tr("搜索历史会话", "Search history");
+        let ime = self.agent_history_search_input.render_singleline(
+            canvas,
+            search_inner,
+            0,
+            search_box.y + 5,
+            search_ph,
+            search_focused,
+            self.caret_visible,
+            t.text_primary,
             t.text_muted,
-            pw - 24,
+            t.editor_selection_bg,
+            t.accent_blue,
             FontStyle::UiSmall,
         );
+        if search_focused {
+            self.ime_spot = ime;
+        }
+        self.hit_regions
+            .push((search_box, HitAction::FocusAgentHistorySearch));
+        if !self.agent_history_search_input.is_empty() {
+            let clear_btn = Rect::new(search_box.x + search_box.w - 18, search_box.y + 5, 14, 16);
+            canvas.draw_text_centered(clear_btn, "×", t.text_muted, FontStyle::UiSmall);
+            self.hit_regions
+                .push((clear_btn, HitAction::ClearAgentHistorySearch));
+        }
 
         let scroll = self.agent_sessions_list_scroll;
         let show_bar = total_rows > visible;
@@ -4822,7 +4916,20 @@ impl IdeApplicationState {
             ry += row_h;
         }
 
-        let track = Rect::new(px + pw - 10, py + header_h, 6, body_h);
+        if prepared.is_empty() {
+            canvas.draw_text_centered(
+                Rect::new(px + 12, list_top, pw - 24, list_h.min(80)),
+                if query.is_empty() {
+                    self.tr("还没有历史会话", "No history yet")
+                } else {
+                    self.tr("没有匹配的会话", "No matching chats")
+                },
+                t.text_muted,
+                FontStyle::UiSmall,
+            );
+        }
+
+        let track = Rect::new(px + pw - 10, list_top, 6, body_h);
         self.agent_sessions_list_scroll_info = ScrollTrackInfo {
             track,
             visible,

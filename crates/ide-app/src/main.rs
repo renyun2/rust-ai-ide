@@ -4201,6 +4201,7 @@ fn dispatch_keyboard_pressed(
                             FocusTarget::GitLogSearchInput => {
                                 app_state.git_log_scroll = 0;
                             }
+                            FocusTarget::AgentHistorySearch => {}
                             FocusTarget::AiConfigModal(_) => {
                                 app_state.save_ai_config_modal();
                             }

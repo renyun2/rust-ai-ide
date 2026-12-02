@@ -983,6 +983,8 @@ pub enum HitAction {
     CloseAgentSession(usize),
     DeleteAgentSession(usize),
     ToggleAgentSessionsPopup,
+    FocusAgentHistorySearch,
+    ClearAgentHistorySearch,
     ToggleAgentOlderSessionsGroup,
     UndoQueuedAgentPrompt(String),
     EditQueuedAgentPrompt(String),
@@ -1145,6 +1147,7 @@ pub enum FocusTarget {
     RecentProjectsModal,
     EditMessageRewindModal,
     ImagePreviewModal,
+    AgentHistorySearch,
 }
 
 #[derive(Debug, Clone)]
@@ -1295,6 +1298,8 @@ pub struct IdeApplicationState {
     pub agent_sessions_list_total_rows: usize,
     pub agent_sessions_list_rect: Rect,
     pub agent_sessions_list_scroll_info: ScrollTrackInfo,
+    pub agent_history_search_input: TextInputField,
+    pub agent_history_search_rect: Rect,
     pub agent_changed_files_expanded: bool,
     pub agent_mode: AgentWorkbenchMode,
     pub agent_provider_pill_rect: Rect,
@@ -2148,6 +2153,8 @@ impl IdeApplicationState {
             agent_sessions_list_total_rows: 0,
             agent_sessions_list_rect: Rect::new(0, 0, 0, 0),
             agent_sessions_list_scroll_info: ScrollTrackInfo::default(),
+            agent_history_search_input: TextInputField::single_line(),
+            agent_history_search_rect: Rect::new(0, 0, 0, 0),
             agent_changed_files_expanded: false,
             agent_mode: agent_hub.normalize_mode_for_active(AgentWorkbenchMode::Agent),
             agent_provider_pill_rect: Rect::new(0, 0, 0, 0),
@@ -6909,7 +6916,6 @@ impl IdeApplicationState {
         self.close_agent_model_popup();
         self.agent_provider_popup_open = false;
         self.agent_mode_popup_open = false;
-        self.agent_sessions_popup_open = false;
         self.node_env = detect_node_and_npm();
         self.agent_hub.refresh_local_cli_agents();
         self.ai_cfg_model.set_text(&self.agent_hub.active_model());
@@ -6947,7 +6953,6 @@ impl IdeApplicationState {
         self.agent_model_popup_open = true;
         self.agent_provider_popup_open = false;
         self.agent_mode_popup_open = false;
-        self.agent_sessions_popup_open = false;
         self.agent_model_query_input.clear();
         let active = self.agent_hub.active_model();
         let items = self.agent_model_popup_items();
@@ -7435,6 +7440,7 @@ impl IdeApplicationState {
                 | FocusTarget::TerminalInput
                 | FocusTarget::GitCommitInput
                 | FocusTarget::GitLogSearchInput
+                | FocusTarget::AgentHistorySearch
                 | FocusTarget::CtrlKPrompt
                 | FocusTarget::EditorFindInput
                 | FocusTarget::EditorReplaceInput
@@ -7594,13 +7600,14 @@ impl IdeApplicationState {
                 return Some(DragSplitter::LeftPanel);
             }
         }
+        let history_w = self.agent_history_pane_width(win_w);
         if self.pane_is_open(self.dock_right) && y > top_bar_h && y < upper_bottom {
-            let split_x = win_w - stripe_w - self.right_panel_width;
+            let split_x = win_w - stripe_w - history_w - self.right_panel_width;
             if (x - split_x).abs() <= 8 {
                 return Some(DragSplitter::RightPanel);
             }
         }
-        if self.pane_is_open(self.dock_bottom) && x > stripe_w && x < win_w - stripe_w {
+        if self.pane_is_open(self.dock_bottom) && x > stripe_w && x < win_w - stripe_w - history_w {
             if (y - upper_bottom).abs() <= 8 {
                 return Some(DragSplitter::BottomPanel);
             }
@@ -7801,7 +7808,8 @@ impl IdeApplicationState {
                 | HitAction::FocusAgentChatStream
                 | HitAction::FocusCtrlKPrompt
                 | HitAction::FocusGitCommitMessageInput
-                | HitAction::FocusGitLogSearchInput => IdeCursorKind::Text,
+                | HitAction::FocusGitLogSearchInput
+                | HitAction::FocusAgentHistorySearch => IdeCursorKind::Text,
                 _ => IdeCursorKind::Pointer,
             };
         }
@@ -8358,6 +8366,7 @@ impl IdeApplicationState {
             FocusTarget::AgentModelSearch => Some(&self.agent_model_query_input),
             FocusTarget::GitCommitInput => Some(&self.git_commit_input),
             FocusTarget::GitLogSearchInput => Some(&self.git_log_search_input),
+            FocusTarget::AgentHistorySearch => Some(&self.agent_history_search_input),
             FocusTarget::SearchEverywhereModal | FocusTarget::FindInFilesModal => {
                 Some(&self.search_query_input)
             }
@@ -8402,6 +8411,7 @@ impl IdeApplicationState {
             FocusTarget::AgentModelSearch => Some(&mut self.agent_model_query_input),
             FocusTarget::GitCommitInput => Some(&mut self.git_commit_input),
             FocusTarget::GitLogSearchInput => Some(&mut self.git_log_search_input),
+            FocusTarget::AgentHistorySearch => Some(&mut self.agent_history_search_input),
             FocusTarget::SearchEverywhereModal | FocusTarget::FindInFilesModal => {
                 Some(&mut self.search_query_input)
             }
@@ -8463,6 +8473,9 @@ impl IdeApplicationState {
             }
             FocusTarget::GitLogSearchInput => {
                 self.git_log_scroll = 0;
+            }
+            FocusTarget::AgentHistorySearch => {
+                self.agent_sessions_list_scroll = 0;
             }
             FocusTarget::EditorFindInput => {
                 self.editor_find_match_idx = 0;
@@ -8933,6 +8946,18 @@ impl IdeApplicationState {
                 self.touch_caret_activity();
                 return true;
             }
+            FocusTarget::AgentHistorySearch => {
+                let start_x = self.agent_history_search_rect.x + 22;
+                let idx = self.agent_history_search_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    start_x,
+                    FontStyle::UiSmall,
+                );
+                self.agent_history_search_input.set_cursor_at(idx, true);
+                self.touch_caret_activity();
+                return true;
+            }
             FocusTarget::SearchEverywhereModal | FocusTarget::FindInFilesModal => {
                 let idx = self.search_query_input.hit_test_singleline(
                     canvas,
@@ -9137,6 +9162,17 @@ impl IdeApplicationState {
                 self.touch_caret_activity();
                 true
             }
+            FocusTarget::AgentHistorySearch if self.agent_history_search_rect.contains(x, y) => {
+                let idx = self.agent_history_search_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.agent_history_search_rect.x + 22,
+                    FontStyle::UiSmall,
+                );
+                self.agent_history_search_input.select_word_at(idx);
+                self.touch_caret_activity();
+                true
+            }
             FocusTarget::AiConfigModal(fi)
                 if fi < 3 && self.ai_cfg_field_rects[fi].contains(x, y) =>
             {
@@ -9274,6 +9310,7 @@ impl IdeApplicationState {
             | FocusTarget::EditorReplaceInput
             | FocusTarget::GitCommitInput
             | FocusTarget::GitLogSearchInput
+            | FocusTarget::AgentHistorySearch
             | FocusTarget::SearchEverywhereModal
             | FocusTarget::FindInFilesModal
             | FocusTarget::NewFileModal
@@ -10001,7 +10038,8 @@ impl IdeApplicationState {
             }
             DragSplitter::RightPanel => {
                 let (min, max) = self.span_limits_for_drag(DockEdge::Right, win_w, win_h);
-                let next = (win_w - stripe_w - x).clamp(min, max);
+                let history_w = self.agent_history_pane_width(win_w);
+                let next = (win_w - stripe_w - history_w - x).clamp(min, max);
                 if next == self.right_panel_width {
                     return false;
                 }
@@ -10017,6 +10055,16 @@ impl IdeApplicationState {
             }
         }
         true
+    }
+
+    /// 历史会话栏贴在整个窗口右侧工具条内侧。关闭时不占宽度。
+    pub(crate) fn agent_history_pane_width(&self, win_w: i32) -> i32 {
+        if !self.agent_sessions_popup_open {
+            return 0;
+        }
+        let min_rest = 42 + 42 + 180;
+        let max_w = (win_w - min_rest).max(0);
+        280.min(max_w)
     }
 
     fn pane_is_open(&self, pane: DockPane) -> bool {
@@ -10083,8 +10131,9 @@ impl IdeApplicationState {
                 } else {
                     0
                 };
+                let history = self.agent_history_pane_width(win_w);
                 let min = 48;
-                let max = (win_w - stripe - right - min_editor_w).max(min);
+                let max = (win_w - stripe - right - history - min_editor_w).max(min);
                 (min, max)
             }
             DockEdge::Right => {
@@ -10093,8 +10142,9 @@ impl IdeApplicationState {
                 } else {
                     0
                 };
+                let history = self.agent_history_pane_width(win_w);
                 let min = 64;
-                let max = (win_w - stripe - left - min_editor_w).max(min);
+                let max = (win_w - stripe - left - history - min_editor_w).max(min);
                 (min, max)
             }
             DockEdge::Bottom => {
@@ -10318,7 +10368,6 @@ impl IdeApplicationState {
             self.agent_provider_popup_open = false;
             self.close_agent_model_popup();
             self.agent_mode_popup_open = false;
-            self.agent_sessions_popup_open = false;
             self.run_config_popup_open = false;
             self.run_config_popup_scroll = 0;
             self.mobile_popup_open = false;
@@ -10365,15 +10414,6 @@ impl IdeApplicationState {
         match &act {
             HitAction::ToggleAgentModePopup | HitAction::SelectAgentMode(_) => {}
             _ => self.agent_mode_popup_open = false,
-        }
-        match &act {
-            HitAction::ToggleAgentSessionsPopup
-            | HitAction::CloseAgentSession(_)
-            | HitAction::SelectAgentSession(_)
-            | HitAction::DeleteAgentSession(_)
-            | HitAction::ToggleAgentOlderSessionsGroup
-            | HitAction::NewAgentSession => {}
-            _ => self.agent_sessions_popup_open = false,
         }
         match &act {
             HitAction::ToggleRunConfigPopup
@@ -10907,6 +10947,25 @@ impl IdeApplicationState {
                 self.mouse_drag_target = Some(FocusTarget::GitLogSearchInput);
                 self.touch_caret_activity();
             }
+            HitAction::FocusAgentHistorySearch => {
+                self.focus = FocusTarget::AgentHistorySearch;
+                let start_x = self.agent_history_search_rect.x + 22;
+                let idx = self.agent_history_search_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    start_x,
+                    FontStyle::UiSmall,
+                );
+                self.agent_history_search_input.set_cursor_at(idx, shift);
+                self.mouse_drag_target = Some(FocusTarget::AgentHistorySearch);
+                self.touch_caret_activity();
+            }
+            HitAction::ClearAgentHistorySearch => {
+                self.agent_history_search_input.clear();
+                self.agent_sessions_list_scroll = 0;
+                self.focus = FocusTarget::AgentHistorySearch;
+                self.touch_caret_activity();
+            }
             HitAction::ClearGitLogSearch => {
                 self.git_log_search_input.clear();
                 self.git_log_scroll = 0;
@@ -11094,7 +11153,6 @@ impl IdeApplicationState {
                 if self.agent_provider_popup_open {
                     self.close_agent_model_popup();
                     self.agent_mode_popup_open = false;
-                    self.agent_sessions_popup_open = false;
                 }
             }
             HitAction::ToggleAgentModelPopup => {
@@ -11128,7 +11186,6 @@ impl IdeApplicationState {
                 if self.agent_mode_popup_open {
                     self.agent_provider_popup_open = false;
                     self.close_agent_model_popup();
-                    self.agent_sessions_popup_open = false;
                 }
             }
             HitAction::SelectAgentMode(mode) => {
@@ -12033,7 +12090,6 @@ impl IdeApplicationState {
                 self.git_branch_popup_open = false;
                 self.agent_provider_popup_open = false;
                 self.close_agent_model_popup();
-                self.agent_sessions_popup_open = false;
                 self.run_config_popup_open = false;
                 self.run_config_popup_scroll = 0;
                 self.project_popup_open = false;
@@ -12195,7 +12251,6 @@ impl IdeApplicationState {
         if !in_model_search {
             self.close_agent_model_popup();
         }
-        self.agent_sessions_popup_open = false;
         self.run_config_popup_open = false;
         self.run_config_popup_scroll = 0;
         self.project_popup_open = false;
@@ -12670,6 +12725,9 @@ impl IdeApplicationState {
             && self.git_log_search_rect.contains(x, y)
         {
             Some(FocusTarget::GitLogSearchInput)
+        } else if self.agent_sessions_popup_open && self.agent_history_search_rect.contains(x, y)
+        {
+            Some(FocusTarget::AgentHistorySearch)
         } else if matches!(self.focus, FocusTarget::AiConfigModal(_)) {
             (0..3)
                 .find(|&fi| self.ai_cfg_field_rects[fi].contains(x, y))
@@ -13539,6 +13597,10 @@ impl IdeApplicationState {
         self.editor_replace_input_rect = Rect::new(0, 0, 0, 0);
         self.agent_input_text_rect = Rect::new(0, 0, 0, 0);
         self.agent_model_search_rect = Rect::new(0, 0, 0, 0);
+        self.agent_history_search_rect = Rect::new(0, 0, 0, 0);
+        if !self.agent_sessions_popup_open && self.focus == FocusTarget::AgentHistorySearch {
+            self.focus = FocusTarget::AgentChatInput;
+        }
         self.ai_cfg_field_rects = [Rect::new(0, 0, 0, 0); 3];
         if !self.agent_model_popup_open {
             self.agent_model_popup_rect = Rect::new(0, 0, 0, 0);
@@ -13583,6 +13645,7 @@ impl IdeApplicationState {
         );
 
         self.clamp_dock_spans(w, h);
+        let history_w = self.agent_history_pane_width(w);
         let left_w = if self.pane_is_open(self.dock_left) {
             self.left_panel_width
         } else {
@@ -13625,10 +13688,20 @@ impl IdeApplicationState {
         };
         let right_island = if right_w > 8 {
             Rect::new(
-                w - right_stripe_w - right_w + 2,
+                w - right_stripe_w - history_w - right_w + 2,
                 body_y + 2,
                 (right_w - 4).max(8),
                 (upper_h - 4).max(8),
+            )
+        } else {
+            Rect::new(0, 0, 0, 0)
+        };
+        let history_island = if history_w > 8 {
+            Rect::new(
+                w - right_stripe_w - history_w + 2,
+                body_y + 2,
+                (history_w - 4).max(8),
+                (body_h - 4).max(8),
             )
         } else {
             Rect::new(0, 0, 0, 0)
@@ -13637,7 +13710,7 @@ impl IdeApplicationState {
             Rect::new(
                 left_stripe_w + 2,
                 body_y + upper_h + 2,
-                (w - left_stripe_w - right_stripe_w - 4).max(8),
+                (w - left_stripe_w - right_stripe_w - history_w - 4).max(8),
                 (bottom_h - 4).max(8),
             )
         } else {
@@ -13646,10 +13719,16 @@ impl IdeApplicationState {
         self.place_dock_pane(canvas, self.dock_left, left_island);
         self.place_dock_pane(canvas, self.dock_right, right_island);
         self.place_dock_pane(canvas, self.dock_bottom, bottom_island);
+        if history_island.w > 8 {
+            self.render_agent_history_pane(canvas, history_island);
+        } else {
+            self.agent_sessions_list_rect = Rect::new(0, 0, 0, 0);
+            self.agent_sessions_list_scroll_info = ScrollTrackInfo::default();
+        }
 
         // 7. 中央代码编辑器区域
         let editor_x = left_stripe_w + left_w + 2;
-        let editor_w = (w - left_stripe_w - right_stripe_w - left_w - right_w - 4).max(64);
+        let editor_w = (w - left_stripe_w - right_stripe_w - left_w - right_w - history_w - 4).max(64);
         let editor_rect = Rect::new(editor_x, body_y + 2, editor_w, (upper_h - 4).max(48));
         self.editor_pane_rect = editor_rect;
         self.render_center_editor(canvas, editor_rect);
@@ -13666,7 +13745,7 @@ impl IdeApplicationState {
                     canvas.fill_rect(Rect::new(sx, body_y + 4, 2, upper_h - 8), t.accent_blue);
                 }
                 DragSplitter::RightPanel => {
-                    let sx = w - right_stripe_w - right_w - 1;
+                    let sx = w - right_stripe_w - history_w - right_w - 1;
                     canvas.fill_rect(Rect::new(sx, body_y + 4, 2, upper_h - 8), t.accent_blue);
                 }
                 DragSplitter::BottomPanel => {
@@ -13691,7 +13770,7 @@ impl IdeApplicationState {
                         Rect::new(left_stripe_w + 2, body_y + 6, 4, (upper_h - 12).max(8))
                     }
                     DockEdge::Right => Rect::new(
-                        w - right_stripe_w - 6,
+                        w - right_stripe_w - history_w - 6,
                         body_y + 6,
                         4,
                         (upper_h - 12).max(8),
@@ -13781,12 +13860,6 @@ impl IdeApplicationState {
         }
         if self.agent_mode_popup_open && self.right_agent_open {
             self.render_agent_mode_popup(canvas);
-        }
-        if self.agent_sessions_popup_open && self.right_agent_open {
-            self.render_agent_sessions_popup(canvas);
-        } else {
-            self.agent_sessions_list_rect = Rect::new(0, 0, 0, 0);
-            self.agent_sessions_list_scroll_info = ScrollTrackInfo::default();
         }
         match self.focus {
             FocusTarget::SearchEverywhereModal => {
@@ -26343,7 +26416,7 @@ mod tests {
             .find(|(_, action)| matches!(action, HitAction::ToggleAgentSessionsPopup))
             .map(|(rect, _)| *rect)
             .expect("show-list button");
-        assert!(toggle.w >= 72);
+        assert!((18..=28).contains(&toggle.w));
         let strip = state.agent_session_tab_strip;
         assert!(!state.hit_regions.iter().any(|(rect, action)| {
             strip.contains(rect.x + 2, rect.y + 2)

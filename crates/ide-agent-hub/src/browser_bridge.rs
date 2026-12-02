@@ -488,6 +488,28 @@ function spawnChromeDevtoolsMcp(port, passthroughArgs) {
   });
 }
 
+function terminateMcpChild(child, sig = 'SIGTERM') {
+  if (!child || child.killed || child.exitCode !== null) {
+    return;
+  }
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      return;
+    } catch {
+      // fall back to child.kill below
+    }
+  }
+  try {
+    child.kill(sig);
+  } catch {
+    // ignore already-exited child
+  }
+}
+
 async function main() {
   const passthroughArgs = process.argv.slice(2);
   const rl = readline.createInterface({
@@ -495,16 +517,65 @@ async function main() {
     crlfDelay: Infinity,
   });
 
+  let stdinClosed = false;
+  let forceKilled = false;
+  let forceExitTimer = null;
+
+  const scheduleForceExit = (delayMs) => {
+    if (forceExitTimer) {
+      return;
+    }
+    forceExitTimer = setTimeout(() => {
+      void serverReadyPromise
+        .then(({ child }) => {
+          terminateMcpChild(child, 'SIGKILL');
+        })
+        .catch(() => {})
+        .finally(() => {
+          process.exit(0);
+        });
+    }, delayMs);
+    forceExitTimer.unref();
+  };
+
+  const handlePipeError = (stream, isStdout) => {
+    stream.on('error', (err) => {
+      if (err && (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED')) {
+        if (isStdout && !forceKilled) {
+          forceKilled = true;
+          scheduleForceExit(500);
+          void serverReadyPromise
+            .then(({ child }) => terminateMcpChild(child, 'SIGTERM'))
+            .catch(() => {});
+        }
+        return;
+      }
+      process.exit(0);
+    });
+  };
+  handlePipeError(process.stdout, true);
+  handlePipeError(process.stderr, false);
+
   const serverReadyPromise = (async () => {
     const port = await resolveDebugPort();
     const child = spawnChromeDevtoolsMcp(port, passthroughArgs);
     child.stdout.pipe(process.stdout);
     child.stderr.pipe(process.stderr);
     child.on('exit', (code) => {
+      if (forceExitTimer) {
+        clearTimeout(forceExitTimer);
+      }
       process.exit(code ?? 0);
     });
     child.on('error', (err) => {
-      process.stderr.write(`[chrome-devtools-persistent-mcp] spawn error: ${err.message}\n`);
+      if (forceExitTimer) {
+        clearTimeout(forceExitTimer);
+      }
+      try {
+        process.stderr.write(`[chrome-devtools-persistent-mcp] spawn error: ${err.message}\n`);
+      } catch {
+        // ignore broken stderr
+      }
       process.exit(1);
     });
     return { child, port };
@@ -513,42 +584,68 @@ async function main() {
   let queue = Promise.resolve();
 
   rl.on('line', (line) => {
+    if (forceKilled) {
+      return;
+    }
     queue = queue.then(async () => {
+      if (forceKilled) {
+        return;
+      }
       const { child, port } = await serverReadyPromise;
+      if (forceKilled) {
+        return;
+      }
       if (isToolCallMessage(line)) {
         try {
           await ensureChromeRunning(port);
         } catch (err) {
-          process.stderr.write(
-            `[chrome-devtools-persistent-mcp] failed to ensure Chrome is running: ${err?.message || err}\n`,
-          );
+          try {
+            process.stderr.write(
+              `[chrome-devtools-persistent-mcp] failed to ensure Chrome is running: ${err?.message || err}\n`,
+            );
+          } catch {
+            // ignore broken stderr
+          }
         }
       }
-      if (!child.stdin.destroyed && child.stdin.writable) {
+      if (!forceKilled && !child.stdin.destroyed && child.stdin.writable) {
         child.stdin.write(`${line}\n`);
       }
     });
   });
 
   const closeChildStdin = async () => {
+    if (stdinClosed) {
+      return;
+    }
+    stdinClosed = true;
     await queue;
+    if (forceKilled) {
+      return;
+    }
     const { child } = await serverReadyPromise;
     if (!child.stdin.destroyed) {
       child.stdin.end();
     }
+    scheduleForceExit(2500);
   };
 
   rl.on('close', () => {
     void closeChildStdin();
   });
+  process.stdin.on('end', () => {
+    void closeChildStdin();
+  });
 
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(sig, () => {
-      void serverReadyPromise.then(({ child }) => {
-        if (!child.killed) {
-          child.kill(sig);
-        }
-      });
+      forceKilled = true;
+      scheduleForceExit(1000);
+      void serverReadyPromise
+        .then(({ child }) => {
+          terminateMcpChild(child, sig);
+        })
+        .catch(() => {});
     });
   }
 }
@@ -877,5 +974,7 @@ mod tests {
         assert!(CHROME_DEVTOOLS_BRIDGE_SCRIPT.contains("`--remote-debugging-port=${port}`"));
         assert!(CHROME_DEVTOOLS_BRIDGE_SCRIPT.contains("'--browserUrl'"));
         assert!(CHROME_DEVTOOLS_BRIDGE_SCRIPT.contains("'--disable-background-timer-throttling'"));
+        assert!(CHROME_DEVTOOLS_BRIDGE_SCRIPT.contains("scheduleForceExit"));
+        assert!(CHROME_DEVTOOLS_BRIDGE_SCRIPT.contains("terminateMcpChild"));
     }
 }

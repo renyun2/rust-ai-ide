@@ -549,6 +549,9 @@ pub struct AgentSession {
     /// 最近一次用户发出消息的时间（Unix 毫秒）。会话条按此升序排列，最新的在最后。
     #[serde(default)]
     pub last_user_sent_ms: u64,
+    /// 是否已在顶部 Tab 栏关闭（关闭 Tab 后仍保留在全部对话列表中，除非用户手动删除）。
+    #[serde(default)]
+    pub tab_closed: bool,
     #[serde(default)]
     pub queued_prompts: Vec<QueuedAgentPrompt>,
     #[serde(default)]

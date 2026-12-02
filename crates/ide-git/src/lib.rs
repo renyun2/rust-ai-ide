@@ -170,6 +170,8 @@ enum GitWorkerCmd {
     },
     StageAll,
     UnstageAll,
+    StagePath(PathBuf),
+    UnstagePath(PathBuf),
     ToggleStageFile {
         file: PathBuf,
         currently_staged: bool,
@@ -1482,23 +1484,44 @@ fn ensure_git_identity(root: &Path) {
     }
 }
 
+fn rel_git_path(root: &Path, path: &Path) -> PathBuf {
+    let rel = if let Ok(r) = path.strip_prefix(root) {
+        r.to_path_buf()
+    } else if let (Ok(canon_root), Ok(canon_path)) =
+        (std::fs::canonicalize(root), std::fs::canonicalize(path))
+    {
+        canon_path
+            .strip_prefix(&canon_root)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if rel.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        rel
+    }
+}
+
 fn rollback_single_file(root: &Path, file: &Path) -> String {
+    let rel = rel_git_path(root, file);
     let _ = git_command(root)
         .args(["reset", "HEAD", "--"])
-        .arg(file)
+        .arg(&rel)
         .output();
     let out = git_command(root)
         .args(["checkout", "--"])
-        .arg(file)
+        .arg(&rel)
         .output();
     match out {
-        Ok(o) if o.status.success() => format!("Rolled back {}", file.display()),
+        Ok(o) if o.status.success() => format!("Rolled back {}", rel.display()),
         _ => {
             if file.is_file() {
                 let _ = std::fs::remove_file(file);
-                format!("Removed untracked file {}", file.display())
+                format!("Removed untracked file {}", rel.display())
             } else {
-                format!("Rolled back {}", file.display())
+                format!("Rolled back {}", rel.display())
             }
         }
     }
@@ -1615,6 +1638,62 @@ fn spawn_git_worker(
                         let _ = git_command(&root).args(["reset", "HEAD"]).output();
                         let snapshot = collect_snapshot(&root);
                         let msg = "Unstaged all changes.".to_string();
+                        notify(
+                            &event_tx,
+                            GitWorkerEvent::SnapshotUpdated {
+                                snapshot,
+                                notification: Some(msg.clone()),
+                                output: Some(msg),
+                                clear_commit_input: false,
+                            },
+                        );
+                    }
+                    GitWorkerCmd::StagePath(path) => {
+                        let rel = rel_git_path(&root, &path);
+                        let out = git_command(&root).args(["add", "--"]).arg(&rel).output();
+                        let snapshot = collect_snapshot(&root);
+                        let msg = match out {
+                            Ok(o) if o.status.success() => {
+                                format!("Git Add: staged {}", rel.display())
+                            }
+                            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                            Err(e) => format!("Git Add failed: {e}"),
+                        };
+                        notify(
+                            &event_tx,
+                            GitWorkerEvent::SnapshotUpdated {
+                                snapshot,
+                                notification: Some(msg.clone()),
+                                output: Some(msg),
+                                clear_commit_input: false,
+                            },
+                        );
+                    }
+                    GitWorkerCmd::UnstagePath(path) => {
+                        let rel = rel_git_path(&root, &path);
+                        let has_head = git_command(&root)
+                            .args(["rev-parse", "--verify", "HEAD"])
+                            .output()
+                            .is_ok_and(|o| o.status.success());
+                        let out = if has_head {
+                            git_command(&root)
+                                .args(["reset", "HEAD", "--"])
+                                .arg(&rel)
+                                .output()
+                        } else {
+                            git_command(&root)
+                                .args(["rm", "--cached", "-r", "-q", "--"])
+                                .arg(&rel)
+                                .output()
+                        };
+                        let snapshot = collect_snapshot(&root);
+                        let msg = match out {
+                            Ok(o) if o.status.success() => {
+                                format!("Git Unstage: unstaged {}", rel.display())
+                            }
+                            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                            Err(e) => format!("Git Unstage failed: {e}"),
+                        };
                         notify(
                             &event_tx,
                             GitWorkerEvent::SnapshotUpdated {
@@ -2349,23 +2428,21 @@ fn spawn_git_worker(
                         }
                     }
                     GitWorkerCmd::LoadFileHistory(path) => {
-                        let rel = path
-                            .strip_prefix(&root)
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
-                        let mut entries = if let Ok(output) = git_command(&root)
-                            .args([
-                                "log",
-                                "-n",
-                                "60",
-                                "--follow",
-                                "--date=short",
-                                "--pretty=format:%h|%H|%P|%an|%ae|%ad|%D|%s",
-                                "--",
-                                &rel,
-                            ])
-                            .output()
-                        {
+                        let rel_pb = rel_git_path(&root, &path);
+                        let rel = rel_pb.to_string_lossy().replace('\\', "/");
+                        let is_dir = path.is_dir();
+                        let mut cmd = git_command(&root);
+                        cmd.args(["log", "-n", "60"]);
+                        if !is_dir {
+                            cmd.arg("--follow");
+                        }
+                        cmd.args([
+                            "--date=short",
+                            "--pretty=format:%h|%H|%P|%an|%ae|%ad|%D|%s",
+                            "--",
+                            &rel,
+                        ]);
+                        let mut entries = if let Ok(output) = cmd.output() {
                             if output.status.success() {
                                 parse_git_log_lines(&String::from_utf8_lossy(&output.stdout))
                             } else {
@@ -2697,6 +2774,18 @@ impl GitEngine {
             f.staged = false;
         }
         let _ = self.cmd_tx.send(GitWorkerCmd::UnstageAll);
+    }
+
+    pub fn request_stage_path(&self, path: &Path) {
+        let _ = self
+            .cmd_tx
+            .send(GitWorkerCmd::StagePath(path.to_path_buf()));
+    }
+
+    pub fn request_unstage_path(&self, path: &Path) {
+        let _ = self
+            .cmd_tx
+            .send(GitWorkerCmd::UnstagePath(path.to_path_buf()));
     }
 
     /// 乐观更新选中状态并在后台执行 `git add` / `git reset`

@@ -370,6 +370,7 @@ impl AgentHub {
             is_busy: false,
             created_order: 1,
             last_user_sent_ms: unix_ms(),
+            tab_closed: false,
             queued_prompts: Vec::new(),
             cli_session_id: None,
             cli_session_mode: None,
@@ -476,6 +477,7 @@ impl AgentHub {
             is_busy: bool,
             created_order: usize,
             last_user_sent_ms: u64,
+            tab_closed: bool,
             queued_prompts: &'a [QueuedAgentPrompt],
             cli_session_id: &'a Option<String>,
             cli_session_mode: &'a Option<AgentWorkbenchMode>,
@@ -541,6 +543,7 @@ impl AgentHub {
                     is_busy: false,
                     created_order: s.created_order,
                     last_user_sent_ms: s.last_user_sent_ms,
+                    tab_closed: s.tab_closed,
                     queued_prompts: &s.queued_prompts,
                     cli_session_id: &s.cli_session_id,
                     cli_session_mode: &s.cli_session_mode,
@@ -602,6 +605,12 @@ impl AgentHub {
         self.sessions = hist.sessions;
         self.next_session_seq = hist.next_session_seq.max(self.sessions.len() + 1);
         self.active_session_idx = target_idx;
+        if self.sessions[target_idx].tab_closed {
+            self.sessions[target_idx].tab_closed = false;
+        }
+        if let Some(active) = self.sessions.get_mut(target_idx) {
+            active.tab_closed = false;
+        }
         // 与 sync_session_in 一致，使用 mem::take 转移所有权而非克隆，避免活跃会话双份常驻内存
         let (msgs, cks, prov, model, fast, effort) = {
             let s = &mut self.sessions[target_idx];
@@ -1092,6 +1101,7 @@ impl AgentHub {
             is_busy: false,
             created_order: seq,
             last_user_sent_ms: unix_ms(),
+            tab_closed: false,
             queued_prompts: Vec::new(),
             cli_session_id: None,
             cli_session_mode: None,
@@ -1161,13 +1171,133 @@ impl AgentHub {
     }
 
     pub fn switch_session(&mut self, target_idx: usize) -> bool {
-        if target_idx >= self.sessions.len() || target_idx == self.active_session_idx {
+        if target_idx >= self.sessions.len() {
+            return false;
+        }
+        if target_idx == self.active_session_idx {
+            if self.sessions[target_idx].tab_closed {
+                self.sessions[target_idx].tab_closed = false;
+                self.save_history();
+            }
             return false;
         }
         self.sync_active_session_out();
+        self.sessions[target_idx].tab_closed = false;
         self.sync_session_in(target_idx);
         self.save_history();
         true
+    }
+
+    fn session_has_user_content(
+        s: &AgentSession,
+        active_msgs: Option<&[AgentChatMessage]>,
+        active_ckpts: Option<&[WorkspaceCheckpoint]>,
+    ) -> bool {
+        let msgs = active_msgs.unwrap_or(&s.messages);
+        let ckpts = active_ckpts.unwrap_or(&s.checkpoints);
+        msgs.iter().any(|m| m.role != "system")
+            || !ckpts.is_empty()
+            || !s.attached_items.is_empty()
+            || !s.pasted_snippets.is_empty()
+            || !s.draft_prompt.trim().is_empty()
+            || s.custom_title
+            || s.cli_session_id.is_some()
+            || s.is_busy
+            || !s.queued_prompts.is_empty()
+            || !s.changed_files.is_empty()
+    }
+
+    /// 仅关闭顶部会话 Tab，会话仍保留在历史列表中（除非用户手动删除）。
+    pub fn close_session_tab(&mut self, idx: usize) -> bool {
+        if idx >= self.sessions.len() || self.sessions[idx].tab_closed {
+            return false;
+        }
+        let open_indices: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.tab_closed)
+            .map(|(i, _)| i)
+            .collect();
+        if open_indices.len() > 1 {
+            if idx == self.active_session_idx {
+                self.sync_active_session_out();
+                self.sessions[idx].tab_closed = true;
+                let next_open = open_indices
+                    .iter()
+                    .copied()
+                    .find(|&i| i > idx)
+                    .or_else(|| open_indices.iter().rev().copied().find(|&i| i < idx));
+                if let Some(next) = next_open {
+                    self.sync_session_in(next);
+                }
+            } else {
+                self.sessions[idx].tab_closed = true;
+            }
+            self.save_history();
+            return true;
+        }
+
+        let has_content = if idx == self.active_session_idx {
+            Self::session_has_user_content(
+                &self.sessions[idx],
+                Some(&self.messages),
+                Some(&self.checkpoints),
+            )
+        } else {
+            Self::session_has_user_content(&self.sessions[idx], None, None)
+        };
+        if has_content {
+            self.sync_active_session_out();
+            self.sessions[idx].tab_closed = true;
+            self.new_session();
+            return true;
+        }
+
+        // 唯一打开的 Tab 且尚无任何对话内容时，就地重置为新会话，避免产生空壳重复历史
+        if idx == self.active_session_idx {
+            self.messages.clear();
+            self.checkpoints.clear();
+        }
+        let seq = self.next_session_seq;
+        self.next_session_seq += 1;
+        let prev_id = self.sessions[idx].id.clone();
+        {
+            let mut slots = self.session_slots.lock();
+            if let Some(slot) = slots.remove(&prev_id) {
+                slot.cancel_requested.store(true, Ordering::SeqCst);
+                Self::kill_slot_process(&slot);
+                *slot.started_at.lock() = None;
+                slot.is_busy.store(false, Ordering::SeqCst);
+            }
+            Self::sync_global_busy_flag(&slots, &self.is_busy);
+        }
+        let s = &mut self.sessions[idx];
+        s.id = format!("sess-{}", &Uuid::new_v4().to_string()[..8]);
+        s.title = format!("会话 {seq}");
+        s.custom_title = false;
+        s.messages.clear();
+        s.checkpoints.clear();
+        s.attached_items.clear();
+        s.pasted_snippets.clear();
+        s.draft_prompt.clear();
+        s.is_busy = false;
+        s.queued_prompts.clear();
+        s.cli_session_id = None;
+        s.cli_session_mode = None;
+        s.cli_session_provider = None;
+        s.pending_fork_session = false;
+        s.changed_files.clear();
+        s.turn_anchors.clear();
+        s.last_user_sent_ms = unix_ms();
+        s.tab_closed = false;
+        s.created_order = seq;
+        self.save_history();
+        true
+    }
+
+    pub fn delete_session(&mut self, idx: usize) -> bool {
+        self.close_session(idx)
     }
 
     pub fn close_session(&mut self, idx: usize) -> bool {
@@ -1206,10 +1336,12 @@ impl AgentHub {
             s.changed_files.clear();
             s.turn_anchors.clear();
             s.last_user_sent_ms = unix_ms();
+            s.tab_closed = false;
             s.created_order = seq;
             self.save_history();
             return true;
         }
+        let was_active = idx == self.active_session_idx;
         self.sync_active_session_out();
         let removed_id = self.sessions.remove(idx).id;
         {
@@ -1221,11 +1353,20 @@ impl AgentHub {
             }
             Self::sync_global_busy_flag(&slots, &self.is_busy);
         }
-        let next_idx = if idx < self.active_session_idx {
+        let mut next_idx = if idx < self.active_session_idx {
             self.active_session_idx - 1
         } else {
             self.active_session_idx.min(self.sessions.len() - 1)
         };
+        if was_active && self.sessions[next_idx].tab_closed {
+            if let Some(open_idx) = self.sessions.iter().rposition(|s| !s.tab_closed) {
+                next_idx = open_idx;
+            } else {
+                self.sessions[next_idx].tab_closed = false;
+            }
+        } else if !self.sessions.iter().any(|s| !s.tab_closed) {
+            self.sessions[next_idx].tab_closed = false;
+        }
         self.sync_session_in(next_idx);
         self.save_history();
         true
@@ -3912,6 +4053,30 @@ mod tests {
     }
 
     #[test]
+    fn close_tab_keeps_session_until_manual_delete() {
+        let mut hub = AgentHub::new(Path::new("."));
+        let first_id = hub.active_session().id.clone();
+        hub.new_session();
+        assert_eq!(hub.sessions.len(), 2);
+        let first_idx = hub.sessions.iter().position(|s| s.id == first_id).unwrap();
+        assert_ne!(hub.active_session_idx, first_idx);
+        assert!(hub.close_session_tab(first_idx));
+        assert_eq!(hub.sessions.len(), 2);
+        assert!(hub.sessions[first_idx].tab_closed);
+
+        assert!(hub.switch_session(first_idx));
+        assert!(!hub.sessions.iter().find(|s| s.id == first_id).unwrap().tab_closed);
+
+        let first_idx = hub.sessions.iter().position(|s| s.id == first_id).unwrap();
+        assert!(hub.close_session_tab(first_idx));
+        assert!(hub.sessions.iter().find(|s| s.id == first_id).unwrap().tab_closed);
+        assert_ne!(hub.active_session().id, first_id);
+        let del_idx = hub.sessions.iter().position(|s| s.id == first_id).unwrap();
+        assert!(hub.delete_session(del_idx));
+        assert!(hub.sessions.iter().all(|s| s.id != first_id));
+    }
+
+    #[test]
     fn cursor_cli_resets_ask_or_legacy_session_on_agent_mode_and_stateless_helpers_never_resume() {
         let mut hub = AgentHub::new(Path::new("."));
         hub.active_provider = AgentProviderKind::CursorCli;
@@ -4085,6 +4250,7 @@ mod tests {
                 is_busy: false,
                 created_order: 1,
                 last_user_sent_ms: 100,
+                tab_closed: false,
                 queued_prompts: Vec::new(),
                 cli_session_id: None,
                 cli_session_mode: None,

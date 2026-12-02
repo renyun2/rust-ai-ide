@@ -3880,7 +3880,11 @@ fn dispatch_keyboard_pressed(
                         }
                         Key::Tab => {
                             if let FocusTarget::AiConfigModal(fi) = app_state.focus {
-                                app_state.focus = FocusTarget::AiConfigModal((fi + 1) % 3);
+                                if app_state.ai_cfg_field_rects[0].w > 0 {
+                                    app_state.focus = FocusTarget::AiConfigModal((fi + 1) % 3);
+                                } else {
+                                    app_state.focus = FocusTarget::AiConfigModal(2);
+                                }
                             } else if app_state.focus == FocusTarget::CloneGitRepoModal {
                                 app_state.clone_modal_field_focus =
                                     1 - app_state.clone_modal_field_focus.min(1);
@@ -3924,7 +3928,7 @@ fn dispatch_keyboard_pressed(
                             app_state.active_menu_category = None;
                             app_state.git_branch_popup_open = false;
                             app_state.agent_provider_popup_open = false;
-                            app_state.agent_model_popup_open = false;
+                            app_state.close_agent_model_popup();
                             app_state.agent_mode_popup_open = false;
                             app_state.agent_sessions_popup_open = false;
                             app_state.run_config_popup_open = false;
@@ -3960,6 +3964,9 @@ fn dispatch_keyboard_pressed(
                                 app_state.terminal.active_pty_mut().send_raw_bytes(b"\x1b");
                             } else if app_state.focus == FocusTarget::SettingsModal {
                                 app_state.close_settings_modal();
+                            } else if let Some(load_id) = app_state.active_loading_file_id {
+                                app_state.cancel_file_load(load_id);
+                                app_state.focus = FocusTarget::Editor;
                             } else {
                                 app_state.focus = FocusTarget::Editor;
                             }
@@ -4148,8 +4155,13 @@ fn dispatch_keyboard_pressed(
                             FocusTarget::CtrlKPrompt => {
                                 app_state.trigger_ctrl_k_inline_edit();
                             }
+                            FocusTarget::AgentModelSearch => {
+                                let _ = app_state.confirm_selected_agent_model();
+                            }
                             FocusTarget::AgentChatInput => {
-                                if shift {
+                                if app_state.agent_model_popup_open {
+                                    let _ = app_state.confirm_selected_agent_model();
+                                } else if shift {
                                     app_state.insert_text_at_focus("\n");
                                 } else {
                                     let prompt = app_state.agent_chat_input.take_and_push_history();
@@ -4316,7 +4328,10 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::PageUp => {
-                            if app_state.focus == FocusTarget::TerminalInput {
+                            if app_state.agent_model_popup_open {
+                                let vis = app_state.agent_model_max_visible.max(1) as isize;
+                                app_state.move_agent_model_selection(-vis);
+                            } else if app_state.focus == FocusTarget::TerminalInput {
                                 app_state.terminal.active_pty_mut().send_raw_bytes(b"\x1b[5~");
                             } else if app_state.focus == FocusTarget::RecentProjectsModal {
                                 let vis = app_state.recent_projects_max_visible.max(1) as isize;
@@ -4328,7 +4343,10 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::PageDown => {
-                            if app_state.focus == FocusTarget::TerminalInput {
+                            if app_state.agent_model_popup_open {
+                                let vis = app_state.agent_model_max_visible.max(1) as isize;
+                                app_state.move_agent_model_selection(vis);
+                            } else if app_state.focus == FocusTarget::TerminalInput {
                                 app_state.terminal.active_pty_mut().send_raw_bytes(b"\x1b[6~");
                             } else if app_state.focus == FocusTarget::RecentProjectsModal {
                                 let vis = app_state.recent_projects_max_visible.max(1) as isize;
@@ -4340,7 +4358,9 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::ArrowUp => {
-                            if ctrl && alt && !shift && keymap == KeymapScheme::Eclipse && app_state.focus == FocusTarget::Editor {
+                            if app_state.agent_model_popup_open {
+                                app_state.move_agent_model_selection(-1);
+                            } else if ctrl && alt && !shift && keymap == KeymapScheme::Eclipse && app_state.focus == FocusTarget::Editor {
                                 app_state.execute_ide_action(IdeAction::DuplicateLine);
                             } else if app_state.focus == FocusTarget::AgentChatInput {
                                 app_state.move_agent_input_vertical(-1, shift, &surface_canvas);
@@ -4356,7 +4376,9 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::ArrowDown => {
-                            if ctrl && alt && !shift && keymap == KeymapScheme::Eclipse && app_state.focus == FocusTarget::Editor {
+                            if app_state.agent_model_popup_open {
+                                app_state.move_agent_model_selection(1);
+                            } else if ctrl && alt && !shift && keymap == KeymapScheme::Eclipse && app_state.focus == FocusTarget::Editor {
                                 app_state.execute_ide_action(IdeAction::DuplicateLine);
                             } else if app_state.focus == FocusTarget::AgentChatInput {
                                 app_state.move_agent_input_vertical(1, shift, &surface_canvas);

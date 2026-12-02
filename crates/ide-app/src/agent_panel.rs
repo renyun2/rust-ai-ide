@@ -90,6 +90,202 @@ fn session_tab_scroll_reveal(current: usize, target: usize, widths: &[i32], avai
     max_start
 }
 
+const SESSION_LIST_DAY_SECS: i64 = 86_400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionAgeGroup {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Older,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionListRow {
+    Header {
+        group: SessionAgeGroup,
+        count: usize,
+        collapsible: bool,
+        expanded: bool,
+    },
+    Session(usize),
+}
+
+pub(crate) fn local_day_index(unix_ms: u64, utc_offset_secs: i64) -> i64 {
+    let secs = (unix_ms / 1000) as i64;
+    (secs + utc_offset_secs).div_euclid(SESSION_LIST_DAY_SECS)
+}
+
+/// 按本地日历日把会话分到今天、昨天、近 7 天和 7 天前。缺失时间戳视为当前。
+pub(crate) fn session_age_group(sent_ms: u64, now_ms: u64, utc_offset_secs: i64) -> SessionAgeGroup {
+    let sent = if sent_ms == 0 { now_ms } else { sent_ms };
+    let age = local_day_index(now_ms, utc_offset_secs) - local_day_index(sent, utc_offset_secs);
+    match age {
+        i64::MIN..=0 => SessionAgeGroup::Today,
+        1 => SessionAgeGroup::Yesterday,
+        2..=6 => SessionAgeGroup::ThisWeek,
+        _ => SessionAgeGroup::Older,
+    }
+}
+
+/// 列表从上到下按时间从新到旧。7 天前默认只保留可展开的分组标题。
+pub(crate) fn build_session_list_rows(
+    items: &[(usize, u64)],
+    now_ms: u64,
+    utc_offset_secs: i64,
+    older_expanded: bool,
+) -> Vec<SessionListRow> {
+    let mut today = Vec::new();
+    let mut yesterday = Vec::new();
+    let mut week = Vec::new();
+    let mut older = Vec::new();
+    for &(idx, sent_ms) in items {
+        match session_age_group(sent_ms, now_ms, utc_offset_secs) {
+            SessionAgeGroup::Today => today.push((idx, sent_ms)),
+            SessionAgeGroup::Yesterday => yesterday.push((idx, sent_ms)),
+            SessionAgeGroup::ThisWeek => week.push((idx, sent_ms)),
+            SessionAgeGroup::Older => older.push((idx, sent_ms)),
+        }
+    }
+    let sort_newest = |rows: &mut Vec<(usize, u64)>| {
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    };
+    sort_newest(&mut today);
+    sort_newest(&mut yesterday);
+    sort_newest(&mut week);
+    sort_newest(&mut older);
+
+    let mut out = Vec::new();
+    let mut push_open = |group: SessionAgeGroup, rows: &[(usize, u64)]| {
+        if rows.is_empty() {
+            return;
+        }
+        out.push(SessionListRow::Header {
+            group,
+            count: rows.len(),
+            collapsible: false,
+            expanded: true,
+        });
+        for &(idx, _) in rows {
+            out.push(SessionListRow::Session(idx));
+        }
+    };
+    push_open(SessionAgeGroup::Today, &today);
+    push_open(SessionAgeGroup::Yesterday, &yesterday);
+    push_open(SessionAgeGroup::ThisWeek, &week);
+    if !older.is_empty() {
+        out.push(SessionListRow::Header {
+            group: SessionAgeGroup::Older,
+            count: older.len(),
+            collapsible: true,
+            expanded: older_expanded,
+        });
+        if older_expanded {
+            for &(idx, _) in &older {
+                out.push(SessionListRow::Session(idx));
+            }
+        }
+    }
+    out
+}
+
+fn session_group_label(group: SessionAgeGroup, count: usize, expanded: bool, zh: bool) -> String {
+    let name = match group {
+        SessionAgeGroup::Today => {
+            if zh {
+                "今天"
+            } else {
+                "Today"
+            }
+        }
+        SessionAgeGroup::Yesterday => {
+            if zh {
+                "昨天"
+            } else {
+                "Yesterday"
+            }
+        }
+        SessionAgeGroup::ThisWeek => {
+            if zh {
+                "近 7 天"
+            } else {
+                "Past 7 days"
+            }
+        }
+        SessionAgeGroup::Older => {
+            if zh {
+                "7 天前"
+            } else {
+                "Older than 7 days"
+            }
+        }
+    };
+    if matches!(group, SessionAgeGroup::Older) {
+        let arrow = if expanded { "▾" } else { "▸" };
+        format!("{arrow} {name} · {count}")
+    } else {
+        format!("{name} · {count}")
+    }
+}
+
+fn local_utc_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemTimeAsFileTime(lp_system_time_as_file_time: *mut u64);
+            fn FileTimeToLocalFileTime(lp_file_time: *const u64, lp_local_file_time: *mut u64)
+                -> i32;
+        }
+        unsafe {
+            let mut utc = 0u64;
+            let mut local = 0u64;
+            GetSystemTimeAsFileTime(&mut utc);
+            if FileTimeToLocalFileTime(&utc, &mut local) == 0 {
+                return 0;
+            }
+            (local as i64 - utc as i64) / 10_000_000
+        }
+    }
+    #[cfg(all(not(windows), target_pointer_width = "64"))]
+    {
+        #[repr(C)]
+        struct LibcTm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: i64,
+            tm_zone: *const i8,
+        }
+        extern "C" {
+            fn time(tloc: *mut i64) -> i64;
+            fn localtime_r(timep: *const i64, result: *mut LibcTm) -> *mut LibcTm;
+        }
+        unsafe {
+            let mut now = 0i64;
+            if time(&mut now) < 0 {
+                return 0;
+            }
+            let mut tm = std::mem::zeroed();
+            if localtime_r(&now, &mut tm).is_null() {
+                0
+            } else {
+                tm.tm_gmtoff
+            }
+        }
+    }
+    #[cfg(all(not(windows), not(target_pointer_width = "64")))]
+    {
+        0
+    }
+}
+
 fn stream_progress_signature(prog: Option<&StreamingAgentProgress>) -> u64 {
     let Some(p) = prog else {
         return 0;
@@ -1327,12 +1523,18 @@ impl IdeApplicationState {
         };
         let pill_hover_bg = blend_rgb(t.panel_bg, t.text_primary, 0.08);
 
-        // 0. 顶部简洁多会话栏：[● 会话1 ×] ... [+ 新会话] [▾ N]
+        // 0. 顶部会话栏：未关闭的标签、显示/隐藏全部对话、新会话。
         let sess_bar_y = rect.y + 37;
         let sess_bar_h = 26;
         let sess_strip = Rect::new(rect.x + 8, sess_bar_y, rect.w - 16, sess_bar_h);
 
-        let all_btn_w = 40;
+        let list_label = if self.agent_sessions_popup_open {
+            self.tr("隐藏列表", "Hide list")
+        } else {
+            self.tr("显示列表", "Show list")
+        };
+        let (list_tw, _) = canvas.measure_text(list_label, FontStyle::ChatMetaBold);
+        let all_btn_w = (list_tw + 18).clamp(78, 140);
         let new_label = self.tr("+ 新会话", "+ New").to_string();
         let (new_tw, _) = canvas.measure_text(&new_label, FontStyle::ChatMetaBold);
         let new_btn_w = (new_tw + 16).clamp(72, 148);
@@ -1344,8 +1546,20 @@ impl IdeApplicationState {
         );
         let all_btn = Rect::new(new_btn.x - all_btn_w - 4, sess_bar_y + 2, all_btn_w, 22);
 
-        let sessions_cnt = self.agent_hub.sessions.len();
         let active_sess_idx = self.agent_hub.active_session_idx;
+        let mut open_tab_idxs: Vec<usize> = self
+            .agent_hub
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| !session.tab_closed)
+            .map(|(idx, _)| idx)
+            .collect();
+        if active_sess_idx < self.agent_hub.sessions.len()
+            && !open_tab_idxs.contains(&active_sess_idx)
+        {
+            open_tab_idxs.push(active_sess_idx);
+        }
         let new_hov = new_btn.contains(hx, hy);
         canvas.fill_rounded_rect(
             new_btn,
@@ -1368,40 +1582,52 @@ impl IdeApplicationState {
         );
         self.hit_regions.push((new_btn, HitAction::NewAgentSession));
 
-        let all_hov = all_btn.contains(hx, hy) || self.agent_sessions_popup_open;
-        if all_hov {
-            canvas.fill_rounded_rect(all_btn, 5, pill_hover_bg);
-        }
+        let list_open = self.agent_sessions_popup_open;
+        let all_hov = all_btn.contains(hx, hy) || list_open;
+        canvas.fill_rounded_rect(
+            all_btn,
+            5,
+            if list_open {
+                blend_rgb(panel_surface, t.accent_blue, 0.18)
+            } else if all_hov {
+                pill_hover_bg
+            } else {
+                blend_rgb(panel_surface, t.text_primary, 0.05)
+            },
+        );
         canvas.draw_text_centered(
             all_btn,
-            &format!("▾ {sessions_cnt}"),
-            if all_hov {
+            list_label,
+            if list_open || all_hov {
                 t.text_primary
             } else {
-                t.text_muted
+                t.text_secondary
             },
-            FontStyle::ChatMeta,
+            FontStyle::ChatMetaBold,
         );
         self.hit_regions
             .push((all_btn, HitAction::ToggleAgentSessionsPopup));
 
-        // 水平渲染会话 Tabs。标签在「新会话」左侧，滚轮可横向翻页，最新会话排在最后。
+        // 只渲染仍打开的顶部标签。滚轮可横向翻页，最新会话排在最后。
         let tabs_avail_w = (all_btn.x - sess_strip.x - 6).max(40);
         let tabs_fit_w = (all_btn.x - 2 - sess_strip.x).max(40);
         self.agent_session_tab_strip = Rect::new(sess_strip.x, sess_bar_y, tabs_avail_w, sess_bar_h);
-        let tab_widths: Vec<i32> = self
-            .agent_hub
-            .sessions
+        let tab_widths: Vec<i32> = open_tab_idxs
             .iter()
+            .filter_map(|&idx| self.agent_hub.sessions.get(idx))
             .map(|session| {
                 let (tw, _) = canvas.measure_text(&session.title, FontStyle::ChatMeta);
                 (tw + 32).clamp(64, 138)
             })
             .collect();
         if let Some(reveal) = self.agent_session_tab_reveal.take() {
+            let reveal_pos = open_tab_idxs
+                .iter()
+                .position(|&idx| idx == reveal)
+                .unwrap_or(0);
             self.agent_session_tab_scroll = session_tab_scroll_reveal(
                 self.agent_session_tab_scroll,
-                reveal,
+                reveal_pos,
                 &tab_widths,
                 tabs_fit_w,
             );
@@ -1416,14 +1642,17 @@ impl IdeApplicationState {
             self.agent_session_tab_scroll = max_scroll;
         }
         let fit_count = session_tabs_fitting(self.agent_session_tab_scroll, &tab_widths, tabs_fit_w);
-        let sess_meta: Vec<(usize, String, bool, i32)> = self
-            .agent_hub
-            .sessions
+        let active_busy = self.agent_hub.is_active_session_busy();
+        let sess_meta: Vec<(usize, String, bool, i32)> = open_tab_idxs
             .iter()
             .enumerate()
             .skip(self.agent_session_tab_scroll)
             .take(fit_count)
-            .map(|(i, s)| (i, s.title.clone(), s.is_busy, tab_widths[i]))
+            .filter_map(|(pos, &idx)| {
+                let session = self.agent_hub.sessions.get(idx)?;
+                let busy = session.is_busy || (idx == active_sess_idx && active_busy);
+                Some((idx, session.title.clone(), busy, tab_widths[pos]))
+            })
             .collect();
         let mut used = 0;
         for (i, (_, _, _, tab_w)) in sess_meta.iter().enumerate() {
@@ -1483,7 +1712,7 @@ impl IdeApplicationState {
             self.hit_regions
                 .push((tab_rect, HitAction::SelectAgentSession(idx)));
 
-            if sessions_cnt > 1 || is_cur {
+            if open_tab_idxs.len() > 1 || is_cur {
                 let close_r = Rect::new(tab_rect.x + tab_rect.w - 15, tab_rect.y + 4, 13, 14);
                 let chov = close_r.contains(hx, hy);
                 canvas.draw_text_centered(
@@ -1540,7 +1769,6 @@ impl IdeApplicationState {
         } else {
             0
         };
-        let composer_h = 125 + tray_h + drawer_h + edit_banner_h;
         let queued_prompts = self.agent_hub.active_session().queued_prompts.clone();
         let queue_rows = queued_prompts.len().min(4) as i32;
         let queue_h = if queued_prompts.is_empty() {
@@ -1548,19 +1776,6 @@ impl IdeApplicationState {
         } else {
             24 + queue_rows * 46
         };
-        let composer_rect = Rect::new(
-            rect.x + 10,
-            rect.y + rect.h - composer_h - 10,
-            rect.w - 20,
-            composer_h,
-        );
-        let queue_rect = Rect::new(
-            composer_rect.x,
-            composer_rect.y - queue_h - if queue_h > 0 { 6 } else { 0 },
-            composer_rect.w,
-            queue_h,
-        );
-
         let supports_rewind = self.agent_hub.active_cli_supports_checkpoint_rewind();
         let session_changed_files: Vec<(PathBuf, usize, usize)> = self
             .agent_hub
@@ -1578,6 +1793,36 @@ impl IdeApplicationState {
         } else {
             0
         };
+        let chat_top = sess_bar_y + sess_bar_h + 6;
+        let base_composer_h = 125 + tray_h + drawer_h + edit_banner_h;
+        let composer_w = (rect.w - 20).max(104);
+        let input_text_w = (composer_w - 24).max(80);
+        let wrapped_input_lines =
+            self.agent_chat_input
+                .wrapped_line_count(canvas, input_text_w, AGENT_INPUT_FONT);
+        let desired_input_lines = wrapped_input_lines.clamp(3, 10) as i32;
+        let extra_input_h = (desired_input_lines - 3) * AGENT_INPUT_LINE_H;
+        let reserved_above_composer = chat_top
+            + 8
+            + 80
+            + queue_h
+            + if queue_h > 0 { 6 } else { 0 }
+            + files_drawer_h
+            + if files_drawer_h > 0 { 6 } else { 0 };
+        let max_composer_h = (rect.y + rect.h - 10 - reserved_above_composer).max(base_composer_h);
+        let composer_h = (base_composer_h + extra_input_h).min(max_composer_h);
+        let composer_rect = Rect::new(
+            rect.x + 10,
+            rect.y + rect.h - composer_h - 10,
+            composer_w,
+            composer_h,
+        );
+        let queue_rect = Rect::new(
+            composer_rect.x,
+            composer_rect.y - queue_h - if queue_h > 0 { 6 } else { 0 },
+            composer_rect.w,
+            queue_h,
+        );
         let stack_top = if queue_h > 0 {
             queue_rect.y
         } else {
@@ -1590,7 +1835,6 @@ impl IdeApplicationState {
         };
 
         // 2. 中部可滚动对话区（去掉多余常驻快捷方块，保持充足阅读空间）
-        let chat_top = sess_bar_y + sess_bar_h + 6;
         let chat_h = (chat_bottom_limit - chat_top - 8).max(40);
         let chat_area = Rect::new(rect.x + 8, chat_top, rect.w - 16, chat_h);
         self.agent_chat_area_rect = chat_area;
@@ -4227,7 +4471,7 @@ impl IdeApplicationState {
             }
             let preview = item.text.replace('\n', " ");
             let mode = item.mode.label();
-            canvas.draw_text_styled(
+            canvas.draw_text_ellipsis(
                 row.x + 6,
                 row.y + 2,
                 &format!("{mode}  {preview}"),
@@ -4356,114 +4600,235 @@ impl IdeApplicationState {
     pub(crate) fn render_agent_sessions_popup(&mut self, canvas: &mut SurfaceCanvas) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let sessions: Vec<(usize, String, usize, bool)> = self
+        let zh = self.ui_lang == UiLanguage::ZhCn;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let offset = local_utc_offset_secs();
+        let stamps: Vec<(usize, u64)> = self
             .agent_hub
             .sessions
             .iter()
             .enumerate()
-            .map(|(i, s)| {
-                let cnt = if i == self.agent_hub.active_session_idx {
-                    self.agent_hub.messages.len()
-                } else {
-                    s.messages.len()
-                };
-                (i, s.title.clone(), cnt, s.is_busy)
+            .map(|(idx, session)| (idx, session.last_user_sent_ms))
+            .collect();
+        let logical = build_session_list_rows(
+            &stamps,
+            now_ms,
+            offset,
+            self.agent_sessions_older_expanded,
+        );
+        let active = self.agent_hub.active_session_idx;
+        let active_busy = self.agent_hub.is_active_session_busy();
+        let total_sessions = self.agent_hub.sessions.len();
+
+        enum PreparedSessionRow {
+            Header { label: String, toggle: bool },
+            Session {
+                idx: usize,
+                title: String,
+                busy: bool,
+                current: bool,
+                tab_closed: bool,
+                msg_cnt: usize,
+            },
+        }
+
+        let prepared: Vec<PreparedSessionRow> = logical
+            .into_iter()
+            .filter_map(|row| match row {
+                SessionListRow::Header {
+                    group,
+                    count,
+                    collapsible,
+                    expanded,
+                } => Some(PreparedSessionRow::Header {
+                    label: session_group_label(group, count, expanded, zh),
+                    toggle: collapsible,
+                }),
+                SessionListRow::Session(idx) => {
+                    let session = self.agent_hub.sessions.get(idx)?;
+                    let msg_cnt = if idx == active {
+                        self.agent_hub
+                            .messages
+                            .iter()
+                            .filter(|m| m.role != "system")
+                            .count()
+                    } else {
+                        session
+                            .messages
+                            .iter()
+                            .filter(|m| m.role != "system")
+                            .count()
+                    };
+                    Some(PreparedSessionRow::Session {
+                        idx,
+                        title: session.title.clone(),
+                        busy: session.is_busy || (idx == active && active_busy),
+                        current: idx == active,
+                        tab_closed: session.tab_closed,
+                        msg_cnt,
+                    })
+                }
             })
             .collect();
-        let max_show = sessions.len().clamp(1, 10);
-        let visible_start = sessions.len().saturating_sub(max_show);
-        let pw = 292.min((self.right_pane_rect.w - 16).max(220));
-        let ph = 38 + (max_show as i32) * 28 + 34;
-        let px = self.right_pane_rect.x + self.right_pane_rect.w - pw - 10;
-        let py = self.right_pane_rect.y + 68;
+
+        let row_h = 28;
+        let header_h = 34;
+        let pw = 328.min((self.right_pane_rect.w - 16).max(240));
+        let px = self.right_pane_rect.x + self.right_pane_rect.w - pw - 8;
+        let py = self.right_pane_rect.y + 66;
+        let max_body = (self.right_pane_rect.y + self.right_pane_rect.h - py - header_h - 16)
+            .max(row_h * 4);
+        let max_visible = (max_body / row_h).clamp(4, 16) as usize;
+        let total_rows = prepared.len().max(1);
+        let visible = total_rows.min(max_visible);
+        let max_scroll = total_rows.saturating_sub(visible);
+        if self.agent_sessions_list_scroll > max_scroll {
+            self.agent_sessions_list_scroll = max_scroll;
+        }
+        self.agent_sessions_list_max_visible = visible;
+        self.agent_sessions_list_total_rows = total_rows;
+        let body_h = visible as i32 * row_h;
+        let ph = header_h + body_h + 8;
         let box_rect = Rect::new(px, py, pw, ph);
         self.active_overlay_rects.push(box_rect);
+        self.agent_sessions_list_rect = box_rect;
 
         canvas.fill_rounded_shadow(box_rect, 8);
         canvas.stroke_rounded_rect(box_rect, 8, t.accent_blue, t.popup_bg);
+        let title = if zh {
+            format!("全部对话 · {total_sessions}")
+        } else {
+            format!("All chats · {total_sessions}")
+        };
         canvas.draw_text_styled(
             px + 12,
             py + 9,
-            self.tr("全部 AI 会话列表", "All AI Sessions"),
+            &title,
             t.text_muted,
             pw - 24,
             FontStyle::UiSmall,
         );
 
-        let mut ry = py + 32;
-        for (idx, title, msg_cnt, busy) in sessions.into_iter().skip(visible_start) {
-            let row = Rect::new(px + 6, ry, pw - 12, 26);
-            let is_cur = idx == self.agent_hub.active_session_idx;
-            if is_cur || row.contains(hx, hy) {
-                canvas.fill_rounded_rect(row, 5, t.popup_hover_bg);
+        let scroll = self.agent_sessions_list_scroll;
+        let show_bar = total_rows > visible;
+        let row_w = pw - if show_bar { 20 } else { 12 };
+        let mut ry = py + header_h;
+        for row_data in prepared.iter().skip(scroll).take(visible) {
+            let row = Rect::new(px + 6, ry, row_w, row_h - 2);
+            match row_data {
+                PreparedSessionRow::Header { label, toggle } => {
+                    let hov = row.contains(hx, hy);
+                    if *toggle && hov {
+                        canvas.fill_rounded_rect(row, 5, t.popup_hover_bg);
+                    }
+                    canvas.draw_text_ellipsis(
+                        row.x + 8,
+                        row.y + 5,
+                        label,
+                        t.text_muted,
+                        row.w - 16,
+                        FontStyle::UiSmall,
+                    );
+                    if *toggle {
+                        self.hit_regions
+                            .push((row, HitAction::ToggleAgentOlderSessionsGroup));
+                    }
+                }
+                PreparedSessionRow::Session {
+                    idx,
+                    title,
+                    busy,
+                    current,
+                    tab_closed,
+                    msg_cnt,
+                } => {
+                    let hov = row.contains(hx, hy);
+                    if *current || hov {
+                        canvas.fill_rounded_rect(row, 5, t.popup_hover_bg);
+                    }
+                    canvas.fill_circle(
+                        row.x + 11,
+                        row.y + 13,
+                        3,
+                        if *busy {
+                            t.accent_blue
+                        } else if *current {
+                            t.run_green
+                        } else if *tab_closed {
+                            t.border_color
+                        } else {
+                            t.text_muted
+                        },
+                    );
+                    let badge = if *tab_closed {
+                        self.tr("已关", "closed").to_string()
+                    } else if zh {
+                        format!("{msg_cnt}条")
+                    } else {
+                        format!("{msg_cnt}")
+                    };
+                    let (badge_w, _) = canvas.measure_text(&badge, FontStyle::UiSmall);
+                    let badge_w = badge_w.clamp(28, 64);
+                    let trash = Rect::new(row.x + row.w - 22, row.y + 4, 18, 18);
+                    let badge_x = trash.x - badge_w - 6;
+                    canvas.draw_text_ellipsis(
+                        row.x + 22,
+                        row.y + 5,
+                        title,
+                        if *current {
+                            t.text_primary
+                        } else if *tab_closed {
+                            t.text_muted
+                        } else {
+                            t.text_primary
+                        },
+                        (badge_x - row.x - 26).max(24),
+                        if *current {
+                            FontStyle::UiBold
+                        } else {
+                            FontStyle::UiRegular
+                        },
+                    );
+                    canvas.draw_text_styled(
+                        badge_x,
+                        row.y + 5,
+                        &badge,
+                        t.text_muted,
+                        badge_w,
+                        FontStyle::UiSmall,
+                    );
+                    self.hit_regions
+                        .push((row, HitAction::SelectAgentSession(*idx)));
+                    let thov = trash.contains(hx, hy);
+                    if thov {
+                        canvas.fill_rounded_rect(
+                            trash,
+                            4,
+                            blend_rgb(t.popup_bg, t.breakpoint_red, 0.18),
+                        );
+                    }
+                    canvas.draw_trash_icon(
+                        trash.x + 2,
+                        trash.y + 2,
+                        if thov { t.breakpoint_red } else { t.text_muted },
+                    );
+                    self.hit_regions
+                        .push((trash, HitAction::DeleteAgentSession(*idx)));
+                }
             }
-            canvas.fill_circle(
-                row.x + 11,
-                row.y + 13,
-                3,
-                if busy {
-                    t.accent_blue
-                } else if is_cur {
-                    t.run_green
-                } else {
-                    t.text_muted
-                },
-            );
-            canvas.draw_text_styled(
-                row.x + 22,
-                row.y + 4,
-                &title,
-                if is_cur { 0xFFFFFF } else { t.text_primary },
-                row.w - 86,
-                if is_cur {
-                    FontStyle::UiBold
-                } else {
-                    FontStyle::UiRegular
-                },
-            );
-            canvas.draw_text_styled(
-                row.x + row.w - 62,
-                row.y + 4,
-                &format!("{msg_cnt}条"),
-                t.text_muted,
-                36,
-                FontStyle::UiSmall,
-            );
-            self.hit_regions
-                .push((row, HitAction::SelectAgentSession(idx)));
-
-            let close_btn = Rect::new(row.x + row.w - 22, row.y + 4, 18, 18);
-            let chov = close_btn.contains(hx, hy);
-            canvas.draw_text_centered(
-                close_btn,
-                "×",
-                if chov { t.breakpoint_red } else { t.text_muted },
-                FontStyle::UiSmall,
-            );
-            self.hit_regions
-                .push((close_btn, HitAction::CloseAgentSession(idx)));
-            ry += 28;
+            ry += row_h;
         }
 
-        let new_row = Rect::new(px + 8, py + ph - 30, pw - 16, 24);
-        let nhov = new_row.contains(hx, hy);
-        canvas.stroke_rounded_rect(
-            new_row,
-            5,
-            t.accent_blue,
-            if nhov {
-                t.accent_blue
-            } else {
-                blend_rgb(t.popup_bg, t.accent_blue, 0.16)
-            },
-        );
-        canvas.draw_text_centered(
-            new_row,
-            self.tr("+ 新建 AI 会话", "+ Create New Session"),
-            0xFFFFFF,
-            FontStyle::UiBold,
-        );
-        self.hit_regions.push((new_row, HitAction::NewAgentSession));
+        let track = Rect::new(px + pw - 10, py + header_h, 6, body_h);
+        self.agent_sessions_list_scroll_info = ScrollTrackInfo {
+            track,
+            visible,
+            total: total_rows,
+        };
+        canvas.draw_vertical_scrollbar(track, scroll, visible, total_rows, t.border_color);
     }
 
     pub(crate) fn render_image_preview_modal(
@@ -4832,13 +5197,58 @@ impl IdeApplicationState {
     pub(crate) fn render_agent_model_popup(&mut self, canvas: &mut SurfaceCanvas) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let models = self.agent_hub.available_models_for_active();
+        let all_models = self.agent_hub.available_models_for_active();
+        let all_total = all_models.len();
+        let items = self.agent_model_popup_items();
+        let total = items.len();
         let active_model = self.agent_hub.active_model();
         let resolved_model = self.agent_hub.active_resolved_cli_model();
         let cli_short = self.agent_hub.active_provider.short_name();
-        let max_show = models.len().clamp(1, 12);
-        let pw = 378.min((self.right_pane_rect.w - 16).max(260));
-        let ph = 56 + (max_show as i32) * 25;
+        let has_query = !self.agent_model_query_input.as_str().trim().is_empty();
+
+        let pw = 388.min((self.right_pane_rect.w - 16).max(260));
+        let top_limit = 46;
+        let bottom_limit = (canvas.height as i32 - 28).max(top_limit + 140);
+        let pill_top = if self.agent_model_pill_rect.h > 0 {
+            self.agent_model_pill_rect.y
+        } else {
+            self.right_pane_rect.y + self.right_pane_rect.h - 38
+        };
+        let pill_bottom = if self.agent_model_pill_rect.h > 0 {
+            self.agent_model_pill_rect.y + self.agent_model_pill_rect.h
+        } else {
+            pill_top + 22
+        };
+        let space_above = pill_top - 6 - top_limit;
+        let space_below = bottom_limit - (pill_bottom + 6);
+        let open_upward = space_above >= 176 || space_above >= space_below;
+        let avail_space = if open_upward {
+            space_above
+        } else {
+            space_below
+        };
+
+        let row_step = 25;
+        let header_total = 76;
+        let max_fit_rows = ((avail_space - header_total - 22) / row_step).clamp(1, 14) as usize;
+        self.agent_model_max_visible = max_fit_rows;
+
+        let max_scroll = total.saturating_sub(max_fit_rows);
+        if self.agent_model_popup_scroll > max_scroll {
+            self.agent_model_popup_scroll = max_scroll;
+        }
+        if total > 0 && self.agent_model_selected_idx >= total {
+            self.agent_model_selected_idx = total - 1;
+        } else if total == 0 {
+            self.agent_model_selected_idx = 0;
+        }
+
+        let has_scrollbar = total > max_fit_rows;
+        let vis_rows = total.clamp(1, max_fit_rows);
+        let list_h = (vis_rows as i32) * row_step;
+        let footer_h = if has_scrollbar { 22 } else { 8 };
+        let ph = header_total + list_h + footer_h;
+
         let anchor_x = if self.agent_model_pill_rect.w > 0 {
             self.agent_model_pill_rect.x
         } else {
@@ -4847,12 +5257,14 @@ impl IdeApplicationState {
         let min_px = self.right_pane_rect.x + 10;
         let max_px = (self.right_pane_rect.x + self.right_pane_rect.w - pw - 10).max(min_px);
         let px = anchor_x.clamp(min_px, max_px);
-        let py = if self.agent_model_pill_rect.h > 0 {
-            (self.agent_model_pill_rect.y - ph - 6).max(46)
+        let py = if open_upward {
+            (pill_top - 6 - ph).max(top_limit)
         } else {
-            (self.right_pane_rect.y + self.right_pane_rect.h - ph - 44).max(46)
+            (pill_bottom + 6).min((bottom_limit - ph).max(top_limit))
         };
+
         let box_rect = Rect::new(px, py, pw, ph);
+        self.agent_model_popup_rect = box_rect;
         self.active_overlay_rects.push(box_rect);
         canvas.fill_rounded_shadow(box_rect, 8);
         canvas.stroke_rounded_rect(
@@ -4861,18 +5273,28 @@ impl IdeApplicationState {
             blend_rgb(t.border_color, t.accent_blue, 0.45),
             t.popup_bg,
         );
-        canvas.draw_text_styled(
+
+        let matched_discovered = items.iter().filter(|(_, custom)| !*custom).count();
+        let header_title = if has_query {
+            format!(
+                "{} ({cli_short} · {matched_discovered}/{all_total})",
+                self.tr("本地 CLI 模型列表", "Local CLI Models")
+            )
+        } else {
+            format!(
+                "{} ({cli_short} · {all_total})",
+                self.tr("本地 CLI 模型列表", "Local CLI Models")
+            )
+        };
+        canvas.draw_text_ellipsis(
             px + 12,
             py + 7,
-            &format!(
-                "{} ({cli_short})",
-                self.tr("本地 CLI 模型列表", "Local CLI Models")
-            ),
+            &header_title,
             t.text_muted,
             pw - 86,
             FontStyle::ChatMeta,
         );
-        canvas.draw_text_styled(
+        canvas.draw_text_ellipsis(
             px + 12,
             py + 24,
             &format!(
@@ -4883,6 +5305,7 @@ impl IdeApplicationState {
             pw - 24,
             FontStyle::ChatCode,
         );
+
         let sync_pill = Rect::new(px + pw - 68, py + 6, 58, 20);
         let sync_hov = sync_pill.contains(hx, hy);
         canvas.stroke_rounded_rect(
@@ -4908,36 +5331,177 @@ impl IdeApplicationState {
         self.hit_regions
             .push((sync_pill, HitAction::RefreshLocalCliAgents));
 
-        let mut ry = py + 44;
-        for m in models.into_iter().take(max_show) {
-            let row = Rect::new(px + 6, ry, pw - 12, 23);
-            let sel = m.eq_ignore_ascii_case(&active_model);
-            if sel || row.contains(hx, hy) {
+        let search_box = Rect::new(px + 8, py + 44, pw - 16, 26);
+        self.agent_model_search_rect = search_box;
+        let search_focused = self.focus == FocusTarget::AgentModelSearch;
+        canvas.stroke_rounded_rect(
+            search_box,
+            5,
+            if search_focused {
+                t.accent_blue
+            } else {
+                t.border_color
+            },
+            t.editor_bg,
+        );
+        canvas.draw_search_icon(search_box.x + 8, search_box.y + 5, t.text_muted);
+        self.agent_model_search_text_start_x = search_box.x + 26;
+        let clear_reserve = if has_query { 24 } else { 6 };
+        let field_box = Rect::new(
+            self.agent_model_search_text_start_x,
+            search_box.y,
+            (search_box.w - 26 - clear_reserve).max(40),
+            search_box.h,
+        );
+        let placeholder = self.tr(
+            "搜索模型或输入自定义 ID (回车切换)...",
+            "Filter models or type custom ID (Enter)...",
+        );
+        let ime = self.agent_model_query_input.render_singleline(
+            canvas,
+            field_box,
+            0,
+            search_box.y + 4,
+            placeholder,
+            search_focused,
+            self.caret_visible,
+            t.text_primary,
+            t.text_muted,
+            t.editor_selection_bg,
+            t.accent_blue,
+            FontStyle::ChatCode,
+        );
+        if search_focused {
+            self.ime_spot = ime;
+        }
+        self.hit_regions
+            .push((search_box, HitAction::FocusAgentModelSearch));
+        if has_query {
+            let clear_btn = Rect::new(search_box.x + search_box.w - 22, search_box.y + 4, 18, 18);
+            let chov = clear_btn.contains(hx, hy);
+            if chov {
                 canvas.fill_rounded_rect(
-                    row,
-                    5,
-                    if sel {
-                        t.popup_hover_bg
-                    } else {
-                        blend_rgb(t.popup_bg, t.text_primary, 0.06)
-                    },
+                    clear_btn,
+                    4,
+                    blend_rgb(t.editor_bg, t.text_primary, 0.12),
                 );
             }
-            let prefix = if sel { "✓ " } else { "  " };
-            canvas.draw_text_styled(
-                row.x + 10,
-                row.y + 3,
-                &format!("{prefix}{m}"),
-                if sel { 0xFFFFFF } else { t.text_primary },
-                pw - 28,
-                if sel {
-                    FontStyle::ChatCodeBold
-                } else {
-                    FontStyle::ChatCode
-                },
+            canvas.draw_text_centered(
+                clear_btn,
+                "×",
+                if chov { t.text_primary } else { t.text_muted },
+                FontStyle::ChatMetaBold,
             );
-            self.hit_regions.push((row, HitAction::SelectAgentModel(m)));
-            ry += 25;
+            self.hit_regions
+                .push((clear_btn, HitAction::ClearAgentModelSearch));
+        }
+
+        let list_top = py + header_total;
+        let row_w = if has_scrollbar { pw - 20 } else { pw - 12 };
+
+        if items.is_empty() {
+            canvas.draw_text_ellipsis(
+                px + 14,
+                list_top + 4,
+                self.tr("暂无可用模型，请点击右上角同步或输入模型 ID", "No models found; click Sync or type a model ID"),
+                t.text_muted,
+                pw - 28,
+                FontStyle::ChatMeta,
+            );
+            self.agent_model_scroll_info = ScrollTrackInfo::default();
+        } else {
+            let mut ry = list_top;
+            for (idx, (m, is_custom)) in items
+                .into_iter()
+                .enumerate()
+                .skip(self.agent_model_popup_scroll)
+                .take(max_fit_rows)
+            {
+                let row = Rect::new(px + 6, ry, row_w, 23);
+                let sel = !is_custom && m.eq_ignore_ascii_case(&active_model);
+                let kbd_sel = idx == self.agent_model_selected_idx;
+                let hov = row.contains(hx, hy);
+                if sel || kbd_sel || hov {
+                    canvas.fill_rounded_rect(
+                        row,
+                        5,
+                        if sel {
+                            t.popup_hover_bg
+                        } else if hov {
+                            blend_rgb(t.popup_bg, t.text_primary, 0.09)
+                        } else {
+                            blend_rgb(t.popup_bg, t.accent_blue, 0.20)
+                        },
+                    );
+                }
+                if is_custom {
+                    let custom_lbl = format!(
+                        "+ {}: {m}",
+                        self.tr("使用自定义模型", "Use custom model")
+                    );
+                    canvas.draw_text_ellipsis(
+                        row.x + 10,
+                        row.y + 3,
+                        &custom_lbl,
+                        if hov || kbd_sel { 0xFFFFFF } else { t.accent_blue },
+                        row_w - 20,
+                        FontStyle::ChatCodeBold,
+                    );
+                } else {
+                    let prefix = if sel { "✓ " } else { "  " };
+                    canvas.draw_text_ellipsis(
+                        row.x + 10,
+                        row.y + 3,
+                        &format!("{prefix}{m}"),
+                        if sel || hov { 0xFFFFFF } else { t.text_primary },
+                        row_w - 20,
+                        if sel {
+                            FontStyle::ChatCodeBold
+                        } else {
+                            FontStyle::ChatCode
+                        },
+                    );
+                }
+                self.hit_regions.push((row, HitAction::SelectAgentModel(m)));
+                ry += row_step;
+            }
+
+            if has_scrollbar {
+                let track_rect =
+                    Rect::new(px + pw - 10, list_top + 2, 5, (list_h - 6).max(16));
+                canvas.draw_vertical_scrollbar(
+                    track_rect,
+                    self.agent_model_popup_scroll,
+                    max_fit_rows,
+                    total,
+                    t.border_color,
+                );
+                self.agent_model_scroll_info = ScrollTrackInfo {
+                    track: track_rect,
+                    visible: max_fit_rows,
+                    total,
+                };
+                let start_n = self.agent_model_popup_scroll + 1;
+                let end_n = (self.agent_model_popup_scroll + vis_rows).min(total);
+                let footer_txt = match self.ui_lang {
+                    UiLanguage::ZhCn => {
+                        format!("显示 {start_n}-{end_n} / 共 {total} 个 · 滚轮/↑↓浏览 · 回车切换")
+                    }
+                    UiLanguage::EnUs => {
+                        format!("{start_n}-{end_n} of {total} · Scroll/↑↓ · Enter to select")
+                    }
+                };
+                canvas.draw_text_ellipsis(
+                    px + 12,
+                    py + ph - 19,
+                    &footer_txt,
+                    t.text_muted,
+                    pw - 24,
+                    FontStyle::ChatMeta,
+                );
+            } else {
+                self.agent_model_scroll_info = ScrollTrackInfo::default();
+            }
         }
     }
 
@@ -5076,9 +5640,9 @@ impl IdeApplicationState {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
         let mw = 640.min(w - 40);
-        let mh = 468.min(h - 60);
+        let mh = 520.min(h - 48);
         let mx = (w - mw) / 2;
-        let my = (h - mh) / 4;
+        let my = ((h - mh) / 4).max(16);
         let modal = Rect::new(mx, my, mw, mh);
         self.active_overlay_rects.push(modal);
 
@@ -5310,56 +5874,172 @@ impl IdeApplicationState {
         let active_model = self.agent_hub.active_model();
         let resolved = self.agent_hub.active_resolved_cli_model();
         let models = self.agent_hub.available_models_for_active();
-        canvas.draw_text_styled(
+        let total_models = models.len();
+        canvas.draw_text_ellipsis(
             mx + 16,
-            ry + 8,
+            ry + 6,
             &format!(
-                "{} ({active_short} -> {resolved}):",
-                self.tr("2. 自动获取模型", "2. Auto-discovered Models")
+                "{} ({total_models} · {active_short} -> {resolved}):",
+                self.tr("2. 自动获取与自定义模型", "2. Auto-discovered & Custom Models")
             ),
             t.syn_function,
             mw - 32,
             FontStyle::UiBold,
         );
 
-        let mut px = mx + 16;
-        let mut py = ry + 32;
-        for m in models.iter().take(12) {
+        let model_input_box = Rect::new(mx + 16, ry + 30, mw - 32, 26);
+        self.ai_cfg_field_rects[2] = model_input_box;
+        let model_input_focused = self.focus == FocusTarget::AiConfigModal(2);
+        canvas.stroke_rounded_rect(
+            model_input_box,
+            5,
+            if model_input_focused {
+                t.accent_blue
+            } else {
+                t.border_color
+            },
+            t.editor_bg,
+        );
+        let model_ph = self.tr(
+            "输入自定义模型 ID 或在下方点击选择...",
+            "Enter custom model ID or click below...",
+        );
+        let ime = self.ai_cfg_model.render_singleline(
+            canvas,
+            model_input_box,
+            10,
+            model_input_box.y + 4,
+            model_ph,
+            model_input_focused,
+            self.caret_visible,
+            t.text_primary,
+            t.text_muted,
+            t.editor_selection_bg,
+            t.accent_blue,
+            FontStyle::CodeMono,
+        );
+        if model_input_focused {
+            self.ime_spot = ime;
+        }
+        self.hit_regions
+            .push((model_input_box, HitAction::FocusAiConfigField(2)));
+
+        let grid_top = ry + 64;
+        let grid_bottom = my + mh - 48;
+        let grid_h = (grid_bottom - grid_top).max(28);
+        let grid_rect = Rect::new(mx + 16, grid_top, mw - 32, grid_h);
+        self.ai_cfg_models_rect = grid_rect;
+
+        let max_chip_area_w = (grid_rect.w - 14).max(120);
+        let mut chip_rows: Vec<Vec<(i32, i32, String)>> = Vec::new();
+        let mut cur_row: Vec<(i32, i32, String)> = Vec::new();
+        let mut cur_x = 0i32;
+        for m in &models {
             let (lw, _) = canvas.measure_text(m, FontStyle::CodeMono);
-            let btn_w = (lw + 22).clamp(88, mw - 32);
-            if px + btn_w > mx + mw - 16 {
-                px = mx + 16;
-                py += 29;
+            let btn_w = (lw + 22).clamp(88, max_chip_area_w);
+            if !cur_row.is_empty() && cur_x + btn_w > max_chip_area_w {
+                chip_rows.push(cur_row);
+                cur_row = Vec::new();
+                cur_x = 0;
             }
-            if py + 28 > my + mh - 52 {
-                break;
+            cur_row.push((cur_x, btn_w, m.clone()));
+            cur_x += btn_w + 8;
+        }
+        if !cur_row.is_empty() {
+            chip_rows.push(cur_row);
+        }
+
+        let row_step = 29;
+        let vis_rows = (grid_h / row_step).max(1) as usize;
+        let total_rows = chip_rows.len();
+        self.ai_cfg_models_total_rows = total_rows;
+        self.ai_cfg_models_max_visible = vis_rows;
+        let max_scroll = total_rows.saturating_sub(vis_rows);
+        if self.ai_cfg_models_scroll > max_scroll {
+            self.ai_cfg_models_scroll = max_scroll;
+        }
+
+        let mut py = grid_top;
+        for row_items in chip_rows
+            .iter()
+            .skip(self.ai_cfg_models_scroll)
+            .take(vis_rows)
+        {
+            for (rel_x, btn_w, m) in row_items {
+                let mbtn = Rect::new(grid_rect.x + *rel_x, py, *btn_w, 24);
+                let is_cur = m.eq_ignore_ascii_case(&active_model);
+                let hov = mbtn.contains(hx, hy);
+                canvas.stroke_rounded_rect(
+                    mbtn,
+                    5,
+                    if is_cur || hov {
+                        t.accent_blue
+                    } else {
+                        t.border_color
+                    },
+                    if is_cur {
+                        t.popup_hover_bg
+                    } else {
+                        t.editor_bg
+                    },
+                );
+                let (lw, _) = canvas.measure_text(m, FontStyle::CodeMono);
+                let txt_color = if is_cur { 0xFFFFFF } else { t.text_primary };
+                if lw <= *btn_w - 14 {
+                    canvas.draw_text_centered(mbtn, m, txt_color, FontStyle::CodeMono);
+                } else {
+                    canvas.draw_text_ellipsis(
+                        mbtn.x + 8,
+                        mbtn.y + 4,
+                        m,
+                        txt_color,
+                        (*btn_w - 16).max(24),
+                        FontStyle::CodeMono,
+                    );
+                }
+                self.hit_regions
+                    .push((mbtn, HitAction::SelectAgentModel(m.clone())));
             }
-            let mbtn = Rect::new(px, py, btn_w, 24);
-            let is_cur = m.eq_ignore_ascii_case(&active_model);
-            let hov = mbtn.contains(hx, hy);
-            canvas.stroke_rounded_rect(
-                mbtn,
+            py += row_step;
+        }
+
+        if total_rows > vis_rows {
+            let track_rect = Rect::new(
+                grid_rect.x + grid_rect.w - 6,
+                grid_top + 2,
                 5,
-                if is_cur || hov {
-                    t.accent_blue
-                } else {
-                    t.border_color
-                },
-                if is_cur {
-                    t.popup_hover_bg
-                } else {
-                    t.editor_bg
-                },
+                (grid_h - 4).max(16),
             );
-            canvas.draw_text_centered(
-                mbtn,
-                m,
-                if is_cur { 0xFFFFFF } else { t.text_primary },
-                FontStyle::CodeMono,
+            canvas.draw_vertical_scrollbar(
+                track_rect,
+                self.ai_cfg_models_scroll,
+                vis_rows,
+                total_rows,
+                t.border_color,
             );
-            self.hit_regions
-                .push((mbtn, HitAction::SelectAgentModel(m.clone())));
-            px += btn_w + 8;
+            self.ai_cfg_models_scroll_info = ScrollTrackInfo {
+                track: track_rect,
+                visible: vis_rows,
+                total: total_rows,
+            };
+            let hint = match self.ui_lang {
+                UiLanguage::ZhCn => {
+                    format!("共 {total_models} 个模型 · 支持滚轮或拖动滚动条浏览全部")
+                }
+                UiLanguage::EnUs => {
+                    format!("{total_models} models · Scroll or drag scrollbar to view all")
+                }
+            };
+            canvas.draw_text_ellipsis(
+                mx + 16,
+                my + mh - 34,
+                &hint,
+                t.text_muted,
+                mw - 220,
+                FontStyle::UiSmall,
+            );
+        } else {
+            self.ai_cfg_models_scroll_info = ScrollTrackInfo::default();
         }
 
         let save_btn = Rect::new(mx + mw - 188, my + mh - 40, 172, 28);
@@ -5400,5 +6080,85 @@ mod session_tab_scroll_tests {
         assert_eq!(shown, 3);
         assert_eq!(session_tab_scroll_including(5, &widths, avail), 3);
         assert_eq!(session_tab_scroll_reveal(1, 0, &widths, avail), 0);
+    }
+}
+
+#[cfg(test)]
+mod session_list_tests {
+    use super::{
+        build_session_list_rows, local_day_index, session_age_group, SessionAgeGroup, SessionListRow,
+    };
+
+    fn local_ms(day: i64, hour: i64, min: i64, offset: i64) -> u64 {
+        let secs = day * 86_400 + hour * 3600 + min * 60 - offset;
+        secs as u64 * 1000
+    }
+
+    #[test]
+    fn groups_by_local_day_and_collapses_older_than_seven_days() {
+        let offset = 8 * 3600;
+        let now = local_ms(20_000, 0, 30, offset);
+        assert_eq!(local_day_index(now, offset), 20_000);
+        let today_early = local_ms(20_000, 0, 10, offset);
+        let today_later = local_ms(20_000, 1, 10, offset);
+        let yesterday = local_ms(19_999, 23, 30, offset);
+        let week = local_ms(19_994, 12, 0, offset);
+        let older = local_ms(19_993, 12, 0, offset);
+        assert_eq!(
+            session_age_group(today_early, now, offset),
+            SessionAgeGroup::Today
+        );
+        assert_eq!(
+            session_age_group(yesterday, now, offset),
+            SessionAgeGroup::Yesterday
+        );
+        assert_eq!(session_age_group(week, now, offset), SessionAgeGroup::ThisWeek);
+        assert_eq!(session_age_group(older, now, offset), SessionAgeGroup::Older);
+        assert_eq!(session_age_group(0, now, offset), SessionAgeGroup::Today);
+
+        let items = [
+            (0, older),
+            (1, today_early),
+            (2, yesterday),
+            (3, week),
+            (4, today_later),
+        ];
+        let collapsed = build_session_list_rows(&items, now, offset, false);
+        assert!(collapsed.iter().any(|row| matches!(
+            row,
+            SessionListRow::Header {
+                group: SessionAgeGroup::Older,
+                count: 1,
+                collapsible: true,
+                expanded: false,
+            }
+        )));
+        assert!(!collapsed
+            .iter()
+            .any(|row| matches!(row, SessionListRow::Session(0))));
+        let visible_sessions: Vec<usize> = collapsed
+            .iter()
+            .filter_map(|row| match row {
+                SessionListRow::Session(idx) => Some(*idx),
+                SessionListRow::Header { .. } => None,
+            })
+            .collect();
+        assert_eq!(visible_sessions.first().copied(), Some(4));
+        assert!(visible_sessions.windows(2).all(|pair| {
+            let rank = |idx: usize| match idx {
+                4 | 1 => 0,
+                2 => 1,
+                3 => 2,
+                _ => 3,
+            };
+            let left = rank(pair[0]);
+            let right = rank(pair[1]);
+            left < right || (left == right && pair[0] == 4 && pair[1] == 1)
+        }));
+
+        let expanded = build_session_list_rows(&items, now, offset, true);
+        assert!(expanded
+            .iter()
+            .any(|row| matches!(row, SessionListRow::Session(0))));
     }
 }

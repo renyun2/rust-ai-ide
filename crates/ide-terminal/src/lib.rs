@@ -687,6 +687,31 @@ impl TerminalSession {
         self.active_tab = self.tabs.len() - 1;
     }
 
+    pub fn add_new_tab_in(&mut self, dir: &Path) {
+        let target_dir = if dir.is_dir() {
+            dir.to_path_buf()
+        } else {
+            dir.parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.cwd.clone())
+        };
+        let idx = self.tabs.len() + 1;
+        let dir_label = target_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Terminal");
+        let mut tab = LivePtyTab::new_lazy(
+            format!("{dir_label} ({idx})"),
+            &target_dir,
+            self.on_output.clone(),
+        );
+        tab.set_extra_env(self.extra_env.clone());
+        tab.ensure_spawned();
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+    }
+
     pub fn close_tab(&mut self, idx: usize) {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;

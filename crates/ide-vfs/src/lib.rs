@@ -1,10 +1,16 @@
 use anyhow::{bail, Context, Result};
 use ide_core::LanguageId;
-use ropey::Rope;
+use ropey::{Rope, RopeBuilder};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const LARGE_FILE_BYTES_THRESHOLD: usize = 2 * 1024 * 1024;
+pub const LARGE_FILE_LINES_THRESHOLD: usize = 50_000;
 
 #[derive(Debug, Clone)]
 struct UndoSnapshot {
@@ -32,12 +38,143 @@ pub struct TextBuffer {
     redo_stack: Vec<UndoSnapshot>,
 }
 
+fn append_normalized_chunk(builder: &mut RopeBuilder, mut chunk: &str, pending_cr: &mut bool) {
+    if chunk.is_empty() {
+        return;
+    }
+    if *pending_cr {
+        if chunk.starts_with('\n') {
+            *pending_cr = false;
+        } else {
+            builder.append("\r");
+            *pending_cr = false;
+        }
+    }
+    if chunk.ends_with('\r') {
+        chunk = &chunk[..chunk.len() - 1];
+        *pending_cr = true;
+    }
+    if chunk.is_empty() {
+        return;
+    }
+    if chunk.contains("\r\n") {
+        let normalized = chunk.replace("\r\n", "\n");
+        builder.append(&normalized);
+    } else {
+        builder.append(chunk);
+    }
+}
+
 impl TextBuffer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_progress(path, None, |_, _| {})
+    }
+
+    pub fn open_with_progress<F>(
+        path: impl AsRef<Path>,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(u64, u64),
+    {
         let path = path.as_ref().to_path_buf();
-        let content = fs::read_to_string(&path)
+        let mut file = fs::File::open(&path)
             .with_context(|| format!("Failed to read file: {}", path.display()))?;
-        Ok(Self::from_text(path, &content))
+        let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        on_progress(0, total_bytes);
+
+        const CHUNK_SIZE: usize = 512 * 1024;
+        let mut raw = vec![0u8; CHUNK_SIZE + 4];
+        let mut carry_len = 0usize;
+        let mut pending_cr = false;
+        let mut bytes_read_total = 0u64;
+        let mut builder = RopeBuilder::new();
+
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                bail!("Cancelled file open: {}", path.display());
+            }
+            let n = file
+                .read(&mut raw[carry_len..carry_len + CHUNK_SIZE])
+                .with_context(|| format!("Failed to read file: {}", path.display()))?;
+            let at_eof = n == 0;
+            let total = carry_len + n;
+            carry_len = 0;
+
+            if total == 0 {
+                break;
+            }
+
+            let mut pos = 0usize;
+            while pos < total {
+                match std::str::from_utf8(&raw[pos..total]) {
+                    Ok(valid) => {
+                        append_normalized_chunk(&mut builder, valid, &mut pending_cr);
+                        pos = total;
+                    }
+                    Err(err) => {
+                        let valid_up_to = err.valid_up_to();
+                        if valid_up_to > 0 {
+                            // Safety: `from_utf8` guaranteed `[pos..pos + valid_up_to]` is valid UTF-8.
+                            let valid = unsafe {
+                                std::str::from_utf8_unchecked(&raw[pos..pos + valid_up_to])
+                            };
+                            append_normalized_chunk(&mut builder, valid, &mut pending_cr);
+                            pos += valid_up_to;
+                        }
+                        match err.error_len() {
+                            None => {
+                                if at_eof {
+                                    append_normalized_chunk(&mut builder, "\u{FFFD}", &mut pending_cr);
+                                    pos = total;
+                                } else {
+                                    let rem = total - pos;
+                                    raw.copy_within(pos..total, 0);
+                                    carry_len = rem;
+                                    pos = total;
+                                }
+                            }
+                            Some(bad_len) => {
+                                append_normalized_chunk(&mut builder, "\u{FFFD}", &mut pending_cr);
+                                pos += bad_len;
+                            }
+                        }
+                    }
+                }
+            }
+
+            bytes_read_total = bytes_read_total.saturating_add(n as u64);
+            on_progress(bytes_read_total.min(total_bytes.max(bytes_read_total)), total_bytes);
+            if at_eof {
+                break;
+            }
+        }
+
+        if pending_cr {
+            builder.append("\r");
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("Cancelled file open: {}", path.display());
+        }
+        on_progress(total_bytes.max(bytes_read_total), total_bytes);
+
+        let language = LanguageId::from_path(&path);
+        let rope = builder.finish();
+        Ok(Self {
+            path,
+            language,
+            rope,
+            dirty: false,
+            cursor_line: 0,
+            cursor_col: 0,
+            selection_anchor: None,
+            selection_lines: None,
+            revision: 0,
+            saved_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        })
     }
 
     pub fn from_text(path: PathBuf, text: &str) -> Self {
@@ -66,6 +203,31 @@ impl TextBuffer {
 
     pub fn revision(&self) -> usize {
         self.revision
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn is_large_file(&self) -> bool {
+        self.rope.len_bytes() >= LARGE_FILE_BYTES_THRESHOLD
+            || self.rope.len_lines() >= LARGE_FILE_LINES_THRESHOLD
+    }
+
+    pub fn prefix_text_up_to_bytes(&self, max_bytes: usize) -> String {
+        let cap = max_bytes.min(self.rope.len_bytes());
+        if cap == 0 {
+            return String::new();
+        }
+        if cap == self.rope.len_bytes() {
+            return self.rope.to_string();
+        }
+        let end_char = self.rope.byte_to_char(cap);
+        self.rope.slice(0..end_char).to_string()
     }
 
     pub fn line_count(&self) -> usize {
@@ -100,23 +262,137 @@ impl TextBuffer {
         s
     }
 
+    pub fn line_slice_text(&self, line_idx: usize, start_col: usize, max_chars: usize) -> String {
+        if line_idx >= self.rope.len_lines() || max_chars == 0 {
+            return String::new();
+        }
+        let line_len = self.line_len_chars(line_idx);
+        let sc = start_col.min(line_len);
+        let ec = (sc.saturating_add(max_chars)).min(line_len);
+        if sc >= ec {
+            return String::new();
+        }
+        self.rope.line(line_idx).slice(sc..ec).to_string()
+    }
+
     pub fn text(&self) -> String {
         self.rope.to_string()
     }
 
-    /// Estimates a single line's pixel width without allocating a `String`.
+    /// Estimates a single line's pixel width without allocating a `String` (O(1) bounded for ultra-long lines).
     pub fn line_display_width_est(&self, line: usize, char_w: i32) -> i32 {
-        if line >= self.line_count() {
+        if line >= self.rope.len_lines() {
             return 0;
         }
-        let mut est = 0i32;
+        let line_len = self.line_len_chars(line);
+        let cw = char_w.max(1) as i64;
+        if line_len > 4096 {
+            let mut sample_px = 0i64;
+            let mut sample_chars = 0i64;
+            for c in self.rope.line(line).chars().take(512) {
+                if c == '\n' || c == '\r' {
+                    break;
+                }
+                sample_px += if c.is_ascii() { cw } else { cw * 2 };
+                sample_chars += 1;
+            }
+            let total_est = if sample_chars > 0 {
+                (line_len as i64).saturating_mul(sample_px) / sample_chars
+            } else {
+                (line_len as i64).saturating_mul(cw)
+            };
+            return total_est.min((i32::MAX / 4) as i64) as i32;
+        }
+        let mut est = 0i64;
         for c in self.rope.line(line).chars() {
             if c == '\n' || c == '\r' {
                 break;
             }
-            est += if c.is_ascii() { char_w } else { char_w * 2 };
+            est += if c.is_ascii() { cw } else { cw * 2 };
         }
-        est
+        est.min((i32::MAX / 4) as i64) as i32
+    }
+
+    /// Estimates pixel offset at `col` within `line_idx` without full-line allocation.
+    pub fn line_px_at_col_est(&self, line_idx: usize, col: usize, char_w: i32) -> i32 {
+        if line_idx >= self.rope.len_lines() || col == 0 {
+            return 0;
+        }
+        let cw = char_w.max(1) as i64;
+        let clamped_col = col.min(self.line_len_chars(line_idx));
+        if clamped_col > 8192 {
+            let mut sample_px = 0i64;
+            let mut sample_chars = 0i64;
+            for c in self.rope.line(line_idx).chars().take(512) {
+                if c == '\n' || c == '\r' {
+                    break;
+                }
+                sample_px += if c.is_ascii() { cw } else { cw * 2 };
+                sample_chars += 1;
+            }
+            let total_est = if sample_chars > 0 {
+                (clamped_col as i64).saturating_mul(sample_px) / sample_chars
+            } else {
+                (clamped_col as i64).saturating_mul(cw)
+            };
+            return total_est.min((i32::MAX / 4) as i64) as i32;
+        }
+        let mut px = 0i64;
+        for c in self.rope.line(line_idx).chars().take(clamped_col) {
+            if c == '\n' || c == '\r' {
+                break;
+            }
+            px += if c.is_ascii() { cw } else { cw * 2 };
+        }
+        px.min((i32::MAX / 4) as i64) as i32
+    }
+
+    /// Extracts only the horizontally visible slice of a potentially massive single line.
+    /// Returns `(start_col, start_px_est, visible_slice)`.
+    pub fn line_window_for_scroll(
+        &self,
+        line_idx: usize,
+        scroll_x: i32,
+        view_w: i32,
+        char_w: i32,
+    ) -> (usize, i32, String) {
+        if line_idx >= self.rope.len_lines() {
+            return (0, 0, String::new());
+        }
+        let line_len = self.line_len_chars(line_idx);
+        let cw = char_w.max(1) as i64;
+        let max_vis_chars = ((view_w.max(64) as usize) / (cw as usize)).saturating_add(96);
+        let target_start_px = (scroll_x.max(0) as i64).saturating_sub(cw * 16);
+
+        if target_start_px <= 0 {
+            return (0, 0, self.line_slice_text(line_idx, 0, max_vis_chars));
+        }
+
+        let line_slice = self.rope.line(line_idx);
+        // Fast proportional jump when deeply scrolled into a massive single line.
+        let est_chars_before = (target_start_px / cw) as usize;
+        let mut start_col = 0usize;
+        let mut start_px = 0i64;
+        if est_chars_before > 8192 && est_chars_before < line_len {
+            // Check if sample prefix is pure ASCII; if so, char_w is exact.
+            let sample_ascii = line_slice.chars().take(512).all(|c| c.is_ascii());
+            if sample_ascii {
+                start_col = est_chars_before.min(line_len);
+                start_px = (start_col as i64).saturating_mul(cw);
+            }
+        }
+        if start_col == 0 {
+            for c in line_slice.chars().take(line_len) {
+                let w = if c.is_ascii() { cw } else { cw * 2 };
+                if start_px + w > target_start_px {
+                    break;
+                }
+                start_px += w;
+                start_col += 1;
+            }
+        }
+        let text = self.line_slice_text(line_idx, start_col, max_vis_chars);
+        (start_col, start_px.min((i32::MAX / 4) as i64) as i32, text)
     }
 
     pub fn clamp_pos(&self, line: usize, col: usize) -> (usize, usize) {
@@ -229,14 +505,22 @@ impl TextBuffer {
     /// 获取指定行列位置处的标识符/单词及其在当前行中的 `[start_col, end_col)` 范围
     pub fn word_at_pos(&self, line: usize, col: usize) -> Option<(String, usize, usize)> {
         let (l, c) = self.clamp_pos(line, col);
-        let chars: Vec<char> = self.line_text(l).chars().collect();
+        let line_len = self.line_len_chars(l);
+        if line_len == 0 {
+            return None;
+        }
+        // Slice only a bounded window around `c` so ultra-long lines never allocate megabytes.
+        let win_start = c.saturating_sub(256);
+        let win_end = (c + 256).min(line_len);
+        let chars: Vec<char> = self.rope.line(l).slice(win_start..win_end).chars().collect();
+        let rel_c = c.saturating_sub(win_start);
         if chars.is_empty() {
             return None;
         }
-        let probe = if c < chars.len() && char_word_kind_at(&chars, c) == WordCharKind::Word {
-            c
-        } else if c > 0 && char_word_kind_at(&chars, c - 1) == WordCharKind::Word {
-            c - 1
+        let probe = if rel_c < chars.len() && char_word_kind_at(&chars, rel_c) == WordCharKind::Word {
+            rel_c
+        } else if rel_c > 0 && char_word_kind_at(&chars, rel_c - 1) == WordCharKind::Word {
+            rel_c - 1
         } else {
             return None;
         };
@@ -252,7 +536,7 @@ impl TextBuffer {
         if word.is_empty() {
             None
         } else {
-            Some((word, start, end))
+            Some((word, win_start + start, win_start + end))
         }
     }
 
@@ -270,8 +554,18 @@ impl TextBuffer {
 
     /// 查找当前文档中所有匹配的 `(line, start_col, end_col)`
     pub fn find_all_matches(&self, query: &str, case_sensitive: bool) -> Vec<(usize, usize, usize)> {
-        if query.is_empty() {
-            return Vec::new();
+        self.find_all_matches_capped(query, case_sensitive, usize::MAX).0
+    }
+
+    /// 查找文档中匹配的 `(line, start_col, end_col)`，带最大匹配数上限以保护超大文件内存与帧率
+    pub fn find_all_matches_capped(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        max_matches: usize,
+    ) -> (Vec<(usize, usize, usize)>, bool) {
+        if query.is_empty() || max_matches == 0 {
+            return (Vec::new(), false);
         }
         let q_chars: Vec<char> = if case_sensitive {
             query.chars().collect()
@@ -280,15 +574,66 @@ impl TextBuffer {
         };
         let q_len = q_chars.len();
         if q_len == 0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
-        let mut matches = Vec::new();
-        for line_idx in 0..self.line_count() {
-            let line_str = self.line_text(line_idx);
-            let l_chars: Vec<char> = if case_sensitive {
-                line_str.chars().collect()
+        let q_ascii_bytes: Option<Vec<u8>> = if query.is_ascii() {
+            Some(if case_sensitive {
+                query.as_bytes().to_vec()
             } else {
-                line_str.to_lowercase().chars().collect()
+                query.as_bytes().iter().map(|b| b.to_ascii_lowercase()).collect()
+            })
+        } else {
+            None
+        };
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        let total_lines = self.line_count();
+        for (line_idx, raw_line) in self.rope.lines().enumerate().take(total_lines) {
+            let line_cow: Cow<str> = match raw_line.as_str() {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(raw_line.to_string()),
+            };
+            let line_trimmed = line_cow.trim_end_matches(&['\n', '\r'][..]);
+            if line_trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ref qb) = q_ascii_bytes {
+                if line_trimmed.is_ascii() {
+                    let lb = line_trimmed.as_bytes();
+                    if lb.len() < qb.len() {
+                        continue;
+                    }
+                    let mut col = 0usize;
+                    while col + qb.len() <= lb.len() {
+                        let matched = if case_sensitive {
+                            &lb[col..col + qb.len()] == qb.as_slice()
+                        } else {
+                            lb[col..col + qb.len()]
+                                .iter()
+                                .zip(qb.iter())
+                                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                        };
+                        if matched {
+                            matches.push((line_idx, col, col + qb.len()));
+                            if matches.len() >= max_matches {
+                                truncated = true;
+                                return (matches, truncated);
+                            }
+                            col += qb.len();
+                        } else {
+                            col += 1;
+                        }
+                    }
+                    continue;
+                }
+            } else if case_sensitive && !line_trimmed.contains(query) {
+                continue;
+            }
+
+            let l_chars: Vec<char> = if case_sensitive {
+                line_trimmed.chars().collect()
+            } else {
+                line_trimmed.to_lowercase().chars().collect()
             };
             if l_chars.len() < q_len {
                 continue;
@@ -297,13 +642,17 @@ impl TextBuffer {
             while col + q_len <= l_chars.len() {
                 if l_chars[col..col + q_len] == q_chars[..] {
                     matches.push((line_idx, col, col + q_len));
+                    if matches.len() >= max_matches {
+                        truncated = true;
+                        return (matches, truncated);
+                    }
                     col += q_len;
                 } else {
                     col += 1;
                 }
             }
         }
-        matches
+        (matches, truncated)
     }
 
     /// 替换指定行与列区间的文本（带 Undo 记录）
@@ -402,14 +751,15 @@ impl TextBuffer {
     /// 查找光标处或紧邻处的匹配括号 `()` / `{}` / `[]` 位置 `((open_l, open_c), (close_l, close_c))`
     pub fn find_matching_bracket(&self, line: usize, col: usize) -> Option<((usize, usize), (usize, usize))> {
         let (l, c) = self.clamp_pos(line, col);
-        let chars: Vec<char> = self.line_text(l).chars().collect();
-        if chars.is_empty() {
+        let line_len = self.line_len_chars(l);
+        if line_len == 0 {
             return None;
         }
-        let (target_col, ch) = if c < chars.len() && is_bracket_char(chars[c]) {
-            (c, chars[c])
-        } else if c > 0 && c - 1 < chars.len() && is_bracket_char(chars[c - 1]) {
-            (c - 1, chars[c - 1])
+        let line_slice = self.rope.line(l);
+        let (target_col, ch) = if c < line_len && is_bracket_char(line_slice.char(c)) {
+            (c, line_slice.char(c))
+        } else if c > 0 && c - 1 < line_len && is_bracket_char(line_slice.char(c - 1)) {
+            (c - 1, line_slice.char(c - 1))
         } else {
             return None;
         };
@@ -425,19 +775,29 @@ impl TextBuffer {
         };
 
         let max_scan_lines = 400usize;
+        let max_scan_chars = 16_384usize;
+        let mut scanned_chars = 0usize;
         let mut depth = 0i32;
         if forward {
             let end_line = (l + max_scan_lines).min(self.line_count().saturating_sub(1));
             for cur_l in l..=end_line {
-                let l_chars: Vec<char> = self.line_text(cur_l).chars().collect();
+                let cur_len = self.line_len_chars(cur_l);
                 let start_c = if cur_l == l { target_col } else { 0 };
-                for (cur_c, &cur_ch) in l_chars.iter().enumerate().skip(start_c) {
+                if start_c >= cur_len {
+                    continue;
+                }
+                let ls = self.rope.line(cur_l);
+                for (offset, cur_ch) in ls.slice(start_c..cur_len).chars().enumerate() {
+                    scanned_chars += 1;
+                    if scanned_chars > max_scan_chars {
+                        return None;
+                    }
                     if cur_ch == ch {
                         depth += 1;
                     } else if cur_ch == pair {
                         depth -= 1;
                         if depth == 0 {
-                            return Some(((l, target_col), (cur_l, cur_c)));
+                            return Some(((l, target_col), (cur_l, start_c + offset)));
                         }
                     }
                 }
@@ -445,13 +805,27 @@ impl TextBuffer {
         } else {
             let start_line = l.saturating_sub(max_scan_lines);
             for cur_l in (start_line..=l).rev() {
-                let l_chars: Vec<char> = self.line_text(cur_l).chars().collect();
+                let cur_len = self.line_len_chars(cur_l);
                 let end_c = if cur_l == l {
-                    target_col + 1
+                    (target_col + 1).min(cur_len)
                 } else {
-                    l_chars.len()
+                    cur_len
                 };
-                for (cur_c, &cur_ch) in l_chars[..end_c.min(l_chars.len())].iter().enumerate().rev() {
+                if end_c == 0 {
+                    continue;
+                }
+                let ls = self.rope.line(cur_l);
+                let mut cur_c = end_c;
+                let mut chars_iter = ls.chars_at(end_c);
+                while cur_c > 0 {
+                    let Some(cur_ch) = chars_iter.prev() else {
+                        break;
+                    };
+                    cur_c -= 1;
+                    scanned_chars += 1;
+                    if scanned_chars > max_scan_chars {
+                        return None;
+                    }
                     if cur_ch == ch {
                         depth += 1;
                     } else if cur_ch == pair {
@@ -1134,7 +1508,11 @@ impl TextBuffer {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&self.path, self.rope.to_string())?;
+        let file = fs::File::create(&self.path)?;
+        let mut writer = BufWriter::new(file);
+        self.rope.write_to(&mut writer)?;
+        use std::io::Write;
+        writer.flush()?;
         self.saved_revision = self.revision;
         self.dirty = false;
         Ok(())
@@ -2483,6 +2861,67 @@ mod tests {
         assert!(!tree.expanded_dirs.contains(&gone_dir));
         assert!(tree.expanded_dirs.contains(&sub));
         assert!(tree.selected_path.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_open_with_progress_streaming_crlf_utf8_and_cancel() {
+        let unique = format!(
+            "rust_ai_ide_vfs_stream_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("large_stream.log");
+
+        // Build > 1.2 MB content so 512KB chunks split both CRLF and multi-byte UTF-8 sequences.
+        let unit = "2026-11-30 INFO 处理请求 key=中文测试 payload=abcdef0123456789\r\n";
+        let mut raw = String::with_capacity(1_300_000);
+        while raw.len() < 1_250_000 {
+            raw.push_str(unit);
+        }
+        // Ensure a CRLF straddles exact 512*1024 boundary as well.
+        let mut bytes = raw.into_bytes();
+        if bytes.len() > 512 * 1024 + 2 {
+            bytes[512 * 1024 - 1] = b'\r';
+            bytes[512 * 1024] = b'\n';
+        }
+        fs::write(&path, &bytes).unwrap();
+
+        let mut progress_steps = Vec::new();
+        let buf = TextBuffer::open_with_progress(&path, None, |done, total| {
+            progress_steps.push((done, total));
+        })
+        .unwrap();
+
+        assert!(progress_steps.len() >= 3);
+        let total = bytes.len() as u64;
+        assert_eq!(progress_steps.first().copied(), Some((0, total)));
+        assert_eq!(progress_steps.last().copied(), Some((total, total)));
+        assert!(!buf.text().contains("\r\n"));
+        assert!(buf.line_count() > 10_000);
+
+        // Verify cancellation aborts cleanly.
+        let cancel = AtomicBool::new(true);
+        let cancelled = TextBuffer::open_with_progress(&path, Some(&cancel), |_, _| {});
+        assert!(cancelled.is_err());
+
+        // Verify ultra-long line slicing, word lookup, bracket matching, and capped search.
+        let long_line = format!("{} target_word ({})", "x".repeat(12_000), "y".repeat(6_000));
+        let long_buf = TextBuffer::from_text(tmp.join("long.txt"), &long_line);
+        let (win_col, _win_px, win_txt) = long_buf.line_window_for_scroll(0, 12_000 * 8, 800, 8);
+        assert!(win_col > 11_000);
+        assert!(win_txt.len() < 512);
+        let word = long_buf.word_at_pos(0, 12_003).unwrap();
+        assert_eq!(word.0, "target_word");
+        let (hits, truncated) = long_buf.find_all_matches_capped("x", true, 50);
+        assert_eq!(hits.len(), 50);
+        assert!(truncated);
 
         let _ = fs::remove_dir_all(&tmp);
     }

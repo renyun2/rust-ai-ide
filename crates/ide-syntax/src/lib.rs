@@ -379,6 +379,19 @@ pub fn highlight_line_with_state(
     if line.is_empty() {
         return Vec::new();
     }
+    if line.len() > 16 * 1024 {
+        return vec![HighlightSpan {
+            text: line.to_string(),
+            kind: TokenKind::Plain,
+        }];
+    }
+    // 超长单行保护：避免对数兆字节单行执行全量字符拆分与正则/词法分配
+    if line.len() > 16 * 1024 {
+        return vec![HighlightSpan {
+            text: line.to_string(),
+            kind: TokenKind::Plain,
+        }];
+    }
 
     match lang {
         LanguageId::Markdown => return highlight_markdown_line(line),
@@ -3080,8 +3093,30 @@ pub fn find_symbol_definition(
     None
 }
 
+/// 判断指定语言是否可能产生 Gutter 运行入口按钮（避免对 PlainText/Json 等大文件执行全量文本扫描）
+pub fn supports_runnable_gutter_entries(lang: LanguageId) -> bool {
+    matches!(
+        lang,
+        LanguageId::Rust
+            | LanguageId::Python
+            | LanguageId::TypeScript
+            | LanguageId::JavaScript
+            | LanguageId::Java
+            | LanguageId::Go
+            | LanguageId::Kotlin
+            | LanguageId::Dart
+            | LanguageId::C
+            | LanguageId::Cpp
+            | LanguageId::CSharp
+            | LanguageId::Shell
+    )
+}
+
 /// 识别源码中的可直接运行入口（IDEA 编辑器行号旁的绿色三角 ▶ 按钮）
 pub fn detect_runnable_gutter_entries(source: &str, lang: LanguageId) -> Vec<RunnableGutterEntry> {
+    if !supports_runnable_gutter_entries(lang) {
+        return Vec::new();
+    }
     let mut entries = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
 

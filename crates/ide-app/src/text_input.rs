@@ -52,6 +52,11 @@ pub struct TextInputField {
     coalesce: InputCoalesceKind,
     edit_seq: u64,
     wrap_cache: Option<WrappedLinesCache>,
+    scroll_follow_cursor: bool,
+}
+
+pub fn effective_wrap_width(avail_w: i32) -> i32 {
+    (avail_w - 4).max(24)
 }
 
 impl TextInputField {
@@ -80,6 +85,7 @@ impl TextInputField {
             coalesce: InputCoalesceKind::None,
             edit_seq: 0,
             wrap_cache: None,
+            scroll_follow_cursor: true,
         }
     }
 
@@ -101,6 +107,7 @@ impl TextInputField {
         self.selection_anchor = None;
         self.scroll_x = 0;
         self.scroll_y = 0;
+        self.scroll_follow_cursor = true;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.wrap_cache = None;
         self.reset_edit_history();
@@ -110,6 +117,7 @@ impl TextInputField {
         if self.text.is_empty() && self.cursor == 0 && self.selection_anchor.is_none() {
             self.scroll_x = 0;
             self.scroll_y = 0;
+            self.scroll_follow_cursor = true;
             self.history_cursor = None;
             self.end_coalesce();
             return;
@@ -120,6 +128,7 @@ impl TextInputField {
         self.selection_anchor = None;
         self.scroll_x = 0;
         self.scroll_y = 0;
+        self.scroll_follow_cursor = true;
         self.history_cursor = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.wrap_cache = None;
@@ -138,6 +147,7 @@ impl TextInputField {
         self.selection_anchor = None;
         self.scroll_x = 0;
         self.scroll_y = 0;
+        self.scroll_follow_cursor = true;
         self.history_cursor = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.wrap_cache = None;
@@ -214,6 +224,7 @@ impl TextInputField {
 
     pub fn select_all(&mut self) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         let len = self.char_len();
         if len == 0 {
             self.selection_anchor = None;
@@ -253,6 +264,7 @@ impl TextInputField {
         self.cursor += norm.chars().count();
         self.selection_anchor = None;
         self.history_cursor = None;
+        self.scroll_follow_cursor = true;
         self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
@@ -267,6 +279,7 @@ impl TextInputField {
             InputCoalesceKind::DeleteBack
         });
         if self.delete_selection_internal() {
+            self.scroll_follow_cursor = true;
             return;
         }
         let end_b = char_to_byte_idx(&self.text, self.cursor);
@@ -274,6 +287,7 @@ impl TextInputField {
         self.text.replace_range(start_b..end_b, "");
         self.cursor -= 1;
         self.history_cursor = None;
+        self.scroll_follow_cursor = true;
         self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
@@ -288,12 +302,14 @@ impl TextInputField {
             InputCoalesceKind::DeleteForward
         });
         if self.delete_selection_internal() {
+            self.scroll_follow_cursor = true;
             return;
         }
         let start_b = char_to_byte_idx(&self.text, self.cursor);
         let end_b = char_to_byte_idx(&self.text, self.cursor + 1);
         self.text.replace_range(start_b..end_b, "");
         self.history_cursor = None;
+        self.scroll_follow_cursor = true;
         self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
@@ -303,6 +319,7 @@ impl TextInputField {
         }
         self.note_edit_boundary(InputCoalesceKind::None);
         if self.delete_selection_internal() {
+            self.scroll_follow_cursor = true;
             return;
         }
         let target = self.prev_word_boundary(self.cursor);
@@ -311,6 +328,7 @@ impl TextInputField {
         self.text.replace_range(start_b..end_b, "");
         self.cursor = target;
         self.history_cursor = None;
+        self.scroll_follow_cursor = true;
         self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
@@ -320,6 +338,7 @@ impl TextInputField {
         }
         self.note_edit_boundary(InputCoalesceKind::None);
         if self.delete_selection_internal() {
+            self.scroll_follow_cursor = true;
             return;
         }
         let target = self.next_word_boundary(self.cursor);
@@ -327,6 +346,7 @@ impl TextInputField {
         let end_b = char_to_byte_idx(&self.text, target);
         self.text.replace_range(start_b..end_b, "");
         self.history_cursor = None;
+        self.scroll_follow_cursor = true;
         self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
@@ -334,11 +354,13 @@ impl TextInputField {
         let text = self.selected_text()?;
         self.note_edit_boundary(InputCoalesceKind::None);
         self.delete_selection_internal();
+        self.scroll_follow_cursor = true;
         Some(text)
     }
 
     pub fn move_left(&mut self, extend: bool) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         if !extend {
             if let Some((s, _)) = self.selected_range() {
                 self.cursor = s;
@@ -356,6 +378,7 @@ impl TextInputField {
 
     pub fn move_right(&mut self, extend: bool) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         let len = self.char_len();
         if !extend {
             if let Some((_, e)) = self.selected_range() {
@@ -374,6 +397,7 @@ impl TextInputField {
 
     pub fn move_word_left(&mut self, extend: bool) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         if extend && self.selection_anchor.is_none() {
             self.selection_anchor = Some(self.cursor);
         }
@@ -385,6 +409,7 @@ impl TextInputField {
 
     pub fn move_word_right(&mut self, extend: bool) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         if extend && self.selection_anchor.is_none() {
             self.selection_anchor = Some(self.cursor);
         }
@@ -396,6 +421,7 @@ impl TextInputField {
 
     pub fn move_home(&mut self, extend: bool) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         if extend && self.selection_anchor.is_none() {
             self.selection_anchor = Some(self.cursor);
         }
@@ -416,6 +442,7 @@ impl TextInputField {
 
     pub fn move_end(&mut self, extend: bool) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         if extend && self.selection_anchor.is_none() {
             self.selection_anchor = Some(self.cursor);
         }
@@ -434,6 +461,42 @@ impl TextInputField {
         }
     }
 
+    pub fn wrapped_line_count(
+        &mut self,
+        canvas: &SurfaceCanvas,
+        avail_width: i32,
+        style: FontStyle,
+    ) -> usize {
+        if self.text.is_empty() {
+            return 1;
+        }
+        let wrap_w = effective_wrap_width(avail_width);
+        self.ensure_wrapped_lines_cached(canvas, wrap_w, style)
+            .len()
+            .max(1)
+    }
+
+    pub fn scroll_wrapped_by(&mut self, delta_lines: isize, visible_lines: usize) -> bool {
+        let total = self
+            .wrap_cache
+            .as_ref()
+            .filter(|c| c.edit_seq == self.edit_seq)
+            .map(|c| c.segs.len())
+            .unwrap_or_else(|| self.text.split('\n').count().max(1));
+        let max_scroll = total.saturating_sub(visible_lines.max(1));
+        if max_scroll == 0 {
+            return false;
+        }
+        let next = if delta_lines < 0 {
+            self.scroll_y.saturating_sub((-delta_lines) as usize)
+        } else {
+            (self.scroll_y + delta_lines as usize).min(max_scroll)
+        };
+        self.scroll_y = next;
+        self.scroll_follow_cursor = false;
+        true
+    }
+
     pub fn move_vertical_in_wrapped(
         &mut self,
         delta_lines: isize,
@@ -444,8 +507,9 @@ impl TextInputField {
     ) -> bool {
         self.end_coalesce();
         let cur = self.cursor;
+        let wrap_w = effective_wrap_width(max_width);
         let (target_start_char, target_len) = {
-            let segs = self.ensure_wrapped_lines_cached(canvas, max_width, style);
+            let segs = self.ensure_wrapped_lines_cached(canvas, wrap_w, style);
             if segs.is_empty() {
                 return false;
             }
@@ -454,9 +518,16 @@ impl TextInputField {
             if target_line < 0 || target_line >= segs.len() as isize {
                 return false;
             }
-            let seg = &segs[target_line as usize];
+            let target_idx = target_line as usize;
+            let seg = &segs[target_idx];
             let seg_len = seg.end_char.saturating_sub(seg.start_char);
-            (seg.start_char, cur_col_chars.min(seg_len))
+            let is_last = target_idx + 1 == segs.len();
+            let max_col = if is_last || seg.hard_break_end {
+                seg_len
+            } else {
+                seg_len.saturating_sub(1)
+            };
+            (seg.start_char, cur_col_chars.min(max_col))
         };
         let next_cursor = target_start_char + target_len;
 
@@ -466,11 +537,13 @@ impl TextInputField {
             self.selection_anchor = None;
         }
         self.cursor = next_cursor;
+        self.scroll_follow_cursor = true;
         true
     }
 
     pub fn set_cursor_at(&mut self, char_idx: usize, extend: bool) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         let clamped = char_idx.min(self.char_len());
         if extend {
             if self.selection_anchor.is_none() {
@@ -484,6 +557,7 @@ impl TextInputField {
 
     pub fn select_word_at(&mut self, char_idx: usize) {
         self.end_coalesce();
+        self.scroll_follow_cursor = true;
         let chars: Vec<char> = self.text.chars().collect();
         if chars.is_empty() {
             self.cursor = 0;
@@ -521,6 +595,7 @@ impl TextInputField {
             self.select_all();
             return;
         }
+        self.scroll_follow_cursor = true;
         let chars: Vec<char> = self.text.chars().collect();
         if chars.is_empty() {
             self.cursor = 0;
@@ -546,7 +621,7 @@ impl TextInputField {
         max_width: i32,
         style: FontStyle,
     ) -> &[WrappedLineSeg] {
-        let max_w = max_width.max(40);
+        let max_w = max_width.max(24);
         let scale_bits = canvas.scale_factor.to_bits();
         let hit = self.wrap_cache.as_ref().is_some_and(|c| {
             c.edit_seq == self.edit_seq
@@ -573,84 +648,7 @@ impl TextInputField {
         max_width: i32,
         style: FontStyle,
     ) -> Vec<WrappedLineSeg> {
-        let max_w = max_width.max(40);
-        let mut out = Vec::new();
-        let raw_lines: Vec<&str> = self.text.split('\n').collect();
-        let total_lines = raw_lines.len();
-        let mut line_start_char = 0usize;
-
-        for (line_idx, raw_segment) in raw_lines.into_iter().enumerate() {
-            let seg_chars_total = raw_segment.chars().count();
-            let line_end_char = line_start_char + seg_chars_total;
-            let has_trailing_nl = line_idx + 1 < total_lines;
-
-            if raw_segment.is_empty() {
-                out.push(WrappedLineSeg {
-                    start_char: line_start_char,
-                    end_char: line_start_char,
-                    text: String::new(),
-                    hard_break_end: has_trailing_nl,
-                });
-            } else {
-                let (full_w, _) = canvas.measure_text(raw_segment, style);
-                if full_w <= max_w {
-                    out.push(WrappedLineSeg {
-                        start_char: line_start_char,
-                        end_char: line_end_char,
-                        text: raw_segment.to_string(),
-                        hard_break_end: has_trailing_nl,
-                    });
-                } else {
-                    let mut rem = raw_segment;
-                    let mut seg_start = line_start_char;
-                    while !rem.is_empty() {
-                        let (rw, _) = canvas.measure_text(rem, style);
-                        if rw <= max_w {
-                            out.push(WrappedLineSeg {
-                                start_char: seg_start,
-                                end_char: line_end_char,
-                                text: rem.to_string(),
-                                hard_break_end: has_trailing_nl,
-                            });
-                            break;
-                        }
-                        let mut take_n = canvas
-                            .measure_caret_col_in_line(rem, max_w, style)
-                            .max(1);
-                        let rem_len = line_end_char - seg_start;
-                        if take_n >= rem_len {
-                            take_n = rem_len.saturating_sub(1).max(1);
-                        }
-                        let mut byte_cut = char_to_byte_idx(rem, take_n);
-                        if take_n > 1 && canvas.measure_text(&rem[..byte_cut], style).0 > max_w {
-                            take_n -= 1;
-                            byte_cut = char_to_byte_idx(rem, take_n);
-                        }
-                        let (cand, rest) = rem.split_at(byte_cut);
-                        let split_at = seg_start + take_n;
-                        out.push(WrappedLineSeg {
-                            start_char: seg_start,
-                            end_char: split_at,
-                            text: cand.to_string(),
-                            hard_break_end: false,
-                        });
-                        seg_start = split_at;
-                        rem = rest;
-                    }
-                }
-            }
-            line_start_char = line_end_char + 1;
-        }
-
-        if out.is_empty() {
-            out.push(WrappedLineSeg {
-                start_char: 0,
-                end_char: 0,
-                text: String::new(),
-                hard_break_end: false,
-            });
-        }
-        out
+        wrap_text_segments(&self.text, canvas, max_width, style)
     }
 
     #[cfg(test)]
@@ -704,7 +702,8 @@ impl TextInputField {
         visible_lines: usize,
         style: FontStyle,
     ) -> usize {
-        let segs = self.compute_wrapped_lines(canvas, max_width, style);
+        let wrap_w = effective_wrap_width(max_width);
+        let segs = self.compute_wrapped_lines(canvas, wrap_w, style);
         let rel_row = ((click_y - text_y).max(0) / line_h.max(1)) as usize;
         let max_scroll = segs.len().saturating_sub(visible_lines.max(1));
         let scroll = self.scroll_y.min(max_scroll);
@@ -847,7 +846,7 @@ impl TextInputField {
         (caret_x, text_y + line_h + 2)
     }
 
-    /// 渲染多行自适应折行输入框（带选区与精确光标跟踪）；返回 IME 锚点坐标
+    /// 渲染多行自适应折行输入框（带选区、精确光标跟踪与溢出滚动条）；返回 IME 锚点坐标
     pub fn render_multiline(
         &mut self,
         canvas: &mut SurfaceCanvas,
@@ -862,43 +861,60 @@ impl TextInputField {
         caret_color: u32,
         style: FontStyle,
     ) -> (i32, i32) {
-        let max_lines = (text_rect.h / line_h).max(1) as usize;
+        let max_lines = (text_rect.h / line_h.max(1)).max(1) as usize;
+        let wrap_w = effective_wrap_width(text_rect.w);
+        let caret_h = (line_h - 3).clamp(12, 18);
+        let caret_dy = ((line_h - caret_h) / 2).max(1);
         if self.text.is_empty() {
-            canvas.draw_text_styled(
-                text_rect.x,
-                text_rect.y,
-                placeholder,
-                placeholder_color,
-                text_rect.w,
-                style,
-            );
+            let ph_segs = wrap_text_segments(placeholder, canvas, wrap_w, style);
+            let mut py = text_rect.y;
+            for seg in ph_segs.iter().take(max_lines) {
+                if !seg.text.is_empty() {
+                    canvas.draw_text_styled(
+                        text_rect.x,
+                        py,
+                        &seg.text,
+                        placeholder_color,
+                        text_rect.w,
+                        style,
+                    );
+                }
+                py += line_h;
+            }
             if focused && caret_visible {
-                canvas.fill_rect(Rect::new(text_rect.x, text_rect.y + 1, 2, 15), caret_color);
+                canvas.fill_rect(
+                    Rect::new(text_rect.x, text_rect.y + caret_dy, 2, caret_h),
+                    caret_color,
+                );
             }
             return (text_rect.x, text_rect.y + line_h);
         }
 
         let cursor = self.cursor.min(self.char_len());
         let scroll_y = self.scroll_y;
+        let follow_cursor = self.scroll_follow_cursor;
         let sel = self.selected_range();
         let total_segs;
         let (cur_line, cur_col);
         let next_scroll_y;
+        let max_scroll;
         let mut ime = (text_rect.x, text_rect.y + line_h);
         let mut y = text_rect.y;
 
         {
-            let segs = self.ensure_wrapped_lines_cached(canvas, text_rect.w, style);
+            let segs = self.ensure_wrapped_lines_cached(canvas, wrap_w, style);
             total_segs = segs.len();
             (cur_line, cur_col) = cursor_line_and_col_from_segs(cursor, segs);
 
             let mut sy = scroll_y;
-            if cur_line < sy {
-                sy = cur_line;
-            } else if cur_line >= sy + max_lines {
-                sy = cur_line + 1 - max_lines;
+            if follow_cursor {
+                if cur_line < sy {
+                    sy = cur_line;
+                } else if cur_line >= sy + max_lines {
+                    sy = cur_line + 1 - max_lines;
+                }
             }
-            let max_scroll = total_segs.saturating_sub(max_lines);
+            max_scroll = total_segs.saturating_sub(max_lines);
             if sy > max_scroll {
                 sy = max_scroll;
             }
@@ -929,7 +945,14 @@ impl TextInputField {
                 }
 
                 if !seg.text.is_empty() {
-                    canvas.draw_text_styled(text_rect.x, y, &seg.text, text_color, text_rect.w, style);
+                    canvas.draw_text_styled(
+                        text_rect.x,
+                        y,
+                        &seg.text,
+                        text_color,
+                        text_rect.w,
+                        style,
+                    );
                 }
 
                 if vis_idx == cur_line {
@@ -937,7 +960,7 @@ impl TextInputField {
                     let (px, _) = canvas.measure_text(&seg.text[..prefix_b], style);
                     let caret_x = (text_rect.x + px).min(text_rect.x + text_rect.w - 2);
                     if focused && caret_visible {
-                        canvas.fill_rect(Rect::new(caret_x, y + 1, 2, 15), caret_color);
+                        canvas.fill_rect(Rect::new(caret_x, y + caret_dy, 2, caret_h), caret_color);
                     }
                     ime = (caret_x, y + line_h);
                 }
@@ -945,6 +968,27 @@ impl TextInputField {
             }
         }
         self.scroll_y = next_scroll_y;
+        if total_segs > max_lines {
+            let track_h = (max_lines as i32 * line_h).max(12);
+            let thumb_h = ((max_lines * track_h as usize) / total_segs)
+                .clamp(10, track_h as usize) as i32;
+            let travel = (track_h - thumb_h).max(0) as usize;
+            let thumb_offset = if max_scroll > 0 {
+                (next_scroll_y * travel) / max_scroll
+            } else {
+                0
+            };
+            canvas.fill_rounded_rect(
+                Rect::new(
+                    text_rect.x + text_rect.w + 2,
+                    text_rect.y + thumb_offset as i32,
+                    3,
+                    thumb_h,
+                ),
+                1,
+                placeholder_color,
+            );
+        }
         ime
     }
 
@@ -969,6 +1013,7 @@ impl TextInputField {
         }
         self.scroll_x = snap.scroll_x;
         self.scroll_y = snap.scroll_y;
+        self.scroll_follow_cursor = true;
         self.history_cursor = snap.history_cursor;
         self.coalesce = InputCoalesceKind::None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
@@ -1014,6 +1059,7 @@ impl TextInputField {
         self.selection_anchor = None;
         self.scroll_x = 0;
         self.scroll_y = 0;
+        self.scroll_follow_cursor = true;
         self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
@@ -1061,6 +1107,114 @@ impl TextInputField {
         }
         i
     }
+}
+
+fn wrap_text_segments(
+    text: &str,
+    canvas: &SurfaceCanvas,
+    max_width: i32,
+    style: FontStyle,
+) -> Vec<WrappedLineSeg> {
+    let max_w = max_width.max(24);
+    let mut out = Vec::new();
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let total_lines = raw_lines.len();
+    let mut line_start_char = 0usize;
+
+    for (line_idx, raw_segment) in raw_lines.into_iter().enumerate() {
+        let seg_chars_total = raw_segment.chars().count();
+        let line_end_char = line_start_char + seg_chars_total;
+        let has_trailing_nl = line_idx + 1 < total_lines;
+
+        if raw_segment.is_empty() {
+            out.push(WrappedLineSeg {
+                start_char: line_start_char,
+                end_char: line_start_char,
+                text: String::new(),
+                hard_break_end: has_trailing_nl,
+            });
+        } else {
+            let (full_w, _) = canvas.measure_text(raw_segment, style);
+            if full_w <= max_w {
+                out.push(WrappedLineSeg {
+                    start_char: line_start_char,
+                    end_char: line_end_char,
+                    text: raw_segment.to_string(),
+                    hard_break_end: has_trailing_nl,
+                });
+            } else {
+                let mut rem = raw_segment;
+                let mut seg_start = line_start_char;
+                while !rem.is_empty() {
+                    let (rw, _) = canvas.measure_text(rem, style);
+                    if rw <= max_w {
+                        out.push(WrappedLineSeg {
+                            start_char: seg_start,
+                            end_char: line_end_char,
+                            text: rem.to_string(),
+                            hard_break_end: has_trailing_nl,
+                        });
+                        break;
+                    }
+                    let mut take_n = canvas
+                        .measure_caret_col_in_line(rem, max_w, style)
+                        .max(1);
+                    let rem_len = line_end_char - seg_start;
+                    if take_n >= rem_len {
+                        take_n = rem_len.saturating_sub(1).max(1);
+                    }
+                    let mut byte_cut = char_to_byte_idx(rem, take_n);
+                    while take_n > 1 && canvas.measure_text(&rem[..byte_cut], style).0 > max_w {
+                        take_n -= 1;
+                        byte_cut = char_to_byte_idx(rem, take_n);
+                    }
+                    if take_n > 1 {
+                        let next_ch = rem[byte_cut..].chars().next();
+                        let prev_ch = rem[..byte_cut].chars().next_back();
+                        let splits_ascii_word = prev_ch
+                            .is_some_and(|c| c.is_ascii() && !c.is_whitespace())
+                            && next_ch.is_some_and(|c| c.is_ascii() && !c.is_whitespace());
+                        if splits_ascii_word {
+                            if let Some(ws_idx) = rem[..byte_cut]
+                                .char_indices()
+                                .enumerate()
+                                .filter(|(_, (_, ch))| *ch == ' ' || *ch == '\t')
+                                .map(|(ci, _)| ci)
+                                .last()
+                            {
+                                let ws_cut = ws_idx + 1;
+                                if ws_cut >= (take_n / 2).max(1) {
+                                    take_n = ws_cut;
+                                    byte_cut = char_to_byte_idx(rem, take_n);
+                                }
+                            }
+                        }
+                    }
+                    let (cand, rest) = rem.split_at(byte_cut);
+                    let split_at = seg_start + take_n;
+                    out.push(WrappedLineSeg {
+                        start_char: seg_start,
+                        end_char: split_at,
+                        text: cand.to_string(),
+                        hard_break_end: false,
+                    });
+                    seg_start = split_at;
+                    rem = rest;
+                }
+            }
+        }
+        line_start_char = line_end_char + 1;
+    }
+
+    if out.is_empty() {
+        out.push(WrappedLineSeg {
+            start_char: 0,
+            end_char: 0,
+            text: String::new(),
+            hard_break_end: false,
+        });
+    }
+    out
 }
 
 fn first_visible_char_for_scroll(
@@ -1236,5 +1390,92 @@ mod tests {
         assert_eq!(f.selected_text().as_deref(), Some("antigravity-cli"));
         f.select_word_at(23);
         assert_eq!(f.selected_text().as_deref(), Some("help"));
+    }
+
+    #[test]
+    fn multiline_wrap_never_exceeds_max_width_and_navigates_soft_wraps() {
+        let canvas = SurfaceCanvas::new(800, 600);
+        let mut f = TextInputField::multi_line();
+        f.set_text(
+            "fix: 修复长提交信息在窄侧边栏中自动换行后出现文字截断或显示不全的问题 alongside English words",
+        );
+        let max_w = 160;
+        let segs = f.compute_wrapped_lines(&canvas, max_w, FontStyle::UiSmall);
+        assert!(segs.len() >= 3, "expected >= 3 wrapped lines, got {}", segs.len());
+        for seg in &segs {
+            let (w, _) = canvas.measure_text(&seg.text, FontStyle::UiSmall);
+            assert!(
+                w <= max_w,
+                "wrapped segment '{}' measured {}px > max_w {}",
+                seg.text,
+                w,
+                max_w
+            );
+        }
+        // Cursor starts at end of last wrapped line; ArrowUp must move onto the previous visual line.
+        let (line_before, _) = f.cursor_line_and_col(&segs);
+        assert_eq!(line_before, segs.len() - 1);
+        assert!(f.move_vertical_in_wrapped(-1, false, &canvas, 164, FontStyle::UiSmall));
+        let (line_after, _) = f.cursor_line_and_col(&f.compute_wrapped_lines(
+            &canvas,
+            effective_wrap_width(164),
+            FontStyle::UiSmall,
+        ));
+        assert_eq!(line_after, segs.len() - 2);
+    }
+
+    #[test]
+    fn multiline_scroll_wheel_persists_until_cursor_activity() {
+        let mut canvas = SurfaceCanvas::new(800, 600);
+        let mut f = TextInputField::multi_line();
+        f.set_text("L1\nL2\nL3\nL4\nL5\nL6");
+        let rect = Rect::new(10, 10, 200, 54); // max_lines = 3 at line_h = 18
+        f.render_multiline(
+            &mut canvas,
+            rect,
+            18,
+            "placeholder",
+            true,
+            true,
+            0xFFFFFF,
+            0x888888,
+            0x224466,
+            0x4488FF,
+            FontStyle::UiSmall,
+        );
+        assert_eq!(f.scroll_y, 3);
+
+        assert!(f.scroll_wrapped_by(-2, 3));
+        assert_eq!(f.scroll_y, 1);
+        f.render_multiline(
+            &mut canvas,
+            rect,
+            18,
+            "placeholder",
+            true,
+            true,
+            0xFFFFFF,
+            0x888888,
+            0x224466,
+            0x4488FF,
+            FontStyle::UiSmall,
+        );
+        assert_eq!(f.scroll_y, 1, "wheel scroll should not snap back to cursor");
+
+        f.insert_str("x");
+        f.render_multiline(
+            &mut canvas,
+            rect,
+            18,
+            "placeholder",
+            true,
+            true,
+            0xFFFFFF,
+            0x888888,
+            0x224466,
+            0x4488FF,
+            FontStyle::UiSmall,
+        );
+        assert_eq!(f.scroll_y, 3, "typing should follow cursor back into view");
     }
 }

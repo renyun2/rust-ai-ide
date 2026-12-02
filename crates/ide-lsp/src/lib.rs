@@ -683,6 +683,12 @@ pub fn analyze_source_diagnostics(
     source: &str,
 ) -> Vec<IdeDiagnostic> {
     let mut diags = Vec::new();
+    if source.len() > 2 * 1024 * 1024 {
+        return diags;
+    }
+    if source.len() > 2 * 1024 * 1024 {
+        return diags;
+    }
 
     if lang == LanguageId::Json && !source.trim().is_empty() {
         if let Err(err) = serde_json::from_str::<Value>(source) {

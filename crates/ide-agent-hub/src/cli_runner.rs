@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -513,6 +513,27 @@ impl TurnDiffTracker {
     }
 }
 
+const POST_RESULT_EXIT_GRACE: Duration = Duration::from_secs(5);
+const PIPE_DRAIN_AFTER_EXIT_GRACE: Duration = Duration::from_millis(1500);
+
+struct PipeDoneGuard(Arc<AtomicBool>);
+
+impl Drop for PipeDoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn is_terminal_stream_json_event(kind: AgentProviderKind, v: &Value) -> bool {
+    match kind {
+        AgentProviderKind::CursorCli
+        | AgentProviderKind::CursorInlineEngine
+        | AgentProviderKind::ClaudeCodeCli => v["type"].as_str() == Some("result"),
+        AgentProviderKind::GoogleAntigravityAcp => v["event"].as_str() == Some("result"),
+        AgentProviderKind::OpenAiCodexCli | AgentProviderKind::CustomLlmApi => false,
+    }
+}
+
 pub fn execute_cli_once(
     params: &CliRunParams,
     combined_prompt: &str,
@@ -520,6 +541,29 @@ pub fn execute_cli_once(
     active_pid: &Arc<Mutex<Option<u32>>>,
     modified_inbox: Option<&Arc<Mutex<Vec<PathBuf>>>>,
     wakeup: Option<&AgentWakeupCallback>,
+) -> Result<CliRunOutput, String> {
+    execute_cli_once_with_timeouts(
+        params,
+        combined_prompt,
+        stream_buf,
+        active_pid,
+        modified_inbox,
+        wakeup,
+        POST_RESULT_EXIT_GRACE,
+        PIPE_DRAIN_AFTER_EXIT_GRACE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_cli_once_with_timeouts(
+    params: &CliRunParams,
+    combined_prompt: &str,
+    stream_buf: &Arc<Mutex<Option<StreamingAgentProgress>>>,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    modified_inbox: Option<&Arc<Mutex<Vec<PathBuf>>>>,
+    wakeup: Option<&AgentWakeupCallback>,
+    post_result_grace: Duration,
+    pipe_drain_grace: Duration,
 ) -> Result<CliRunOutput, String> {
     let diff_tracker = TurnDiffTracker::capture(&params.root, params.mode);
 
@@ -568,102 +612,134 @@ pub fn execute_cli_once(
     let tool_touched_files = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let captured_session_id = Arc::new(Mutex::new(params.resume_session_id.clone()));
     let auth_blocked = Arc::new(AtomicBool::new(false));
+    let result_received = Arc::new(AtomicBool::new(false));
+    let reader_stopped = Arc::new(AtomicBool::new(false));
+    let out_done = Arc::new(AtomicBool::new(false));
+    let err_done = Arc::new(AtomicBool::new(false));
 
-    let out_thread = child.stdout.take().map(|out| {
-        let raw_acc = stdout_raw.clone();
-        let reply_acc = assembled_reply.clone();
-        let thought_acc = assembled_thought.clone();
-        let err_slot = stream_error.clone();
-        let touched = tool_touched_files.clone();
-        let sid_acc = captured_session_id.clone();
-        let sbuf = stream_buf.clone();
-        let wk = wakeup.cloned();
-        let auth_flag = auth_blocked.clone();
-        let kind = params.kind;
-        let root = params.root.clone();
+    let out_thread = match child.stdout.take() {
+        Some(out) => {
+            let raw_acc = stdout_raw.clone();
+            let reply_acc = assembled_reply.clone();
+            let thought_acc = assembled_thought.clone();
+            let err_slot = stream_error.clone();
+            let touched = tool_touched_files.clone();
+            let sid_acc = captured_session_id.clone();
+            let sbuf = stream_buf.clone();
+            let wk = wakeup.cloned();
+            let auth_flag = auth_blocked.clone();
+            let result_flag = result_received.clone();
+            let stop_flag = reader_stopped.clone();
+            let done_flag = out_done.clone();
+            let kind = params.kind;
+            let root = params.root.clone();
 
-        thread::spawn(move || {
-            let mut reader = BufReader::new(out);
-            let mut line = String::new();
-            while let Ok(n) = reader.read_line(&mut line) {
-                if n == 0 {
-                    break;
-                }
-                let clean = strip_ansi_basic(&line);
-                if clean.contains("Opening authentication page")
-                    || clean.contains("Do you want to continue? [Y/n]")
-                {
-                    auth_flag.store(true, Ordering::SeqCst);
-                    break;
-                }
-                if !is_json_stream || reply_acc.lock().is_empty() {
-                    let mut raw = raw_acc.lock();
-                    if raw.len() < MAX_RAW_STDOUT_BYTES {
-                        raw.push_str(&clean);
+            Some(thread::spawn(move || {
+                let _done_guard = PipeDoneGuard(done_flag);
+                let mut reader = BufReader::new(out);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 || stop_flag.load(Ordering::Acquire) {
+                        break;
                     }
-                }
-
-                if is_json_stream {
-                    let trimmed = clean.trim();
-                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                        capture_stream_session_id(kind, &v, &sid_acc);
-                        handle_stream_json_event(
-                            kind,
-                            &root,
-                            &v,
-                            &reply_acc,
-                            &thought_acc,
-                            &err_slot,
-                            &touched,
-                            &sbuf,
-                        );
+                    let clean = strip_ansi_basic(&line);
+                    if clean.contains("Opening authentication page")
+                        || clean.contains("Do you want to continue? [Y/n]")
+                    {
+                        auth_flag.store(true, Ordering::SeqCst);
+                        break;
                     }
-                } else {
-                    let mut g = reply_acc.lock();
-                    g.push_str(&clean);
-                    let reply_snapshot = g.clone();
-                    drop(g);
-                    update_stream_progress(&sbuf, |p| {
-                        p.phase = "正在生成回复...".to_string();
-                        p.reply_text = reply_snapshot;
-                    });
-                }
-                if let Some(cb) = &wk {
-                    cb();
-                }
-                line.clear();
-            }
-        })
-    });
-
-    let err_thread = child.stderr.take().map(|err| {
-        let acc = stderr_acc.clone();
-        let auth_flag = auth_blocked.clone();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(err);
-            let mut line = String::new();
-            while let Ok(n) = reader.read_line(&mut line) {
-                if n == 0 {
-                    break;
-                }
-                let clean = strip_ansi_basic(&line);
-                if clean.contains("Opening authentication page")
-                    || clean.contains("Do you want to continue? [Y/n]")
-                {
-                    auth_flag.store(true, Ordering::SeqCst);
-                    break;
-                }
-                {
-                    let mut err_buf = acc.lock();
-                    if err_buf.len() < MAX_STDERR_BYTES {
-                        err_buf.push_str(&clean);
+                    if !is_json_stream || reply_acc.lock().is_empty() {
+                        let mut raw = raw_acc.lock();
+                        if raw.len() < MAX_RAW_STDOUT_BYTES {
+                            raw.push_str(&clean);
+                        }
                     }
-                }
-                line.clear();
-            }
-        })
-    });
 
+                    if is_json_stream {
+                        let trimmed = clean.trim();
+                        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                            capture_stream_session_id(kind, &v, &sid_acc);
+                            handle_stream_json_event(
+                                kind,
+                                &root,
+                                &v,
+                                &reply_acc,
+                                &thought_acc,
+                                &err_slot,
+                                &touched,
+                                &sbuf,
+                            );
+                            if is_terminal_stream_json_event(kind, &v) {
+                                result_flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    } else {
+                        let mut g = reply_acc.lock();
+                        g.push_str(&clean);
+                        let reply_snapshot = g.clone();
+                        drop(g);
+                        if !stop_flag.load(Ordering::Acquire) {
+                            update_stream_progress(&sbuf, |p| {
+                                p.phase = "正在生成回复...".to_string();
+                                p.reply_text = reply_snapshot;
+                            });
+                        }
+                    }
+                    if !stop_flag.load(Ordering::Acquire) {
+                        if let Some(cb) = &wk {
+                            cb();
+                        }
+                    }
+                    line.clear();
+                }
+            }))
+        }
+        None => {
+            out_done.store(true, Ordering::Release);
+            None
+        }
+    };
+
+    let err_thread = match child.stderr.take() {
+        Some(err) => {
+            let acc = stderr_acc.clone();
+            let auth_flag = auth_blocked.clone();
+            let stop_flag = reader_stopped.clone();
+            let done_flag = err_done.clone();
+            Some(thread::spawn(move || {
+                let _done_guard = PipeDoneGuard(done_flag);
+                let mut reader = BufReader::new(err);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 || stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let clean = strip_ansi_basic(&line);
+                    if clean.contains("Opening authentication page")
+                        || clean.contains("Do you want to continue? [Y/n]")
+                    {
+                        auth_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    {
+                        let mut err_buf = acc.lock();
+                        if err_buf.len() < MAX_STDERR_BYTES {
+                            err_buf.push_str(&clean);
+                        }
+                    }
+                    line.clear();
+                }
+            }))
+        }
+        None => {
+            err_done.store(true, Ordering::Release);
+            None
+        }
+    };
+
+    let mut result_seen_at: Option<Instant> = None;
+    let mut forced_post_result_exit = false;
     let status = loop {
         if auth_blocked.load(Ordering::SeqCst) {
             let _ = child.kill();
@@ -679,18 +755,64 @@ pub fn execute_cli_once(
                 "CLI 需要交互式登录认证",
             ));
         }
+        if result_received.load(Ordering::SeqCst) && result_seen_at.is_none() {
+            result_seen_at = Some(Instant::now());
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
-            Ok(None) => thread::sleep(std::time::Duration::from_millis(60)),
+            Ok(None) => {
+                if let Some(seen_at) = result_seen_at {
+                    if seen_at.elapsed() >= post_result_grace {
+                        // CLI already emitted its terminal `"result"` event, yet did not exit
+                        // within `post_result_grace` (e.g. stuck tearing down an MCP server).
+                        // Terminate ONLY `child` itself (never `/T`) so detached persistent
+                        // browsers started by MCP bridges remain alive.
+                        forced_post_result_exit = true;
+                        let _ = child.kill();
+                        let reap_deadline = Instant::now() + Duration::from_millis(400);
+                        break loop {
+                            match child.try_wait() {
+                                Ok(Some(st)) => break Ok(st),
+                                Ok(None) if Instant::now() < reap_deadline => {
+                                    thread::sleep(Duration::from_millis(20));
+                                }
+                                Ok(None) => {
+                                    break Err(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "CLI post-result teardown timed out",
+                                    ));
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        };
+                    }
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
             Err(e) => break Err(e),
         }
     };
 
-    if let Some(t) = out_thread {
-        let _ = t.join();
+    // Wait briefly for stdout/stderr readers to reach EOF after the CLI process exits.
+    // On Windows/POSIX, if a descendant process (e.g. an inherited-stderr MCP server or
+    // detached helper) still holds the write end of a pipe open, `join()` would hang forever.
+    let drain_deadline = Instant::now() + pipe_drain_grace;
+    while Instant::now() < drain_deadline {
+        if out_done.load(Ordering::Acquire) && err_done.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
     }
-    if let Some(t) = err_thread {
-        let _ = t.join();
+    reader_stopped.store(true, Ordering::Release);
+    if out_done.load(Ordering::Acquire) {
+        if let Some(t) = out_thread {
+            let _ = t.join();
+        }
+    }
+    if err_done.load(Ordering::Acquire) {
+        if let Some(t) = err_thread {
+            let _ = t.join();
+        }
     }
 
     if auth_blocked.load(Ordering::SeqCst) {
@@ -752,11 +874,20 @@ pub fn execute_cli_once(
             checkpoint_backups,
             file_diff_stats,
         })
-    } else if !err_str.is_empty() {
+    } else if !err_str.is_empty() && !forced_post_result_exit {
         Err(err_str)
     } else {
         match status {
-            Ok(st) if st.success() => Ok(CliRunOutput {
+            Ok(st) if st.success() || forced_post_result_exit => Ok(CliRunOutput {
+                reply: "CLI 执行完成（无文本输出）。".to_string(),
+                thought: thought_opt,
+                modified_files,
+                resolved_model,
+                cli_session_id,
+                checkpoint_backups,
+                file_diff_stats,
+            }),
+            Err(_) if forced_post_result_exit => Ok(CliRunOutput {
                 reply: "CLI 执行完成（无文本输出）。".to_string(),
                 thought: thought_opt,
                 modified_files,
@@ -1747,5 +1878,140 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn terminal_stream_json_event_detection_matches_provider_formats() {
+        assert!(is_terminal_stream_json_event(
+            AgentProviderKind::CursorCli,
+            &serde_json::json!({"type": "result", "subtype": "success", "result": "ok"})
+        ));
+        assert!(!is_terminal_stream_json_event(
+            AgentProviderKind::CursorCli,
+            &serde_json::json!({"type": "assistant", "message": {"content": []}})
+        ));
+        assert!(is_terminal_stream_json_event(
+            AgentProviderKind::ClaudeCodeCli,
+            &serde_json::json!({"type": "result", "is_error": false, "result": "ok"})
+        ));
+        assert!(is_terminal_stream_json_event(
+            AgentProviderKind::GoogleAntigravityAcp,
+            &serde_json::json!({"event": "result", "result": {"status": "OK"}})
+        ));
+    }
+
+    fn write_fake_cursor_script(dir: &Path, name: &str, body_win: &str, body_unix: &str) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = body_unix;
+            let p = dir.join(format!("{name}.cmd"));
+            fs::write(&p, format!("@echo off\r\n{body_win}\r\n")).unwrap();
+            p
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = body_win;
+            let p = dir.join(format!("{name}.sh"));
+            fs::write(&p, format!("#!/bin/sh\n{body_unix}\n")).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        }
+    }
+
+    #[test]
+    fn execute_cli_once_completes_when_process_hangs_after_result_event() {
+        let dir = std::env::temp_dir().join(format!("rust_ai_ide_post_res_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cursor_script(
+            &dir,
+            "hang_after_result",
+            "echo {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"browser done\"}\r\nping -n 5 127.0.0.1 >nul",
+            "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"browser done\"}'\nsleep 4",
+        );
+
+        let params = CliRunParams {
+            kind: AgentProviderKind::CursorCli,
+            bin: script,
+            root: dir.clone(),
+            model: String::new(),
+            exact_catalog: Vec::new(),
+            fast_mode: false,
+            effort: ReasoningEffort::Medium,
+            mode: AgentWorkbenchMode::Ask,
+            resume_session_id: None,
+            fork_session: false,
+        };
+        let sbuf = Arc::new(Mutex::new(None));
+        let pid_slot = Arc::new(Mutex::new(None));
+        let start = Instant::now();
+        let out = execute_cli_once_with_timeouts(
+            &params,
+            "test",
+            &sbuf,
+            &pid_slot,
+            None,
+            None,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .expect("should complete after post-result grace");
+        assert_eq!(out.reply, "browser done");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "took too long: {:?}",
+            start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_cli_once_completes_when_descendant_keeps_pipe_open_after_exit() {
+        let dir = std::env::temp_dir().join(format!("rust_ai_ide_pipe_hold_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cursor_script(
+            &dir,
+            "hold_pipe",
+            "echo {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"pipe done\"}\r\nstart \"\" /B ping -n 5 127.0.0.1\r\nexit /b 0",
+            "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"pipe done\"}'\nsleep 4 &\nexit 0",
+        );
+
+        let params = CliRunParams {
+            kind: AgentProviderKind::CursorCli,
+            bin: script,
+            root: dir.clone(),
+            model: String::new(),
+            exact_catalog: Vec::new(),
+            fast_mode: false,
+            effort: ReasoningEffort::Medium,
+            mode: AgentWorkbenchMode::Ask,
+            resume_session_id: None,
+            fork_session: false,
+        };
+        let sbuf = Arc::new(Mutex::new(None));
+        let pid_slot = Arc::new(Mutex::new(None));
+        let start = Instant::now();
+        let out = execute_cli_once_with_timeouts(
+            &params,
+            "test",
+            &sbuf,
+            &pid_slot,
+            None,
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        )
+        .expect("should not hang on inherited pipe EOF");
+        assert_eq!(out.reply, "pipe done");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "took too long: {:?}",
+            start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

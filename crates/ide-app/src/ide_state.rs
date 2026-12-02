@@ -35,12 +35,13 @@ use ide_search::{
 };
 use ide_syntax::{
     advance_highlight_state, detect_runnable_gutter_entries, extract_structure_symbols,
-    find_symbol_definition, highlight_line_with_state, HighlightSpan, HighlightState,
-    RunnableGutterEntry, StructureSymbol, TokenKind,
+    find_symbol_definition, highlight_line_with_state, supports_runnable_gutter_entries,
+    HighlightSpan, HighlightState, RunnableGutterEntry, StructureSymbol, TokenKind,
 };
 use ide_terminal::TerminalSession;
 use ide_vfs::{path_is_same_or_descendant_tree, ProjectTreeState, TextBuffer};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,6 +51,9 @@ use std::time::{Duration, Instant};
 
 static FOLDER_PICKER_OPEN: AtomicBool = AtomicBool::new(false);
 pub const MAX_RECENT_WORKSPACES: usize = 50;
+pub const LARGE_FILE_ASYNC_THRESHOLD_BYTES: u64 = 1024 * 1024;
+const ULTRA_LONG_LINE_CHARS: usize = 4096;
+const MAX_EDITOR_FIND_MATCHES: usize = 20_000;
 
 #[inline]
 pub(crate) fn blend_rgb(bg: u32, fg: u32, t: f32) -> u32 {
@@ -313,6 +317,9 @@ pub enum DragScrollbar {
     BottomTerminal,
     GitLogCommits,
     GitLogDiff,
+    AgentModelPopup,
+    AgentSessionsList,
+    AiConfigModels,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +369,7 @@ pub struct ScrollTrackInfo {
 
 #[derive(Debug, Clone)]
 pub enum ContextMenuAction {
+    OpenSubmenu(usize),
     Ide(IdeAction),
     EditorCut,
     EditorCopy,
@@ -377,7 +385,11 @@ pub enum ContextMenuAction {
     TreeRename(PathBuf),
     TreeDelete(PathBuf),
     TreeRevealInExplorer(PathBuf),
+    TreeOpenInTerminal(PathBuf),
+    TreeLocateInProject(PathBuf),
     TreeCopyPath(PathBuf),
+    TreeCopyRelativePath(PathBuf),
+    TreeCopyFileName(PathBuf),
     TreeExpandAll,
     TreeCollapseAll,
     TreeRefresh,
@@ -395,6 +407,14 @@ pub enum ContextMenuAction {
     TermAddLastCommandToRunList,
     OpenNewRunConfigModal,
     // IDEA Git 上下文菜单操作
+    GitInitRepo,
+    GitCommitPath(PathBuf),
+    GitStagePath(PathBuf),
+    GitUnstagePath(PathBuf),
+    GitShowFolderDiff(PathBuf),
+    GitShowPathHistory(PathBuf),
+    GitAnnotatePath(PathBuf),
+    GitAddToGitignore(PathBuf, bool),
     GitToggleCommitCheck(PathBuf),
     GitShowWorkingDiff(PathBuf),
     GitRollbackFile(PathBuf),
@@ -415,6 +435,38 @@ pub struct ContextMenuItem {
     pub shortcut: String,
     pub action: ContextMenuAction,
     pub separator_before: bool,
+    pub submenu: Vec<ContextMenuItem>,
+}
+
+impl ContextMenuItem {
+    pub fn new(
+        label: impl Into<String>,
+        shortcut: impl Into<String>,
+        action: ContextMenuAction,
+        separator_before: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            shortcut: shortcut.into(),
+            action,
+            separator_before,
+            submenu: Vec::new(),
+        }
+    }
+
+    pub fn with_submenu(
+        label: impl Into<String>,
+        submenu: Vec<ContextMenuItem>,
+        separator_before: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            shortcut: String::new(),
+            action: ContextMenuAction::OpenSubmenu(0),
+            separator_before,
+            submenu,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -422,6 +474,25 @@ pub struct ContextMenuState {
     pub x: i32,
     pub y: i32,
     pub items: Vec<ContextMenuItem>,
+    pub open_submenu_idx: Option<usize>,
+    pub submenu_rect: Rect,
+}
+
+impl ContextMenuState {
+    pub fn new(x: i32, y: i32, mut items: Vec<ContextMenuItem>) -> Self {
+        for (idx, it) in items.iter_mut().enumerate() {
+            if !it.submenu.is_empty() {
+                it.action = ContextMenuAction::OpenSubmenu(idx);
+            }
+        }
+        Self {
+            x,
+            y,
+            items,
+            open_submenu_idx: None,
+            submenu_rect: Rect::new(0, 0, 0, 0),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -823,9 +894,12 @@ pub enum HitAction {
     // 编辑器与标签页
     SelectTab(usize),
     CloseTab(usize),
+    SelectLoadingTab(u64),
+    CancelFileLoad(u64),
     DragDockPane(DockPane),
     OpenFile(PathBuf),
     LocateActiveFileInTree,
+    LocateFileInTree(PathBuf),
     JumpToLine(usize),
     ClickEditorLine,
     FocusEditorBody,
@@ -893,6 +967,8 @@ pub enum HitAction {
     SelectAgentProvider(AgentProviderKind),
     ToggleAgentProviderPopup,
     ToggleAgentModelPopup,
+    FocusAgentModelSearch,
+    ClearAgentModelSearch,
     SelectAgentModel(String),
     ToggleAgentFastMode,
     CycleAgentReasoningEffort,
@@ -905,7 +981,9 @@ pub enum HitAction {
     NewAgentSession,
     SelectAgentSession(usize),
     CloseAgentSession(usize),
+    DeleteAgentSession(usize),
     ToggleAgentSessionsPopup,
+    ToggleAgentOlderSessionsGroup,
     UndoQueuedAgentPrompt(String),
     EditQueuedAgentPrompt(String),
     CloseQueuedAgentPrompt(String),
@@ -958,6 +1036,7 @@ pub enum HitAction {
     CancelAgentRequest,
     // 本地 CLI 与模型总览弹窗 / 安装
     OpenAiConfigModal,
+    FocusAiConfigField(usize),
     SaveAiConfigModal,
     InstallAgentCli(AgentProviderKind),
     OpenNodeJsDownloadPage,
@@ -1032,6 +1111,7 @@ pub enum FocusTarget {
     Editor,
     CtrlKPrompt,
     AgentChatInput,
+    AgentModelSearch,
     AgentChatStream,
     TerminalInput,
     GitCommitInput,
@@ -1209,11 +1289,30 @@ pub struct IdeApplicationState {
     pub agent_model_popup_open: bool,
     pub agent_mode_popup_open: bool,
     pub agent_sessions_popup_open: bool,
+    pub agent_sessions_older_expanded: bool,
+    pub agent_sessions_list_scroll: usize,
+    pub agent_sessions_list_max_visible: usize,
+    pub agent_sessions_list_total_rows: usize,
+    pub agent_sessions_list_rect: Rect,
+    pub agent_sessions_list_scroll_info: ScrollTrackInfo,
     pub agent_changed_files_expanded: bool,
     pub agent_mode: AgentWorkbenchMode,
     pub agent_provider_pill_rect: Rect,
     pub agent_model_pill_rect: Rect,
     pub agent_mode_pill_rect: Rect,
+    pub agent_model_popup_rect: Rect,
+    pub agent_model_search_rect: Rect,
+    pub agent_model_search_text_start_x: i32,
+    pub agent_model_query_input: TextInputField,
+    pub agent_model_popup_scroll: usize,
+    pub agent_model_max_visible: usize,
+    pub agent_model_selected_idx: usize,
+    pub agent_model_scroll_info: ScrollTrackInfo,
+    pub ai_cfg_models_scroll: usize,
+    pub ai_cfg_models_max_visible: usize,
+    pub ai_cfg_models_total_rows: usize,
+    pub ai_cfg_models_rect: Rect,
+    pub ai_cfg_models_scroll_info: ScrollTrackInfo,
     pub attach_active_context: bool,
     pub editing_sent_msg_idx: Option<usize>,
     pub editing_msg_saved_draft: String,
@@ -1357,10 +1456,53 @@ pub struct IdeApplicationState {
     cached_highlight_lines: (PathBuf, usize, HashMap<usize, Vec<HighlightSpan>>),
     cached_highlight_states: (PathBuf, usize, Vec<HighlightState>),
     cached_max_editor_line_w: (PathBuf, usize, i32, i32),
+    cached_editor_find: RefCell<Option<EditorFindCache>>,
+    pub pending_file_loads: Vec<PendingFileLoad>,
+    pub active_loading_file_id: Option<u64>,
+    next_file_load_id: u64,
+    pub large_file_async_threshold_bytes: u64,
     pending_diagnostics_refresh: bool,
     pub(crate) cached_chat_rows: AgentChatCache,
     pub hit_regions: Vec<(Rect, HitAction)>,
     pub status_notification: String,
+}
+
+#[derive(Debug)]
+pub struct PendingFileLoad {
+    pub id: u64,
+    pub path: PathBuf,
+    pub total_bytes: u64,
+    pub loaded_bytes: Arc<AtomicU64>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub started_at: Instant,
+    pub target_line_1_based: Option<usize>,
+    pub target_col_1_based: Option<usize>,
+    pub rx: mpsc::Receiver<Result<TextBuffer, String>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EditorFindCache {
+    pub path: PathBuf,
+    pub revision: usize,
+    pub query: String,
+    pub matches: Vec<(usize, usize, usize)>,
+    pub truncated: bool,
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[derive(Debug)]
@@ -1530,6 +1672,9 @@ fn pick_initial_buffers(workspace_root: &Path, project_tree: &ProjectTreeState) 
             break;
         }
         if cand.is_file() {
+            if std::fs::metadata(&cand).is_ok_and(|m| m.len() > 512 * 1024) {
+                continue;
+            }
             let cand = clean_workspace_path(cand);
             if !open_buffers
                 .iter()
@@ -1997,11 +2142,30 @@ impl IdeApplicationState {
             agent_model_popup_open: false,
             agent_mode_popup_open: false,
             agent_sessions_popup_open: false,
+            agent_sessions_older_expanded: false,
+            agent_sessions_list_scroll: 0,
+            agent_sessions_list_max_visible: 12,
+            agent_sessions_list_total_rows: 0,
+            agent_sessions_list_rect: Rect::new(0, 0, 0, 0),
+            agent_sessions_list_scroll_info: ScrollTrackInfo::default(),
             agent_changed_files_expanded: false,
             agent_mode: agent_hub.normalize_mode_for_active(AgentWorkbenchMode::Agent),
             agent_provider_pill_rect: Rect::new(0, 0, 0, 0),
             agent_model_pill_rect: Rect::new(0, 0, 0, 0),
             agent_mode_pill_rect: Rect::new(0, 0, 0, 0),
+            agent_model_popup_rect: Rect::new(0, 0, 0, 0),
+            agent_model_search_rect: Rect::new(0, 0, 0, 0),
+            agent_model_search_text_start_x: 0,
+            agent_model_query_input: TextInputField::single_line(),
+            agent_model_popup_scroll: 0,
+            agent_model_max_visible: 12,
+            agent_model_selected_idx: 0,
+            agent_model_scroll_info: ScrollTrackInfo::default(),
+            ai_cfg_models_scroll: 0,
+            ai_cfg_models_max_visible: 4,
+            ai_cfg_models_total_rows: 0,
+            ai_cfg_models_rect: Rect::new(0, 0, 0, 0),
+            ai_cfg_models_scroll_info: ScrollTrackInfo::default(),
             attach_active_context: true,
             editing_sent_msg_idx: None,
             editing_msg_saved_draft: String::new(),
@@ -2152,6 +2316,11 @@ impl IdeApplicationState {
             cached_highlight_lines: (PathBuf::new(), usize::MAX, HashMap::new()),
             cached_highlight_states: (PathBuf::new(), usize::MAX, Vec::new()),
             cached_max_editor_line_w: (PathBuf::new(), usize::MAX, 0, 0),
+            cached_editor_find: RefCell::new(None),
+            pending_file_loads: Vec::new(),
+            active_loading_file_id: None,
+            next_file_load_id: 1,
+            large_file_async_threshold_bytes: LARGE_FILE_ASYNC_THRESHOLD_BYTES,
             pending_diagnostics_refresh: false,
             cached_chat_rows: AgentChatCache::default(),
             terminal_launch_env: Vec::new(),
@@ -2422,9 +2591,20 @@ impl IdeApplicationState {
             return;
         };
         let mut restored_buffers = Vec::new();
+        let mut deferred_large_tabs: Vec<(PersistedOpenTab, bool)> = Vec::new();
         let saved_no_files = ws.open_files.is_empty();
         for tab in &ws.open_files {
             if tab.path.is_file() {
+                let is_large = std::fs::metadata(&tab.path)
+                    .is_ok_and(|m| m.len() >= self.large_file_async_threshold_bytes);
+                if is_large {
+                    let is_active = ws
+                        .active_tab_path
+                        .as_ref()
+                        .is_some_and(|ap| workspace_paths_equal(ap, &tab.path));
+                    deferred_large_tabs.push((tab.clone(), is_active));
+                    continue;
+                }
                 if let Ok(mut buf) = TextBuffer::open(&tab.path) {
                     let max_line = buf.line_count().saturating_sub(1);
                     buf.set_cursor(tab.cursor_line.min(max_line), tab.cursor_col, false);
@@ -2437,11 +2617,12 @@ impl IdeApplicationState {
             self.active_tab = 0;
             self.scroll_line = 0;
             self.editor_scroll_x = 0;
-        } else if !restored_buffers.is_empty() {
+        } else if !restored_buffers.is_empty() || !deferred_large_tabs.is_empty() {
             self.open_buffers = restored_buffers;
             self.active_tab = ws
                 .active_tab_path
-                .and_then(|ap| self.open_buffers.iter().position(|b| b.path == ap))
+                .as_ref()
+                .and_then(|ap| self.open_buffers.iter().position(|b| b.path == *ap))
                 .unwrap_or(0);
             self.scroll_line = ws.scroll_line;
             self.editor_scroll_x = ws.editor_scroll_x;
@@ -2451,6 +2632,16 @@ impl IdeApplicationState {
                 .map(|b| b.path.clone())
             {
                 self.project_tree.selected_path = Some(active_p);
+            }
+            for (tab, is_active) in deferred_large_tabs {
+                let id = self.start_async_file_load(
+                    tab.path,
+                    Some(tab.cursor_line + 1),
+                    Some(tab.cursor_col + 1),
+                );
+                if is_active || self.open_buffers.is_empty() {
+                    self.active_loading_file_id = Some(id);
+                }
             }
         }
         for custom_cfg in ws.custom_run_configs.into_iter().rev() {
@@ -2909,6 +3100,7 @@ impl IdeApplicationState {
             || self.git_install_in_progress
             || self.git_clone_in_progress
             || self.cli_install_in_progress.is_some()
+            || !self.pending_file_loads.is_empty()
             || search_busy
             || agent_busy
             || attention
@@ -3054,6 +3246,7 @@ impl IdeApplicationState {
             self.tree_load_alpha = 0.85;
         }
 
+        self.cancel_all_pending_file_loads();
         self.open_buffers = pick_initial_buffers(&clean, &self.project_tree);
         self.active_tab = 0;
         self.scroll_line = 0;
@@ -3090,6 +3283,14 @@ impl IdeApplicationState {
         self.cached_highlight_states = (PathBuf::new(), usize::MAX, Vec::new());
         self.project_popup_open = false;
         self.git_branch_popup_open = false;
+        self.close_agent_model_popup();
+        self.agent_provider_popup_open = false;
+        self.agent_mode_popup_open = false;
+        self.agent_sessions_popup_open = false;
+        self.agent_sessions_older_expanded = false;
+        self.agent_sessions_list_scroll = 0;
+        self.agent_sessions_list_rect = Rect::new(0, 0, 0, 0);
+        self.agent_sessions_list_scroll_info = ScrollTrackInfo::default();
         self.run_config_popup_open = false;
         self.run_config_popup_scroll = 0;
         self.mobile_popup_open = false;
@@ -3216,17 +3417,24 @@ impl IdeApplicationState {
     }
 
     fn ensure_structure_symbols_cached(&mut self) -> &[StructureSymbol] {
-        let (path, rev, lang) = {
+        let (path, rev, lang, is_large) = {
             let buf = self.active_buffer();
-            (buf.path.clone(), buf.revision(), buf.language)
+            (buf.path.clone(), buf.revision(), buf.language, buf.is_large_file())
         };
         let needs_rebuild = match &self.cached_structure {
             Some((p, r, _)) => *p != path || *r != rev,
             None => true,
         };
         if needs_rebuild {
-            let text = self.active_buffer().text();
-            let syms = extract_structure_symbols(&text, lang);
+            let syms = if lang == ide_core::LanguageId::PlainText {
+                Vec::new()
+            } else if is_large {
+                let prefix = self.active_buffer().prefix_text_up_to_bytes(256 * 1024);
+                extract_structure_symbols(&prefix, lang)
+            } else {
+                let text = self.active_buffer().text();
+                extract_structure_symbols(&text, lang)
+            };
             self.cached_structure = Some((path, rev, syms));
         }
         &self.cached_structure.as_ref().unwrap().2
@@ -3238,6 +3446,10 @@ impl IdeApplicationState {
             None => true,
         };
         if needs_rebuild {
+            if !supports_runnable_gutter_entries(lang) || self.active_buffer().is_large_file() {
+                self.cached_runnables = Some((path.clone(), rev, Vec::new()));
+                return;
+            }
             if self.wakeup_enabled
                 && self.active_buffer().line_count() > 800
                 && self.last_input_activity.elapsed() < Duration::from_millis(180)
@@ -3275,9 +3487,39 @@ impl IdeApplicationState {
         if self.cached_highlight_lines.2.len() > 2048 {
             self.cached_highlight_lines.2.clear();
         }
+        let Some(&(first_line_idx, _)) = visible_lines.first() else {
+            return;
+        };
         let Some(&(max_line_idx, _)) = visible_lines.last() else {
             return;
         };
+        let is_large = self.active_buffer().is_large_file();
+        if is_large {
+            // 超大文件快速路径：仅从可视区上方最多 24 行同步跨行状态，杜绝跳转到数百万行时卡死主线程
+            let context_start = first_line_idx.saturating_sub(24);
+            let mut st = HighlightState::default();
+            for l in context_start..first_line_idx {
+                let line_len = self.active_buffer().line_len_chars(l);
+                let text = if line_len > ULTRA_LONG_LINE_CHARS {
+                    self.active_buffer().line_slice_text(l, 0, ULTRA_LONG_LINE_CHARS)
+                } else {
+                    self.active_buffer().line_text(l)
+                };
+                advance_highlight_state(&text, lang, &mut st);
+            }
+            for (line_idx, line_str) in visible_lines {
+                if self.cached_highlight_lines.2.contains_key(line_idx) {
+                    if let Some(last_span_text) = line_str.get(..line_str.len().min(ULTRA_LONG_LINE_CHARS)) {
+                        advance_highlight_state(last_span_text, lang, &mut st);
+                    }
+                    continue;
+                }
+                let spans = highlight_line_with_state(line_str, lang, &mut st);
+                self.cached_highlight_lines.2.insert(*line_idx, spans);
+            }
+            return;
+        }
+
         if self.cached_highlight_states.2.len() <= max_line_idx {
             let start_l = self.cached_highlight_states.2.len().saturating_sub(1);
             let mut st = self
@@ -3289,7 +3531,12 @@ impl IdeApplicationState {
             let line_count = self.active_buffer().line_count();
             let target_end = max_line_idx.min(line_count.saturating_sub(1));
             for l in start_l..target_end {
-                let text = self.active_buffer().line_text(l);
+                let line_len = self.active_buffer().line_len_chars(l);
+                let text = if line_len > ULTRA_LONG_LINE_CHARS {
+                    self.active_buffer().line_slice_text(l, 0, ULTRA_LONG_LINE_CHARS)
+                } else {
+                    self.active_buffer().line_text(l)
+                };
                 advance_highlight_state(&text, lang, &mut st);
                 self.cached_highlight_states.2.push(st);
             }
@@ -3316,11 +3563,53 @@ impl IdeApplicationState {
         char_w: i32,
         canvas: &SurfaceCanvas,
     ) -> i32 {
-        if self.cached_max_editor_line_w.0 == *path
+        let is_large = self.active_buffer().is_large_file();
+        let cache_hit = self.cached_max_editor_line_w.0 == *path
             && self.cached_max_editor_line_w.1 == rev
-            && self.cached_max_editor_line_w.2 == char_w
-        {
+            && self.cached_max_editor_line_w.2 == char_w;
+        if cache_hit && !is_large {
             return self.cached_max_editor_line_w.3;
+        }
+        if is_large {
+            let buf = self.active_buffer();
+            let total_lines = buf.line_count().max(1);
+            let vis_start = self.scroll_line.min(total_lines - 1);
+            let vis_count = self.editor_visible_lines.max(48);
+            let vis_end = (vis_start + vis_count).min(total_lines);
+            let mut max_px = if cache_hit {
+                self.cached_max_editor_line_w.3
+            } else {
+                0
+            };
+            let measure_candidate = |idx: usize, cur_max: &mut i32| {
+                let chars_len = buf.line_len_chars(idx);
+                let px = if chars_len > 2048 {
+                    buf.line_display_width_est(idx, char_w)
+                } else {
+                    let s = buf.line_text(idx);
+                    canvas.measure_text(&s, FontStyle::CodeMono).0
+                };
+                if px > *cur_max {
+                    *cur_max = px;
+                }
+            };
+            for idx in vis_start..vis_end {
+                measure_candidate(idx, &mut max_px);
+            }
+            if !cache_hit {
+                // Initial large-file open: evenly sample up to 256 lines across the buffer in O(1).
+                let stride = (total_lines / 256).max(1);
+                let mut idx = 0usize;
+                while idx < total_lines {
+                    let est = buf.line_display_width_est(idx, char_w);
+                    if est > max_px {
+                        measure_candidate(idx, &mut max_px);
+                    }
+                    idx = idx.saturating_add(stride);
+                }
+            }
+            self.cached_max_editor_line_w = (path.clone(), rev, char_w, max_px);
+            return max_px;
         }
         let mut line_estimates: Vec<(usize, i32)> = {
             let buf = self.active_buffer();
@@ -3342,9 +3631,13 @@ impl IdeApplicationState {
             line_estimates
                 .into_iter()
                 .take(12)
-                .map(|(idx, _)| {
-                    let s = buf.line_text(idx);
-                    canvas.measure_text(&s, FontStyle::CodeMono).0
+                .map(|(idx, est)| {
+                    if buf.line_len_chars(idx) > 2048 {
+                        est
+                    } else {
+                        let s = buf.line_text(idx);
+                        canvas.measure_text(&s, FontStyle::CodeMono).0
+                    }
                 })
                 .max()
                 .unwrap_or(0)
@@ -3397,10 +3690,20 @@ impl IdeApplicationState {
             .iter()
             .position(|b| workspace_paths_equal(&b.path, &path))
         {
+            self.active_loading_file_id = None;
             self.active_media_tab = None;
             self.active_tab = existing_idx;
             self.scroll_line = 0;
             self.editor_scroll_x = 0;
+            return;
+        }
+        if let Some(load) = self
+            .pending_file_loads
+            .iter()
+            .find(|l| workspace_paths_equal(&l.path, &path))
+        {
+            self.active_media_tab = None;
+            self.active_loading_file_id = Some(load.id);
             return;
         }
         if detect_media_kind(&path).is_some() {
@@ -3420,7 +3723,111 @@ impl IdeApplicationState {
         }
     }
 
+    fn start_async_file_load(
+        &mut self,
+        path: PathBuf,
+        target_line_1_based: Option<usize>,
+        target_col_1_based: Option<usize>,
+    ) -> u64 {
+        let path = clean_workspace_path(path);
+        if let Some(existing) = self
+            .pending_file_loads
+            .iter_mut()
+            .find(|l| workspace_paths_equal(&l.path, &path))
+        {
+            if target_line_1_based.is_some() || target_col_1_based.is_some() {
+                existing.target_line_1_based = target_line_1_based;
+                existing.target_col_1_based = target_col_1_based;
+            }
+            return existing.id;
+        }
+        let total_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let id = self.next_file_load_id;
+        self.next_file_load_id = self.next_file_load_id.wrapping_add(1).max(1);
+        let loaded_bytes = Arc::new(AtomicU64::new(0));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let load_path = path.clone();
+        let loaded_clone = Arc::clone(&loaded_bytes);
+        let cancel_clone = Arc::clone(&cancel_flag);
+        let wakeup = self.wakeup.clone();
+        let _ = thread::Builder::new()
+            .name("ide-file-loader".to_string())
+            .spawn(move || {
+                let mut last_wake = Instant::now();
+                let res = TextBuffer::open_with_progress(
+                    &load_path,
+                    Some(cancel_clone.as_ref()),
+                    |done, _total| {
+                        loaded_clone.store(done, Ordering::Release);
+                        if last_wake.elapsed() >= Duration::from_millis(32) {
+                            last_wake = Instant::now();
+                            if let Some(cb) = &wakeup {
+                                cb();
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+                if let Some(cb) = &wakeup {
+                    cb();
+                }
+            });
+
+        self.pending_file_loads.push(PendingFileLoad {
+            id,
+            path: path.clone(),
+            total_bytes,
+            loaded_bytes,
+            cancel_flag,
+            started_at: Instant::now(),
+            target_line_1_based,
+            target_col_1_based,
+            rx,
+        });
+        self.status_notification = format!(
+            "{}: {} ({})",
+            self.tr("正在后台加载大文件", "Loading large file"),
+            path.display(),
+            format_byte_size(total_bytes)
+        );
+        id
+    }
+
+    pub fn cancel_file_load(&mut self, id: u64) {
+        if let Some(pos) = self.pending_file_loads.iter().position(|l| l.id == id) {
+            let load = self.pending_file_loads.remove(pos);
+            load.cancel_flag.store(true, Ordering::Release);
+            if self.active_loading_file_id == Some(id) {
+                self.active_loading_file_id = self.pending_file_loads.last().map(|l| l.id);
+            }
+            self.status_notification = format!(
+                "{}: {}",
+                self.tr("已取消加载大文件", "Cancelled loading file"),
+                load.path.display()
+            );
+        }
+    }
+
+    fn cancel_all_pending_file_loads(&mut self) {
+        for load in self.pending_file_loads.drain(..) {
+            load.cancel_flag.store(true, Ordering::Release);
+        }
+        self.active_loading_file_id = None;
+    }
+
     pub fn open_file_as_text(&mut self, path: PathBuf) {
+        self.open_file_as_text_with_target(path, None, None);
+    }
+
+    fn open_file_as_text_with_target(
+        &mut self,
+        path: PathBuf,
+        line_1_based: Option<usize>,
+        col_1_based: Option<usize>,
+    ) {
         let path = clean_workspace_path(path);
         self.active_editor_diff = None;
         self.active_media_tab = None;
@@ -3430,20 +3837,54 @@ impl IdeApplicationState {
             .iter()
             .position(|b| workspace_paths_equal(&b.path, &path))
         {
+            self.active_loading_file_id = None;
             self.active_tab = existing_idx;
-            self.scroll_line = 0;
-            self.editor_scroll_x = 0;
+            if line_1_based.is_none() && col_1_based.is_none() {
+                self.scroll_line = 0;
+                self.editor_scroll_x = 0;
+            }
             self.ensure_active_blame_loaded();
             return;
         }
-        if let Ok(buf) = TextBuffer::open(&path) {
-            self.open_buffers.push(buf);
-            self.active_tab = self.open_buffers.len() - 1;
-            self.scroll_line = 0;
-            self.editor_scroll_x = 0;
-            self.status_notification = format!("已打开: {}", path.display());
-            self.save_workspace_state();
-            self.ensure_active_blame_loaded();
+        if let Some(existing_load) = self
+            .pending_file_loads
+            .iter_mut()
+            .find(|l| workspace_paths_equal(&l.path, &path))
+        {
+            if line_1_based.is_some() || col_1_based.is_some() {
+                existing_load.target_line_1_based = line_1_based;
+                existing_load.target_col_1_based = col_1_based;
+            }
+            self.active_loading_file_id = Some(existing_load.id);
+            return;
+        }
+        let is_large = std::fs::metadata(&path)
+            .is_ok_and(|m| m.len() >= self.large_file_async_threshold_bytes);
+        if is_large {
+            let id = self.start_async_file_load(path, line_1_based, col_1_based);
+            self.active_loading_file_id = Some(id);
+            return;
+        }
+        match TextBuffer::open(&path) {
+            Ok(buf) => {
+                self.active_loading_file_id = None;
+                self.open_buffers.push(buf);
+                self.active_tab = self.open_buffers.len() - 1;
+                self.scroll_line = 0;
+                self.editor_scroll_x = 0;
+                if line_1_based.is_none() && col_1_based.is_none() {
+                    self.status_notification = format!("已打开: {}", path.display());
+                }
+                self.save_workspace_state();
+                self.ensure_active_blame_loaded();
+            }
+            Err(err) => {
+                self.status_notification = format!(
+                    "{}: {} ({err})",
+                    self.tr("打开文件失败", "Failed to open file"),
+                    path.display()
+                );
+            }
         }
     }
 
@@ -3600,10 +4041,59 @@ impl IdeApplicationState {
     }
 
     pub fn active_markdown_view_mode(&self, path: &Path) -> MarkdownViewMode {
-        self.markdown_view_modes
-            .get(path)
-            .copied()
-            .unwrap_or(MarkdownViewMode::Split)
+        if let Some(&mode) = self.markdown_view_modes.get(path) {
+            return mode;
+        }
+        if self
+            .open_buffers
+            .iter()
+            .any(|b| workspace_paths_equal(&b.path, path) && b.is_large_file())
+        {
+            MarkdownViewMode::Source
+        } else {
+            MarkdownViewMode::Split
+        }
+    }
+
+    fn apply_cursor_jump_to_active_buffer(
+        &mut self,
+        path: &Path,
+        line_1_based: Option<usize>,
+        col_1_based: Option<usize>,
+    ) {
+        if self.active_buffer().language == ide_core::LanguageId::Markdown
+            && self.active_markdown_view_mode(path) == MarkdownViewMode::Preview
+        {
+            let fallback = if self.active_buffer().is_large_file() {
+                MarkdownViewMode::Source
+            } else {
+                MarkdownViewMode::Split
+            };
+            self.markdown_view_modes
+                .insert(path.to_path_buf(), fallback);
+        }
+        let l1 = line_1_based.unwrap_or(1).max(1);
+        let line_0 = l1.saturating_sub(1);
+        let max_line = self.active_buffer().line_count().saturating_sub(1);
+        let target_line = line_0.min(max_line);
+        let line_len = self.active_buffer().line_len_chars(target_line);
+        let target_col = col_1_based
+            .unwrap_or(1)
+            .saturating_sub(1)
+            .min(line_len);
+        let buf = self.active_buffer_mut();
+        buf.cursor_line = target_line;
+        buf.cursor_col = target_col;
+        buf.clear_selection();
+        self.scroll_line = target_line.saturating_sub(4);
+        self.ensure_editor_cursor_visible();
+        self.focus = FocusTarget::Editor;
+        self.touch_caret_activity();
+        self.save_workspace_state();
+        self.status_notification = match col_1_based.filter(|&c| c > 0) {
+            Some(c1) => format!("已跳转至 {}:{}:{}", path.display(), l1, c1),
+            None => format!("已跳转至 {}:{}", path.display(), l1),
+        };
     }
 
     pub fn open_file_at_line(&mut self, path: PathBuf, line_1_based: Option<usize>) {
@@ -3618,43 +4108,15 @@ impl IdeApplicationState {
     ) {
         let path = clean_workspace_path(path);
         let has_pos = line_1_based.is_some() || col_1_based.is_some();
-        if has_pos && detect_media_kind(&path).is_some_and(|k| k == MediaKind::Svg) {
-            self.open_file_as_text(path.clone());
+        let is_media = detect_media_kind(&path);
+        if is_media.is_some() && !(has_pos && is_media == Some(MediaKind::Svg)) {
+            self.open_media_file(path.clone());
         } else {
-            self.open_file(path.clone());
+            self.open_file_as_text_with_target(path.clone(), line_1_based, col_1_based);
         }
-        if self.active_media_tab.is_none() {
-            if has_pos {
-                if self.active_buffer().language == ide_core::LanguageId::Markdown
-                    && self.active_markdown_view_mode(&path) == MarkdownViewMode::Preview
-                {
-                    self.markdown_view_modes
-                        .insert(path.clone(), MarkdownViewMode::Split);
-                }
-                let l1 = line_1_based.unwrap_or(1).max(1);
-                let line_0 = l1.saturating_sub(1);
-                let max_line = self.active_buffer().line_count().saturating_sub(1);
-                let target_line = line_0.min(max_line);
-                let line_len = self.active_buffer().line_len_chars(target_line);
-                let target_col = col_1_based
-                    .unwrap_or(1)
-                    .saturating_sub(1)
-                    .min(line_len);
-                let buf = self.active_buffer_mut();
-                buf.cursor_line = target_line;
-                buf.cursor_col = target_col;
-                buf.clear_selection();
-                self.scroll_line = target_line.saturating_sub(4);
-                self.ensure_editor_cursor_visible();
-                self.focus = FocusTarget::Editor;
-                self.touch_caret_activity();
-                self.save_workspace_state();
-                self.status_notification = match col_1_based.filter(|&c| c > 0) {
-                    Some(c1) => format!("已跳转至 {}:{}:{}", path.display(), l1, c1),
-                    None => format!("已跳转至 {}:{}", path.display(), l1),
-                };
-                return;
-            }
+        if self.active_loading_file_id.is_none() && self.active_media_tab.is_none() && has_pos {
+            self.apply_cursor_jump_to_active_buffer(&path, line_1_based, col_1_based);
+            return;
         }
         self.focus = FocusTarget::Editor;
         self.touch_caret_activity();
@@ -3665,6 +4127,11 @@ impl IdeApplicationState {
             Some(diff.path.clone())
         } else if let Some(m_idx) = self.active_media_tab.filter(|&i| i < self.media_tabs.len()) {
             Some(self.media_tabs[m_idx].path.clone())
+        } else if let Some(load_id) = self.active_loading_file_id {
+            self.pending_file_loads
+                .iter()
+                .find(|l| l.id == load_id)
+                .map(|l| l.path.clone())
         } else if !self.open_buffers.is_empty() {
             Some(self.active_buffer().path.clone())
         } else {
@@ -3673,7 +4140,11 @@ impl IdeApplicationState {
         let Some(raw_path) = target_path else {
             return false;
         };
-        let target = clean_workspace_path(raw_path);
+        self.locate_path_in_project_tree(&raw_path)
+    }
+
+    pub fn locate_path_in_project_tree(&mut self, raw_path: &Path) -> bool {
+        let target = clean_workspace_path(raw_path.to_path_buf());
         self.left_tool = Some(ToolWindowId::Project);
         if let Some(idx) = self.project_tree.reveal_path(&target) {
             let visible_rows = if self.left_scroll_info.visible > 0 {
@@ -4275,6 +4746,9 @@ impl IdeApplicationState {
         if self.open_buffers.is_empty() {
             return;
         }
+        if self.active_buffer().is_large_file() {
+            return;
+        }
         let (path, lang, text) = {
             let buf = self.active_buffer();
             (buf.path.clone(), buf.language, buf.text())
@@ -4539,46 +5013,40 @@ impl IdeApplicationState {
                     diag.message
                 ),
             };
-            items.push(ContextMenuItem {
+            items.push(ContextMenuItem::new(
                 label,
-                shortcut: "Alt+Enter".to_string(),
-                action: ContextMenuAction::FixLineDiagnosticWithAgent(cur_line),
-                separator_before: false,
-            });
+                "Alt+Enter",
+                ContextMenuAction::FixLineDiagnosticWithAgent(cur_line),
+                false,
+            ));
         }
-        items.push(ContextMenuItem {
-            label: self
-                .tr("转到声明或用法", "Go to Declaration or Usages")
-                .to_string(),
-            shortcut: "Ctrl+B".to_string(),
-            action: ContextMenuAction::Ide(IdeAction::GoToDeclaration),
-            separator_before: !items.is_empty(),
-        });
-        items.push(ContextMenuItem {
-            label: self.tr("重命名符号...", "Rename Symbol...").to_string(),
-            shortcut: "Shift+F6".to_string(),
-            action: ContextMenuAction::Ide(IdeAction::RenameSymbol),
-            separator_before: false,
-        });
-        items.push(ContextMenuItem {
-            label: self.tr("切换行注释", "Toggle Line Comment").to_string(),
-            shortcut: "Ctrl+/".to_string(),
-            action: ContextMenuAction::Ide(IdeAction::ToggleLineComment),
-            separator_before: true,
-        });
-        items.push(ContextMenuItem {
-            label: self.tr("重新格式化代码", "Reformat Code").to_string(),
-            shortcut: "Ctrl+Alt+L".to_string(),
-            action: ContextMenuAction::Ide(IdeAction::ReformatCode),
-            separator_before: false,
-        });
+        items.push(ContextMenuItem::new(
+            self.tr("转到声明或用法", "Go to Declaration or Usages"),
+            "Ctrl+B",
+            ContextMenuAction::Ide(IdeAction::GoToDeclaration),
+            !items.is_empty(),
+        ));
+        items.push(ContextMenuItem::new(
+            self.tr("重命名符号...", "Rename Symbol..."),
+            "Shift+F6",
+            ContextMenuAction::Ide(IdeAction::RenameSymbol),
+            false,
+        ));
+        items.push(ContextMenuItem::new(
+            self.tr("切换行注释", "Toggle Line Comment"),
+            "Ctrl+/",
+            ContextMenuAction::Ide(IdeAction::ToggleLineComment),
+            true,
+        ));
+        items.push(ContextMenuItem::new(
+            self.tr("重新格式化代码", "Reformat Code"),
+            "Ctrl+Alt+L",
+            ContextMenuAction::Ide(IdeAction::ReformatCode),
+            false,
+        ));
 
         let (cx, cy) = self.ime_spot;
-        self.context_menu = Some(ContextMenuState {
-            x: cx.max(120),
-            y: cy.max(80),
-            items,
-        });
+        self.context_menu = Some(ContextMenuState::new(cx.max(120), cy.max(80), items));
     }
 
     pub fn open_editor_find_bar(&mut self, with_replace: bool) {
@@ -4616,15 +5084,57 @@ impl IdeApplicationState {
         self.touch_caret_activity();
     }
 
-    pub fn current_editor_find_matches(&self) -> Vec<(usize, usize, usize)> {
+    fn ensure_editor_find_cache(&self) {
         if !self.editor_find_open || self.open_buffers.is_empty() {
-            return Vec::new();
+            return;
         }
         let q = self.editor_find_input.as_str();
         if q.is_empty() {
+            return;
+        }
+        let buf = self.active_buffer();
+        let path = &buf.path;
+        let rev = buf.revision();
+        let cache_hit = {
+            let guard = self.cached_editor_find.borrow();
+            guard.as_ref().is_some_and(|c| {
+                c.path == *path && c.revision == rev && c.query == q
+            })
+        };
+        if !cache_hit {
+            let (matches, truncated) = buf.find_all_matches_capped(q, false, MAX_EDITOR_FIND_MATCHES);
+            *self.cached_editor_find.borrow_mut() = Some(EditorFindCache {
+                path: path.clone(),
+                revision: rev,
+                query: q.to_string(),
+                matches,
+                truncated,
+            });
+        }
+    }
+
+    pub fn current_editor_find_matches(&self) -> Vec<(usize, usize, usize)> {
+        if !self.editor_find_open || self.open_buffers.is_empty() || self.editor_find_input.is_empty() {
             return Vec::new();
         }
-        self.active_buffer().find_all_matches(q, false)
+        self.ensure_editor_find_cache();
+        self.cached_editor_find
+            .borrow()
+            .as_ref()
+            .map(|c| c.matches.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn editor_find_matches_summary(&self) -> (usize, bool) {
+        if !self.editor_find_open || self.open_buffers.is_empty() || self.editor_find_input.is_empty() {
+            return (0, false);
+        }
+        self.ensure_editor_find_cache();
+        self.cached_editor_find
+            .borrow()
+            .as_ref()
+            .map(|c| (c.matches.len(), c.truncated))
+            .unwrap_or((0, false))
     }
 
     fn jump_to_current_find_match(&mut self, select_in_editor: bool) {
@@ -5590,12 +6100,14 @@ impl IdeApplicationState {
         self.expanded_message_thoughts.clear();
         self.expanded_message_file_changes.clear();
         self.expanded_composer_snippet_id = None;
-        self.agent_sessions_popup_open = false;
         self.agent_mode_popup_open = false;
         self.agent_changed_files_expanded = false;
         self.right_agent_open = true;
         self.right_panel_tab = RightPanelTab::Chat;
         self.agent_scroll = 0;
+        if self.agent_sessions_popup_open {
+            self.agent_sessions_list_scroll = 0;
+        }
         self.reveal_active_session_tab();
         self.agent_chat_signature_salt = self.agent_chat_signature_salt.wrapping_add(1);
         self.focus = FocusTarget::AgentChatInput;
@@ -5605,10 +6117,15 @@ impl IdeApplicationState {
 
     pub fn switch_agent_session(&mut self, target_idx: usize) {
         self.cancel_edit_sent_user_message();
-        if target_idx == self.agent_hub.active_session_idx
-            || target_idx >= self.agent_hub.sessions.len()
-        {
-            self.agent_sessions_popup_open = false;
+        if target_idx >= self.agent_hub.sessions.len() {
+            return;
+        }
+        if target_idx == self.agent_hub.active_session_idx {
+            if self.agent_hub.sessions[target_idx].tab_closed {
+                let _ = self.agent_hub.switch_session(target_idx);
+                self.reveal_active_session_tab();
+                self.agent_chat_signature_salt = self.agent_chat_signature_salt.wrapping_add(1);
+            }
             return;
         }
         let draft = self.agent_chat_input.as_str().to_string();
@@ -5624,7 +6141,6 @@ impl IdeApplicationState {
             self.expanded_message_thoughts.clear();
             self.expanded_message_file_changes.clear();
             self.expanded_composer_snippet_id = None;
-            self.agent_sessions_popup_open = false;
             self.agent_mode_popup_open = false;
             self.agent_changed_files_expanded = false;
             self.agent_scroll = usize::MAX;
@@ -5637,22 +6153,66 @@ impl IdeApplicationState {
     }
 
     pub fn close_agent_session(&mut self, idx: usize) {
+        self.cancel_edit_sent_user_message();
         let draft = self.agent_chat_input.as_str().to_string();
         self.agent_hub.active_session_mut().draft_prompt = draft;
-        if self.agent_hub.close_session(idx) {
-            let next_draft = self.agent_hub.active_session().draft_prompt.clone();
+        let prev_active_id = self.agent_hub.active_session().id.clone();
+        let prev_active_idx = self.agent_hub.active_session_idx;
+        if self.agent_hub.close_session_tab(idx) {
+            let active_changed = self.agent_hub.active_session().id != prev_active_id
+                || idx == prev_active_idx;
             let title = self.agent_hub.active_session().title.clone();
-            self.agent_chat_input.set_text(&next_draft);
-            self.agent_mode = self.agent_hub.normalize_mode_for_active(self.agent_mode);
-            self.clear_agent_chat_selection();
-            self.collapsed_code_blocks.clear();
-            self.expanded_message_thoughts.clear();
-            self.expanded_message_file_changes.clear();
-            self.expanded_composer_snippet_id = None;
-            self.agent_scroll = usize::MAX;
+            if active_changed {
+                let next_draft = self.agent_hub.active_session().draft_prompt.clone();
+                self.agent_chat_input.set_text(&next_draft);
+                self.ai_cfg_model.set_text(&self.agent_hub.active_model());
+                self.agent_mode = self.agent_hub.normalize_mode_for_active(self.agent_mode);
+                self.clear_agent_chat_selection();
+                self.collapsed_code_blocks.clear();
+                self.expanded_message_thoughts.clear();
+                self.expanded_message_file_changes.clear();
+                self.expanded_composer_snippet_id = None;
+                self.agent_scroll = usize::MAX;
+            }
             self.reveal_active_session_tab();
             self.agent_chat_signature_salt = self.agent_chat_signature_salt.wrapping_add(1);
-            self.status_notification = format!("已关闭会话 · 当前: {title}");
+            self.status_notification = format!(
+                "{} · {}: {title}",
+                self.tr("已关闭标签（对话仍保留在列表中）", "Closed tab (kept in list)"),
+                self.tr("当前", "Current")
+            );
+        }
+    }
+
+    pub fn delete_agent_session(&mut self, idx: usize) {
+        self.cancel_edit_sent_user_message();
+        let draft = self.agent_chat_input.as_str().to_string();
+        self.agent_hub.active_session_mut().draft_prompt = draft;
+        let prev_active_id = self.agent_hub.active_session().id.clone();
+        let prev_active_idx = self.agent_hub.active_session_idx;
+        if self.agent_hub.close_session(idx) {
+            let active_changed = self.agent_hub.active_session().id != prev_active_id
+                || idx == prev_active_idx;
+            let title = self.agent_hub.active_session().title.clone();
+            if active_changed {
+                let next_draft = self.agent_hub.active_session().draft_prompt.clone();
+                self.agent_chat_input.set_text(&next_draft);
+                self.ai_cfg_model.set_text(&self.agent_hub.active_model());
+                self.agent_mode = self.agent_hub.normalize_mode_for_active(self.agent_mode);
+                self.clear_agent_chat_selection();
+                self.collapsed_code_blocks.clear();
+                self.expanded_message_thoughts.clear();
+                self.expanded_message_file_changes.clear();
+                self.expanded_composer_snippet_id = None;
+                self.agent_scroll = usize::MAX;
+            }
+            self.reveal_active_session_tab();
+            self.agent_chat_signature_salt = self.agent_chat_signature_salt.wrapping_add(1);
+            self.status_notification = format!(
+                "{} · {}: {title}",
+                self.tr("已删除对话", "Deleted conversation"),
+                self.tr("当前", "Current")
+            );
         }
     }
 
@@ -6281,6 +6841,9 @@ impl IdeApplicationState {
             self.pending_ide_drag = Some((p.clone(), (x, y)));
             return;
         }
+        if self.editor_locate_btn_rect.w > 0 && self.editor_locate_btn_rect.contains(x, y) {
+            return;
+        }
         if let Some((tab_rect, buf_idx)) = self
             .tab_rects
             .iter()
@@ -6343,11 +6906,123 @@ impl IdeApplicationState {
     }
 
     pub fn open_ai_config_modal(&mut self) {
+        self.close_agent_model_popup();
+        self.agent_provider_popup_open = false;
+        self.agent_mode_popup_open = false;
+        self.agent_sessions_popup_open = false;
         self.node_env = detect_node_and_npm();
         self.agent_hub.refresh_local_cli_agents();
         self.ai_cfg_model.set_text(&self.agent_hub.active_model());
-        self.focus = FocusTarget::AiConfigModal(0);
+        self.ai_cfg_models_scroll = 0;
+        self.focus = FocusTarget::AiConfigModal(2);
         self.touch_caret_activity();
+    }
+
+    /// 返回 AI 输入框模型选择器过滤后的条目 `(model_id, is_custom_entry)`，无数量上限。
+    pub fn agent_model_popup_items(&self) -> Vec<(String, bool)> {
+        let all_models = self.agent_hub.available_models_for_active();
+        let raw_query = self.agent_model_query_input.as_str().trim();
+        let query_lower = raw_query.to_lowercase();
+        let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+        let mut out: Vec<(String, bool)> = all_models
+            .iter()
+            .filter(|m| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let lower = m.to_lowercase();
+                tokens.iter().all(|tok| lower.contains(tok))
+            })
+            .map(|m| (m.clone(), false))
+            .collect();
+        if !raw_query.is_empty()
+            && !all_models.iter().any(|m| m.eq_ignore_ascii_case(raw_query))
+        {
+            out.push((raw_query.to_string(), true));
+        }
+        out
+    }
+
+    pub fn open_agent_model_popup(&mut self) {
+        self.agent_model_popup_open = true;
+        self.agent_provider_popup_open = false;
+        self.agent_mode_popup_open = false;
+        self.agent_sessions_popup_open = false;
+        self.agent_model_query_input.clear();
+        let active = self.agent_hub.active_model();
+        let items = self.agent_model_popup_items();
+        let active_idx = items
+            .iter()
+            .position(|(m, _)| m.eq_ignore_ascii_case(&active))
+            .unwrap_or(0);
+        self.agent_model_selected_idx = active_idx;
+        let vis = self.agent_model_max_visible.max(1);
+        if active_idx >= vis {
+            self.agent_model_popup_scroll = active_idx + 1 - vis;
+        } else {
+            self.agent_model_popup_scroll = 0;
+        }
+        self.focus = FocusTarget::AgentModelSearch;
+        self.touch_caret_activity();
+    }
+
+    pub fn close_agent_model_popup(&mut self) {
+        self.agent_model_popup_open = false;
+        self.agent_model_popup_scroll = 0;
+        self.agent_model_popup_rect = Rect::new(0, 0, 0, 0);
+        self.agent_model_search_rect = Rect::new(0, 0, 0, 0);
+        self.agent_model_scroll_info = ScrollTrackInfo::default();
+        if self.focus == FocusTarget::AgentModelSearch {
+            self.focus = FocusTarget::AgentChatInput;
+            self.touch_caret_activity();
+        }
+    }
+
+    pub fn move_agent_model_selection(&mut self, delta: isize) {
+        let total = self.agent_model_popup_items().len();
+        if total == 0 {
+            self.agent_model_selected_idx = 0;
+            self.agent_model_popup_scroll = 0;
+            return;
+        }
+        let cur = self.agent_model_selected_idx.min(total - 1) as isize;
+        let next = (cur + delta).clamp(0, (total - 1) as isize) as usize;
+        self.agent_model_selected_idx = next;
+        let vis = self.agent_model_max_visible.max(1);
+        if next < self.agent_model_popup_scroll {
+            self.agent_model_popup_scroll = next;
+        } else if next >= self.agent_model_popup_scroll + vis {
+            self.agent_model_popup_scroll = next + 1 - vis;
+        }
+    }
+
+    pub fn confirm_selected_agent_model(&mut self) -> bool {
+        let items = self.agent_model_popup_items();
+        let chosen = if !items.is_empty() {
+            let idx = self.agent_model_selected_idx.min(items.len() - 1);
+            Some(items[idx].0.clone())
+        } else {
+            let raw = self.agent_model_query_input.as_str().trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(raw.to_string())
+            }
+        };
+        let Some(model) = chosen else {
+            return false;
+        };
+        self.agent_hub.select_model_for_active(model.clone());
+        self.ai_cfg_model.set_text(&model);
+        self.close_agent_model_popup();
+        self.focus = FocusTarget::AgentChatInput;
+        self.touch_caret_activity();
+        self.status_notification = format!(
+            "✓ 已切换 `{}` 模型为: {model}",
+            self.agent_hub.active_provider.short_name()
+        );
+        self.save_global_settings();
+        true
     }
 
     pub fn start_install_git(&mut self) {
@@ -7064,6 +7739,15 @@ impl IdeApplicationState {
 
         // 4. 顶层弹出下拉菜单（主菜单 / 项目 / 分支 / 运行配置 / 更多 / AI 引擎）
         if self.active_overlay_rects.iter().any(|r| r.contains(x, y)) {
+            if self.agent_model_popup_open && self.agent_model_search_rect.contains(x, y) {
+                return IdeCursorKind::Text;
+            }
+            if self.agent_model_popup_open
+                && self.agent_model_scroll_info.total > self.agent_model_scroll_info.visible
+                && self.agent_model_scroll_info.track.contains(x, y)
+            {
+                return IdeCursorKind::Default;
+            }
             if overlay_hits.iter().rev().any(|(r, _)| r.contains(x, y)) {
                 return IdeCursorKind::Pointer;
             }
@@ -7082,6 +7766,8 @@ impl IdeApplicationState {
         let on_scrollbar = (self.left_tool.is_some() && self.left_scroll_info.track.contains(x, y))
             || self.editor_scroll_info.track.contains(x, y)
             || self.md_preview_scroll_info.track.contains(x, y)
+            || (self.agent_sessions_popup_open
+                && self.agent_sessions_list_scroll_info.track.contains(x, y))
             || (self.right_agent_open && self.right_scroll_info.track.contains(x, y))
             || (self.bottom_tool == Some(ToolWindowId::Terminal)
                 && self.terminal_scroll_info.track.contains(x, y))
@@ -7256,6 +7942,101 @@ impl IdeApplicationState {
 
     pub fn poll_background_updates(&mut self) -> bool {
         let mut changed = false;
+        if !self.pending_file_loads.is_empty() {
+            let mut finished_indices = Vec::new();
+            let mut results = Vec::new();
+            for (idx, load) in self.pending_file_loads.iter().enumerate() {
+                if let Ok(res) = load.rx.try_recv() {
+                    finished_indices.push(idx);
+                    results.push((
+                        load.id,
+                        load.path.clone(),
+                        load.cancel_flag.load(Ordering::Acquire),
+                        load.target_line_1_based,
+                        load.target_col_1_based,
+                        res,
+                    ));
+                }
+            }
+            for idx in finished_indices.into_iter().rev() {
+                self.pending_file_loads.remove(idx);
+            }
+            for (id, path, cancelled, target_line, target_col, res) in results {
+                let was_active = self.active_loading_file_id == Some(id);
+                if cancelled {
+                    if was_active {
+                        self.active_loading_file_id = self.pending_file_loads.last().map(|l| l.id);
+                    }
+                    changed = true;
+                    continue;
+                }
+                match res {
+                    Ok(mut buf) => {
+                        let line_cnt = buf.line_count();
+                        let size_str = format_byte_size(buf.len_bytes() as u64);
+                        if let Some(existing_idx) = self
+                            .open_buffers
+                            .iter()
+                            .position(|b| workspace_paths_equal(&b.path, &path))
+                        {
+                            self.open_buffers[existing_idx] = buf;
+                            if was_active {
+                                self.active_loading_file_id = None;
+                                self.active_media_tab = None;
+                                self.active_tab = existing_idx;
+                            }
+                        } else {
+                            if target_line.is_some() || target_col.is_some() {
+                                let max_l = buf.line_count().saturating_sub(1);
+                                let l0 = target_line.unwrap_or(1).max(1).saturating_sub(1).min(max_l);
+                                let c0 = target_col
+                                    .unwrap_or(1)
+                                    .max(1)
+                                    .saturating_sub(1)
+                                    .min(buf.line_len_chars(l0));
+                                buf.set_cursor(l0, c0, false);
+                            }
+                            self.open_buffers.push(buf);
+                            if was_active || self.open_buffers.len() == 1 {
+                                self.active_loading_file_id = None;
+                                self.active_media_tab = None;
+                                self.active_tab = self.open_buffers.len() - 1;
+                                self.scroll_line = 0;
+                                self.editor_scroll_x = 0;
+                            }
+                        }
+                        if was_active {
+                            if target_line.is_some() || target_col.is_some() {
+                                self.apply_cursor_jump_to_active_buffer(&path, target_line, target_col);
+                            } else {
+                                self.status_notification = format!(
+                                    "{}: {} ({}, {} {})",
+                                    self.tr("已打开大文件", "Opened large file"),
+                                    path.display(),
+                                    size_str,
+                                    line_cnt,
+                                    self.tr("行", "lines")
+                                );
+                            }
+                            self.ensure_active_blame_loaded();
+                        }
+                        self.save_workspace_state();
+                        changed = true;
+                    }
+                    Err(err) => {
+                        if was_active {
+                            self.active_loading_file_id = self.pending_file_loads.last().map(|l| l.id);
+                        }
+                        self.status_notification = format!(
+                            "{}: {} ({err})",
+                            self.tr("打开文件失败", "Failed to open file"),
+                            path.display()
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
         let was_git_repo = self.git_engine.is_git_repo;
         let git_outcome = self.git_engine.poll_updates();
         if git_outcome.changed {
@@ -7520,14 +8301,24 @@ impl IdeApplicationState {
     }
 
     pub fn ensure_editor_cursor_visible(&mut self) {
-        let (cursor_line, cursor_col, line_str) = {
+        let char_w = self.editor_char_w.max(8);
+        let (cursor_line, cursor_col, cursor_px) = {
             let buf = self.active_buffer();
-            (
-                buf.cursor_line,
-                buf.cursor_col,
-                buf.line_text(buf.cursor_line),
-            )
+            let cl = buf.cursor_line;
+            let cc = buf.cursor_col;
+            let px = if buf.line_len_chars(cl) > ULTRA_LONG_LINE_CHARS {
+                buf.line_px_at_col_est(cl, cc, char_w)
+            } else {
+                let line_str = buf.line_text(cl);
+                line_str
+                    .chars()
+                    .take(cc)
+                    .map(|c| if c.is_ascii() { char_w } else { char_w * 2 })
+                    .sum()
+            };
+            (cl, cc, px)
         };
+        let _ = cursor_col;
         let vis = self.editor_visible_lines.max(4);
         if cursor_line < self.scroll_line {
             self.scroll_line = cursor_line;
@@ -7535,12 +8326,6 @@ impl IdeApplicationState {
             self.scroll_line = cursor_line.saturating_sub(vis - 1);
         }
 
-        let char_w = self.editor_char_w.max(8);
-        let cursor_px: i32 = line_str
-            .chars()
-            .take(cursor_col)
-            .map(|c| if c.is_ascii() { char_w } else { char_w * 2 })
-            .sum();
         let avail_w = (self.editor_code_rect.w - 36).max(160);
         if cursor_px < self.editor_scroll_x {
             self.editor_scroll_x = (cursor_px - 24).max(0);
@@ -7570,6 +8355,7 @@ impl IdeApplicationState {
             FocusTarget::EditorFindInput => Some(&self.editor_find_input),
             FocusTarget::EditorReplaceInput => Some(&self.editor_replace_input),
             FocusTarget::AgentChatInput => Some(&self.agent_chat_input),
+            FocusTarget::AgentModelSearch => Some(&self.agent_model_query_input),
             FocusTarget::GitCommitInput => Some(&self.git_commit_input),
             FocusTarget::GitLogSearchInput => Some(&self.git_log_search_input),
             FocusTarget::SearchEverywhereModal | FocusTarget::FindInFilesModal => {
@@ -7613,6 +8399,7 @@ impl IdeApplicationState {
             FocusTarget::EditorFindInput => Some(&mut self.editor_find_input),
             FocusTarget::EditorReplaceInput => Some(&mut self.editor_replace_input),
             FocusTarget::AgentChatInput => Some(&mut self.agent_chat_input),
+            FocusTarget::AgentModelSearch => Some(&mut self.agent_model_query_input),
             FocusTarget::GitCommitInput => Some(&mut self.git_commit_input),
             FocusTarget::GitLogSearchInput => Some(&mut self.git_log_search_input),
             FocusTarget::SearchEverywhereModal | FocusTarget::FindInFilesModal => {
@@ -7663,6 +8450,13 @@ impl IdeApplicationState {
             FocusTarget::RecentProjectsModal => {
                 self.modal_scroll = 0;
                 self.recent_projects_selected_idx = 0;
+            }
+            FocusTarget::AgentModelSearch => {
+                self.agent_model_popup_scroll = 0;
+                self.agent_model_selected_idx = 0;
+            }
+            FocusTarget::AiConfigModal(2) => {
+                self.ai_cfg_models_scroll = 0;
             }
             FocusTarget::GitCommitInput => {
                 self.git_engine.commit_message_draft = self.git_commit_input.as_str().to_string();
@@ -7759,7 +8553,7 @@ impl IdeApplicationState {
             return;
         }
         if self.focus == FocusTarget::Editor {
-            if self.open_buffers.is_empty() {
+            if self.open_buffers.is_empty() || self.active_loading_file_id.is_some() {
                 return;
             }
             self.active_buffer_mut().insert_str_at_cursor(text);
@@ -7782,6 +8576,9 @@ impl IdeApplicationState {
             return;
         }
         if self.focus == FocusTarget::Editor {
+            if self.open_buffers.is_empty() || self.active_loading_file_id.is_some() {
+                return;
+            }
             self.active_buffer_mut().backspace_at_cursor();
             self.schedule_or_refresh_active_buffer_diagnostics();
             self.ensure_editor_cursor_visible();
@@ -7909,7 +8706,7 @@ impl IdeApplicationState {
             return false;
         }
         let (text_rect, _) = self.git_commit_text_rect();
-        let max_w = text_rect.w.max(120);
+        let max_w = text_rect.w.max(24);
         self.git_commit_input.move_vertical_in_wrapped(
             delta,
             extend,
@@ -7943,7 +8740,7 @@ impl IdeApplicationState {
         if self.focus != FocusTarget::AgentChatInput {
             return false;
         }
-        let max_w = self.agent_input_text_rect.w.max(120);
+        let max_w = self.agent_input_text_rect.w.max(24);
         let moved = self.agent_chat_input.move_vertical_in_wrapped(
             delta,
             extend,
@@ -7968,7 +8765,10 @@ impl IdeApplicationState {
         y: i32,
         canvas: &SurfaceCanvas,
     ) -> Option<(usize, usize)> {
-        if self.editor_code_rect.w <= 0 || self.editor_code_rect.h <= 0 {
+        if self.editor_code_rect.w <= 0
+            || self.editor_code_rect.h <= 0
+            || self.active_loading_file_id.is_some()
+        {
             return None;
         }
         let buf = self.active_buffer();
@@ -7976,8 +8776,20 @@ impl IdeApplicationState {
         let line_h = 22i32;
         let rel_y = (y - self.editor_code_rect.y).clamp(0, (self.editor_code_rect.h - 1).max(0));
         let line_idx = (self.scroll_line + (rel_y / line_h) as usize).min(total - 1);
-        let line_str = buf.line_text(line_idx);
         let rel_x = (x - self.editor_code_start_x + self.editor_scroll_x).max(0);
+        if buf.line_len_chars(line_idx) > ULTRA_LONG_LINE_CHARS {
+            let char_w = self.editor_char_w.max(8);
+            let (win_start_col, win_start_px, win_text) = buf.line_window_for_scroll(
+                line_idx,
+                self.editor_scroll_x,
+                self.editor_code_rect.w.max(120),
+                char_w,
+            );
+            let local_rel_x = (rel_x - win_start_px).max(0);
+            let local_col = canvas.measure_caret_col_in_line(&win_text, local_rel_x, FontStyle::CodeMono);
+            return Some((line_idx, win_start_col + local_col));
+        }
+        let line_str = buf.line_text(line_idx);
         let col = canvas.measure_caret_col_in_line(&line_str, rel_x, FontStyle::CodeMono);
         Some((line_idx, col))
     }
@@ -8140,6 +8952,17 @@ impl IdeApplicationState {
                     FontStyle::UiRegular,
                 );
                 self.recent_projects_query_input.set_cursor_at(idx, true);
+                self.touch_caret_activity();
+                return true;
+            }
+            FocusTarget::AgentModelSearch => {
+                let idx = self.agent_model_query_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.agent_model_search_text_start_x,
+                    FontStyle::ChatCode,
+                );
+                self.agent_model_query_input.set_cursor_at(idx, true);
                 self.touch_caret_activity();
                 return true;
             }
@@ -8392,6 +9215,17 @@ impl IdeApplicationState {
                 self.touch_caret_activity();
                 true
             }
+            FocusTarget::AgentModelSearch if self.agent_model_search_rect.contains(x, y) => {
+                let idx = self.agent_model_query_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.agent_model_search_text_start_x,
+                    FontStyle::ChatCode,
+                );
+                self.agent_model_query_input.select_word_at(idx);
+                self.touch_caret_activity();
+                true
+            }
             _ => false,
         }
     }
@@ -8456,6 +9290,7 @@ impl IdeApplicationState {
             | FocusTarget::AiConfigModal(_)
             | FocusTarget::CloneGitRepoModal
             | FocusTarget::SettingsModal
+            | FocusTarget::AgentModelSearch
             | FocusTarget::RecentProjectsModal => self.select_all_at_focus(),
             _ => false,
         }
@@ -8469,6 +9304,9 @@ impl IdeApplicationState {
 
     /// 返回当前鼠标坐标 `(x, y)` 所在可滚动视图的「一屏可见行数/条目数」（用于系统「每次滚动一屏 / WHEEL_PAGESCROLL」设置）。
     pub fn wheel_page_lines_at(&self, x: i32, y: i32) -> usize {
+        if self.agent_model_popup_open && self.agent_model_popup_rect.contains(x, y) {
+            return self.agent_model_max_visible.max(1);
+        }
         if self.run_config_popup_open && self.run_config_popup_rect.contains(x, y) {
             return 9;
         }
@@ -8485,6 +9323,9 @@ impl IdeApplicationState {
             }
             FocusTarget::RecentProjectsModal => {
                 return self.recent_projects_max_visible.max(1);
+            }
+            FocusTarget::AiConfigModal(_) => {
+                return self.ai_cfg_models_max_visible.max(1);
             }
             _ => {}
         }
@@ -8539,6 +9380,26 @@ impl IdeApplicationState {
             }
         };
 
+        if self.agent_model_popup_open && self.agent_model_popup_rect.contains(x, y) {
+            let total = self.agent_model_popup_items().len();
+            let vis = self.agent_model_max_visible.max(1);
+            let max_scroll = total.saturating_sub(vis);
+            self.agent_model_popup_scroll =
+                apply_delta(self.agent_model_popup_scroll, lines_delta, max_scroll);
+            return;
+        }
+        if self.right_agent_open
+            && self.right_panel_tab == RightPanelTab::Chat
+            && self.agent_sessions_popup_open
+            && self.agent_sessions_list_rect.contains(x, y)
+        {
+            let total = self.agent_sessions_list_total_rows;
+            let vis = self.agent_sessions_list_max_visible.max(1);
+            let max_scroll = total.saturating_sub(vis);
+            self.agent_sessions_list_scroll =
+                apply_delta(self.agent_sessions_list_scroll, lines_delta, max_scroll);
+            return;
+        }
         if self.run_config_popup_open && self.run_config_popup_rect.contains(x, y) {
             let max_scroll = self.run_configs.len().saturating_sub(9);
             self.run_config_popup_scroll =
@@ -8579,8 +9440,14 @@ impl IdeApplicationState {
                 self.modal_scroll = apply_delta(self.modal_scroll, lines_delta, max_s);
                 return;
             }
+            FocusTarget::AiConfigModal(_) => {
+                let vis = self.ai_cfg_models_max_visible.max(1);
+                let max_s = self.ai_cfg_models_total_rows.saturating_sub(vis);
+                self.ai_cfg_models_scroll =
+                    apply_delta(self.ai_cfg_models_scroll, lines_delta, max_s);
+                return;
+            }
             FocusTarget::ImagePreviewModal
-            | FocusTarget::AiConfigModal(_)
             | FocusTarget::CloneGitRepoModal
             | FocusTarget::NodeMissingModal
             | FocusTarget::OpenProjectChoiceModal
@@ -8613,6 +9480,15 @@ impl IdeApplicationState {
 
         if self.left_tool.is_some() && self.left_pane_rect.contains(x, y) {
             if self.left_tool == Some(ToolWindowId::Commit) {
+                if self.git_commit_input_box_rect.contains(x, y) {
+                    let (_, vis_lines) = self.git_commit_text_rect();
+                    if self
+                        .git_commit_input
+                        .scroll_wrapped_by(lines_delta as isize, vis_lines)
+                    {
+                        return;
+                    }
+                }
                 let max_s = if self.left_scroll_info.total > 0 {
                     self.left_scroll_info
                         .total
@@ -8666,6 +9542,17 @@ impl IdeApplicationState {
             self.agent_session_tab_reveal = None;
             return;
         } else if self.right_agent_open && self.right_pane_rect.contains(x, y) {
+            if self.right_panel_tab == RightPanelTab::Chat
+                && self.agent_input_text_rect.contains(x, y)
+            {
+                let vis_lines = (self.agent_input_text_rect.h / AGENT_INPUT_LINE_H).max(1) as usize;
+                if self
+                    .agent_chat_input
+                    .scroll_wrapped_by(lines_delta as isize, vis_lines)
+                {
+                    return;
+                }
+            }
             if self.right_panel_tab == RightPanelTab::Chat
                 && !self.cached_chat_rows.row_tops.is_empty()
                 && self.agent_chat_area_rect.h > 4
@@ -8861,6 +9748,23 @@ impl IdeApplicationState {
                 && y >= info.track.y - hit_padding
                 && y < info.track.y + info.track.h + hit_padding
         };
+        if self.agent_sessions_popup_open && check(self.agent_sessions_list_scroll_info) {
+            self.active_scrollbar_drag = Some(DragScrollbar::AgentSessionsList);
+            self.update_scrollbar_drag(x, y);
+            return true;
+        }
+        if self.agent_model_popup_open && check(self.agent_model_scroll_info) {
+            self.active_scrollbar_drag = Some(DragScrollbar::AgentModelPopup);
+            self.update_scrollbar_drag(x, y);
+            return true;
+        }
+        if matches!(self.focus, FocusTarget::AiConfigModal(_))
+            && check(self.ai_cfg_models_scroll_info)
+        {
+            self.active_scrollbar_drag = Some(DragScrollbar::AiConfigModels);
+            self.update_scrollbar_drag(x, y);
+            return true;
+        }
         if check(self.left_scroll_info) {
             self.active_scrollbar_drag = Some(DragScrollbar::LeftTree);
             self.update_scrollbar_drag(x, y);
@@ -9007,6 +9911,15 @@ impl IdeApplicationState {
             }
             DragScrollbar::GitLogDiff => {
                 self.git_diff_scroll = ratio_for(self.git_log_diff_scroll_info);
+            }
+            DragScrollbar::AgentModelPopup => {
+                self.agent_model_popup_scroll = ratio_for(self.agent_model_scroll_info);
+            }
+            DragScrollbar::AgentSessionsList => {
+                self.agent_sessions_list_scroll = ratio_for(self.agent_sessions_list_scroll_info);
+            }
+            DragScrollbar::AiConfigModels => {
+                self.ai_cfg_models_scroll = ratio_for(self.ai_cfg_models_scroll_info);
             }
         }
         true
@@ -9397,14 +10310,17 @@ impl IdeApplicationState {
         let action = hit_match.map(|(_, (_, act))| act.clone());
 
         let Some(act) = action else {
+            if self.active_overlay_rects.iter().any(|r| r.contains(x, y)) {
+                return;
+            }
             self.close_top_menu();
             self.git_branch_popup_open = false;
             self.agent_provider_popup_open = false;
-            self.agent_model_popup_open = false;
+            self.close_agent_model_popup();
             self.agent_mode_popup_open = false;
             self.agent_sessions_popup_open = false;
             self.run_config_popup_open = false;
-        self.run_config_popup_scroll = 0;
+            self.run_config_popup_scroll = 0;
             self.mobile_popup_open = false;
             self.project_popup_open = false;
             self.more_menu_popup_open = false;
@@ -9433,19 +10349,30 @@ impl IdeApplicationState {
             _ => self.git_branch_popup_open = false,
         }
         match &act {
-            HitAction::ToggleAgentProviderPopup | HitAction::SelectAgentProvider(_) => {}
+            HitAction::ToggleAgentProviderPopup
+            | HitAction::SelectAgentProvider(_)
+            | HitAction::RefreshLocalCliAgents => {}
             _ => self.agent_provider_popup_open = false,
         }
         match &act {
-            HitAction::ToggleAgentModelPopup | HitAction::SelectAgentModel(_) => {}
-            _ => self.agent_model_popup_open = false,
+            HitAction::ToggleAgentModelPopup
+            | HitAction::FocusAgentModelSearch
+            | HitAction::ClearAgentModelSearch
+            | HitAction::SelectAgentModel(_)
+            | HitAction::RefreshLocalCliAgents => {}
+            _ => self.close_agent_model_popup(),
         }
         match &act {
             HitAction::ToggleAgentModePopup | HitAction::SelectAgentMode(_) => {}
             _ => self.agent_mode_popup_open = false,
         }
         match &act {
-            HitAction::ToggleAgentSessionsPopup | HitAction::CloseAgentSession(_) => {}
+            HitAction::ToggleAgentSessionsPopup
+            | HitAction::CloseAgentSession(_)
+            | HitAction::SelectAgentSession(_)
+            | HitAction::DeleteAgentSession(_)
+            | HitAction::ToggleAgentOlderSessionsGroup
+            | HitAction::NewAgentSession => {}
             _ => self.agent_sessions_popup_open = false,
         }
         match &act {
@@ -9518,8 +10445,14 @@ impl IdeApplicationState {
                 self.execute_ide_action(ide_act);
             }
             HitAction::TriggerContextMenuAction(cm_act) => {
-                self.context_menu = None;
-                self.execute_context_menu_action(cm_act);
+                if let ContextMenuAction::OpenSubmenu(idx) = cm_act {
+                    if let Some(menu) = self.context_menu.as_mut() {
+                        menu.open_submenu_idx = Some(idx);
+                    }
+                } else {
+                    self.context_menu = None;
+                    self.execute_context_menu_action(cm_act);
+                }
             }
             HitAction::ToggleProjectPopup => {
                 self.project_popup_open = !self.project_popup_open;
@@ -9644,6 +10577,7 @@ impl IdeApplicationState {
                 self.touch_caret_activity();
             }
             HitAction::SelectTab(idx) => {
+                self.active_loading_file_id = None;
                 self.active_editor_diff = None;
                 self.active_media_tab = None;
                 self.active_tab = idx;
@@ -9654,6 +10588,18 @@ impl IdeApplicationState {
                 self.ensure_active_blame_loaded();
             }
             HitAction::CloseTab(idx) => self.close_tab(idx),
+            HitAction::SelectLoadingTab(id) => {
+                if self.pending_file_loads.iter().any(|l| l.id == id) {
+                    self.active_editor_diff = None;
+                    self.active_media_tab = None;
+                    self.active_loading_file_id = Some(id);
+                    self.focus = FocusTarget::Editor;
+                    self.touch_caret_activity();
+                }
+            }
+            HitAction::CancelFileLoad(id) => {
+                self.cancel_file_load(id);
+            }
             HitAction::DragDockPane(pane) => {
                 self.pending_dock_drag = Some((pane, x, y));
                 self.mouse_drag_target = None;
@@ -9702,6 +10648,9 @@ impl IdeApplicationState {
             }
             HitAction::LocateActiveFileInTree => {
                 self.locate_active_file_in_project_tree();
+            }
+            HitAction::LocateFileInTree(path) => {
+                self.locate_path_in_project_tree(&path);
             }
             HitAction::PromptNewFile => self.execute_ide_action(IdeAction::NewFileInProject),
             HitAction::PromptNewFolder => self.execute_ide_action(IdeAction::NewFolderInProject),
@@ -10118,13 +11067,19 @@ impl IdeApplicationState {
                 self.bottom_tool = Some(ToolWindowId::GitLog);
             }
             HitAction::SelectAgentProvider(provider) => {
+                let in_ai_cfg_modal = matches!(self.focus, FocusTarget::AiConfigModal(_));
                 self.agent_hub.active_provider = provider;
                 self.agent_mode = self.agent_hub.normalize_mode_for_active(self.agent_mode);
                 self.agent_provider_popup_open = false;
-                self.agent_model_popup_open = false;
+                self.close_agent_model_popup();
                 self.agent_mode_popup_open = false;
                 self.ai_cfg_model.set_text(&self.agent_hub.active_model());
-                self.focus = FocusTarget::AgentChatInput;
+                self.ai_cfg_models_scroll = 0;
+                self.focus = if in_ai_cfg_modal {
+                    FocusTarget::AiConfigModal(2)
+                } else {
+                    FocusTarget::AgentChatInput
+                };
                 self.touch_caret_activity();
                 self.status_notification = format!(
                     "已切换本地 CLI 智能体: {} · 当前模型: {} · 模式: {}",
@@ -10137,24 +11092,42 @@ impl IdeApplicationState {
             HitAction::ToggleAgentProviderPopup => {
                 self.agent_provider_popup_open = !self.agent_provider_popup_open;
                 if self.agent_provider_popup_open {
-                    self.agent_model_popup_open = false;
+                    self.close_agent_model_popup();
                     self.agent_mode_popup_open = false;
                     self.agent_sessions_popup_open = false;
                 }
             }
             HitAction::ToggleAgentModelPopup => {
-                self.agent_model_popup_open = !self.agent_model_popup_open;
                 if self.agent_model_popup_open {
-                    self.agent_provider_popup_open = false;
-                    self.agent_mode_popup_open = false;
-                    self.agent_sessions_popup_open = false;
+                    self.close_agent_model_popup();
+                } else {
+                    self.open_agent_model_popup();
                 }
+            }
+            HitAction::FocusAgentModelSearch => {
+                self.focus = FocusTarget::AgentModelSearch;
+                let idx = self.agent_model_query_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.agent_model_search_text_start_x,
+                    FontStyle::ChatCode,
+                );
+                self.agent_model_query_input.set_cursor_at(idx, shift);
+                self.mouse_drag_target = Some(FocusTarget::AgentModelSearch);
+                self.touch_caret_activity();
+            }
+            HitAction::ClearAgentModelSearch => {
+                self.agent_model_query_input.clear();
+                self.agent_model_popup_scroll = 0;
+                self.agent_model_selected_idx = 0;
+                self.focus = FocusTarget::AgentModelSearch;
+                self.touch_caret_activity();
             }
             HitAction::ToggleAgentModePopup => {
                 self.agent_mode_popup_open = !self.agent_mode_popup_open;
                 if self.agent_mode_popup_open {
                     self.agent_provider_popup_open = false;
-                    self.agent_model_popup_open = false;
+                    self.close_agent_model_popup();
                     self.agent_sessions_popup_open = false;
                 }
             }
@@ -10173,10 +11146,15 @@ impl IdeApplicationState {
                 self.save_global_settings();
             }
             HitAction::SelectAgentModel(model) => {
+                let in_ai_cfg_modal = matches!(self.focus, FocusTarget::AiConfigModal(_));
                 self.agent_hub.select_model_for_active(model.clone());
                 self.ai_cfg_model.set_text(&model);
-                self.agent_model_popup_open = false;
-                self.focus = FocusTarget::AgentChatInput;
+                self.close_agent_model_popup();
+                self.focus = if in_ai_cfg_modal {
+                    FocusTarget::AiConfigModal(2)
+                } else {
+                    FocusTarget::AgentChatInput
+                };
                 self.touch_caret_activity();
                 self.status_notification = format!(
                     "✓ 已切换 `{}` 模型为: {model}",
@@ -10297,6 +11275,12 @@ impl IdeApplicationState {
             HitAction::CloseAgentSession(idx) => {
                 self.close_agent_session(idx);
             }
+            HitAction::DeleteAgentSession(idx) => {
+                self.delete_agent_session(idx);
+            }
+            HitAction::ToggleAgentOlderSessionsGroup => {
+                self.agent_sessions_older_expanded = !self.agent_sessions_older_expanded;
+            }
             HitAction::UndoQueuedAgentPrompt(id) => {
                 if let Some(item) = self.agent_hub.take_queued_prompt(&id) {
                     self.restore_queued_prompt_to_input(&item.text, false);
@@ -10330,8 +11314,9 @@ impl IdeApplicationState {
             HitAction::ToggleAgentSessionsPopup => {
                 self.agent_sessions_popup_open = !self.agent_sessions_popup_open;
                 if self.agent_sessions_popup_open {
+                    self.agent_sessions_list_scroll = 0;
                     self.agent_provider_popup_open = false;
-                    self.agent_model_popup_open = false;
+                    self.close_agent_model_popup();
                     self.agent_mode_popup_open = false;
                 }
             }
@@ -10605,6 +11590,30 @@ impl IdeApplicationState {
             }
             HitAction::OpenAiConfigModal => {
                 self.open_ai_config_modal();
+            }
+            HitAction::FocusAiConfigField(fi) => {
+                let fi = fi.min(2);
+                self.focus = FocusTarget::AiConfigModal(fi);
+                let rect = self.ai_cfg_field_rects[fi];
+                if rect.w > 0 {
+                    let start_x = rect.x + 10;
+                    let masked = fi == 1 && !self.ai_cfg_show_key;
+                    let field = match fi {
+                        0 => &mut self.ai_cfg_url,
+                        1 => &mut self.ai_cfg_key,
+                        _ => &mut self.ai_cfg_model,
+                    };
+                    let idx = field.hit_test_singleline_masked(
+                        canvas,
+                        x,
+                        start_x,
+                        FontStyle::CodeMono,
+                        masked,
+                    );
+                    field.set_cursor_at(idx, shift);
+                    self.mouse_drag_target = Some(FocusTarget::AiConfigModal(fi));
+                }
+                self.touch_caret_activity();
             }
             HitAction::SaveAiConfigModal => {
                 self.save_ai_config_modal();
@@ -11023,10 +12032,10 @@ impl IdeApplicationState {
                 self.close_top_menu();
                 self.git_branch_popup_open = false;
                 self.agent_provider_popup_open = false;
-                self.agent_model_popup_open = false;
+                self.close_agent_model_popup();
                 self.agent_sessions_popup_open = false;
                 self.run_config_popup_open = false;
-        self.run_config_popup_scroll = 0;
+                self.run_config_popup_scroll = 0;
                 self.project_popup_open = false;
                 self.more_menu_popup_open = false;
                 self.context_menu = None;
@@ -11034,24 +12043,167 @@ impl IdeApplicationState {
         }
     }
 
+    fn build_git_context_submenu(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        is_root: bool,
+    ) -> Vec<ContextMenuItem> {
+        let item = |label: &str, shortcut: &str, action: ContextMenuAction, sep: bool| {
+            ContextMenuItem::new(label, shortcut, action, sep)
+        };
+        if !self.git_engine.is_git_repo {
+            let mut sub = vec![
+                item(
+                    self.tr("初始化 Git 仓库 (git init)", "Initialize Git Repository"),
+                    "",
+                    ContextMenuAction::GitInitRepo,
+                    false,
+                ),
+                item(
+                    self.tr("从 Git 仓库克隆...", "Clone Repository..."),
+                    "",
+                    ContextMenuAction::Ide(IdeAction::OpenFromGitRepo),
+                    false,
+                ),
+            ];
+            if !is_root {
+                sub.push(item(
+                    self.tr("添加到 .gitignore", "Add to .gitignore"),
+                    "",
+                    ContextMenuAction::GitAddToGitignore(path.to_path_buf(), is_dir),
+                    true,
+                ));
+            }
+            return sub;
+        }
+
+        let mut sub = vec![
+            item(
+                if is_root {
+                    self.tr("提交工作区更改...", "Commit Changes...")
+                } else if is_dir {
+                    self.tr("提交此目录...", "Commit Directory...")
+                } else {
+                    self.tr("提交此文件...", "Commit File...")
+                },
+                "Alt+0",
+                ContextMenuAction::GitCommitPath(path.to_path_buf()),
+                false,
+            ),
+            item(
+                self.tr("暂存 (Git Add)", "Add"),
+                "",
+                ContextMenuAction::GitStagePath(path.to_path_buf()),
+                true,
+            ),
+            item(
+                self.tr("取消暂存 (Unstage)", "Unstage"),
+                "",
+                ContextMenuAction::GitUnstagePath(path.to_path_buf()),
+                false,
+            ),
+            item(
+                if is_dir {
+                    self.tr("查看目录变更 Diff", "Show Directory Diff")
+                } else {
+                    self.tr("比较与最新版本 (Show Diff)", "Show Diff")
+                },
+                "Ctrl+D",
+                if is_dir {
+                    ContextMenuAction::GitShowFolderDiff(path.to_path_buf())
+                } else {
+                    ContextMenuAction::GitShowWorkingDiff(path.to_path_buf())
+                },
+                true,
+            ),
+            item(
+                if is_dir {
+                    self.tr("回滚目录更改 (Rollback)", "Rollback Directory")
+                } else {
+                    self.tr("回滚更改 (Rollback)", "Rollback")
+                },
+                "Ctrl+Alt+Z",
+                ContextMenuAction::GitRollbackFile(path.to_path_buf()),
+                false,
+            ),
+            item(
+                self.tr("显示历史记录 (Show History)", "Show History"),
+                "",
+                ContextMenuAction::GitShowPathHistory(path.to_path_buf()),
+                true,
+            ),
+        ];
+
+        if !is_dir {
+            sub.push(item(
+                self.tr("Git Blame 逐行注释 (Annotate)", "Annotate with Git Blame"),
+                "",
+                ContextMenuAction::GitAnnotatePath(path.to_path_buf()),
+                false,
+            ));
+        }
+
+        if !is_root {
+            sub.push(item(
+                self.tr("添加到 .gitignore", "Add to .gitignore"),
+                "",
+                ContextMenuAction::GitAddToGitignore(path.to_path_buf(), is_dir),
+                true,
+            ));
+        }
+
+        sub.push(item(
+            self.tr("拉取 (Pull)", "Pull"),
+            "Ctrl+T",
+            ContextMenuAction::Ide(IdeAction::GitPull),
+            true,
+        ));
+        sub.push(item(
+            self.tr("推送 (Push)", "Push"),
+            "Ctrl+Shift+K",
+            ContextMenuAction::Ide(IdeAction::GitPush),
+            false,
+        ));
+        sub.push(item(
+            self.tr("获取 (Fetch)", "Fetch"),
+            "",
+            ContextMenuAction::Ide(IdeAction::GitFetch),
+            false,
+        ));
+        sub.push(item(
+            self.tr("管理分支...", "Branches..."),
+            "Ctrl+Shift+G",
+            ContextMenuAction::Ide(IdeAction::GitBranches),
+            true,
+        ));
+        sub.push(item(
+            self.tr("查看仓库全部日志", "Show Repository Log"),
+            "Alt+9",
+            ContextMenuAction::Ide(IdeAction::GitShowLog),
+            false,
+        ));
+        sub
+    }
+
     pub fn open_context_menu_at(&mut self, x: i32, y: i32, canvas: &SurfaceCanvas) {
+        let in_model_search =
+            self.agent_model_popup_open && self.agent_model_search_rect.contains(x, y);
         self.close_top_menu();
         self.git_branch_popup_open = false;
         self.agent_provider_popup_open = false;
-        self.agent_model_popup_open = false;
+        if !in_model_search {
+            self.close_agent_model_popup();
+        }
         self.agent_sessions_popup_open = false;
         self.run_config_popup_open = false;
         self.run_config_popup_scroll = 0;
         self.project_popup_open = false;
         self.more_menu_popup_open = false;
 
-        let item =
-            |label: &str, shortcut: &str, action: ContextMenuAction, sep: bool| ContextMenuItem {
-                label: label.to_string(),
-                shortcut: shortcut.to_string(),
-                action,
-                separator_before: sep,
-            };
+        let item = |label: &str, shortcut: &str, action: ContextMenuAction, sep: bool| {
+            ContextMenuItem::new(label, shortcut, action, sep)
+        };
 
         // 1. 编辑器标签页右键菜单
         if let Some((_, tab_idx)) = self
@@ -11093,23 +12245,43 @@ impl IdeApplicationState {
                     ));
                 }
                 items.push(item(
+                    self.tr("在项目视图中定位", "Select in Project View"),
+                    "Alt+F1",
+                    ContextMenuAction::TreeLocateInProject(p.clone()),
+                    true,
+                ));
+                items.push(item(
                     self.tr("在资源管理器中显示", "Reveal in Explorer"),
                     "",
                     ContextMenuAction::TabRevealInExplorer(p.clone()),
-                    true,
+                    false,
+                ));
+                items.push(item(
+                    self.tr("在终端中打开所在目录", "Open in Terminal"),
+                    "",
+                    ContextMenuAction::TreeOpenInTerminal(p.clone()),
+                    false,
                 ));
                 items.push(item(
                     self.tr("复制完整路径", "Copy Full Path"),
                     "",
-                    ContextMenuAction::TabCopyPath(p),
+                    ContextMenuAction::TabCopyPath(p.clone()),
+                    true,
+                ));
+                items.push(item(
+                    self.tr("复制相对路径", "Copy Relative Path"),
+                    "",
+                    ContextMenuAction::TreeCopyRelativePath(p.clone()),
                     false,
                 ));
+                let git_sub = self.build_git_context_submenu(&p, false, false);
+                items.push(ContextMenuItem::with_submenu("Git", git_sub, true));
             }
-            self.context_menu = Some(ContextMenuState { x, y, items });
+            self.context_menu = Some(ContextMenuState::new(x, y, items));
             return;
         }
 
-        // 2. 左侧项目树右键菜单
+        // 2. 左侧项目树右键菜单（文件 / 文件夹 / 空白处，参考 IntelliJ IDEA）
         if self.left_tool == Some(ToolWindowId::Project) && self.left_pane_rect.contains(x, y) {
             if let Some((_, path, is_dir)) = self
                 .project_entry_rects
@@ -11118,6 +12290,7 @@ impl IdeApplicationState {
                 .cloned()
             {
                 self.project_tree.selected_path = Some(path.clone());
+                let is_root = workspace_paths_equal(&path, &self.workspace_root);
                 let mut items = Vec::new();
                 if !is_dir {
                     items.push(item(
@@ -11155,17 +12328,44 @@ impl IdeApplicationState {
                     ContextMenuAction::TreeNewDirIn(path.clone()),
                     false,
                 ));
-                items.push(item(
-                    self.tr("重命名...", "Rename..."),
-                    "F2",
-                    ContextMenuAction::TreeRename(path.clone()),
+                if !is_root {
+                    items.push(item(
+                        self.tr("重命名...", "Rename..."),
+                        "F2",
+                        ContextMenuAction::TreeRename(path.clone()),
+                        true,
+                    ));
+                    items.push(item(
+                        self.tr("删除", "Delete"),
+                        "Alt+Del",
+                        ContextMenuAction::TreeDelete(path.clone()),
+                        false,
+                    ));
+                }
+                let copy_sub = vec![
+                    item(
+                        self.tr("复制完整路径", "Copy Full Path"),
+                        "",
+                        ContextMenuAction::TreeCopyPath(path.clone()),
+                        false,
+                    ),
+                    item(
+                        self.tr("复制相对路径", "Copy Relative Path"),
+                        "",
+                        ContextMenuAction::TreeCopyRelativePath(path.clone()),
+                        false,
+                    ),
+                    item(
+                        self.tr("复制名称", "Copy Name"),
+                        "",
+                        ContextMenuAction::TreeCopyFileName(path.clone()),
+                        false,
+                    ),
+                ];
+                items.push(ContextMenuItem::with_submenu(
+                    self.tr("复制路径 / 引用", "Copy Path/Reference"),
+                    copy_sub,
                     true,
-                ));
-                items.push(item(
-                    self.tr("删除", "Delete"),
-                    "Alt+Del",
-                    ContextMenuAction::TreeDelete(path.clone()),
-                    false,
                 ));
                 items.push(item(
                     self.tr("在资源管理器中显示", "Reveal in Explorer"),
@@ -11174,11 +12374,13 @@ impl IdeApplicationState {
                     true,
                 ));
                 items.push(item(
-                    self.tr("复制完整路径", "Copy Full Path"),
+                    self.tr("在终端中打开", "Open in Terminal"),
                     "",
-                    ContextMenuAction::TreeCopyPath(path),
+                    ContextMenuAction::TreeOpenInTerminal(path.clone()),
                     false,
                 ));
+                let git_sub = self.build_git_context_submenu(&path, is_dir, is_root);
+                items.push(ContextMenuItem::with_submenu("Git", git_sub, true));
                 items.push(item(
                     self.tr("刷新文件树", "Refresh"),
                     "",
@@ -11203,10 +12405,11 @@ impl IdeApplicationState {
                     ContextMenuAction::Ide(IdeAction::OpenFolder),
                     true,
                 ));
-                self.context_menu = Some(ContextMenuState { x, y, items });
+                self.context_menu = Some(ContextMenuState::new(x, y, items));
                 return;
             }
             let root = self.workspace_root.clone();
+            let git_sub = self.build_git_context_submenu(&root, true, true);
             let items = vec![
                 item(
                     self.tr("新建文件...", "New File..."),
@@ -11217,9 +12420,28 @@ impl IdeApplicationState {
                 item(
                     self.tr("新建文件夹...", "New Folder..."),
                     "",
-                    ContextMenuAction::TreeNewDirIn(root),
+                    ContextMenuAction::TreeNewDirIn(root.clone()),
                     false,
                 ),
+                item(
+                    self.tr("在资源管理器中显示", "Reveal in Explorer"),
+                    "",
+                    ContextMenuAction::TreeRevealInExplorer(root.clone()),
+                    true,
+                ),
+                item(
+                    self.tr("在终端中打开", "Open in Terminal"),
+                    "",
+                    ContextMenuAction::TreeOpenInTerminal(root.clone()),
+                    false,
+                ),
+                item(
+                    self.tr("复制完整路径", "Copy Full Path"),
+                    "",
+                    ContextMenuAction::TreeCopyPath(root),
+                    false,
+                ),
+                ContextMenuItem::with_submenu("Git", git_sub, true),
                 item(
                     self.tr("刷新文件树", "Refresh"),
                     "",
@@ -11245,7 +12467,7 @@ impl IdeApplicationState {
                     true,
                 ),
             ];
-            self.context_menu = Some(ContextMenuState { x, y, items });
+            self.context_menu = Some(ContextMenuState::new(x, y, items));
             return;
         }
 
@@ -11299,7 +12521,7 @@ impl IdeApplicationState {
                         false,
                     ),
                 ];
-                self.context_menu = Some(ContextMenuState { x, y, items });
+                self.context_menu = Some(ContextMenuState::new(x, y, items));
                 return;
             }
         }
@@ -11361,7 +12583,7 @@ impl IdeApplicationState {
                         false,
                     ),
                 ];
-                self.context_menu = Some(ContextMenuState { x, y, items });
+                self.context_menu = Some(ContextMenuState::new(x, y, items));
                 return;
             }
         }
@@ -11421,12 +12643,16 @@ impl IdeApplicationState {
                     false,
                 ),
             ];
-            self.context_menu = Some(ContextMenuState { x, y, items });
+            self.context_menu = Some(ContextMenuState::new(x, y, items));
             return;
         }
 
         // 4. 各类输入框右键菜单
-        let input_target_opt = if self
+        let input_target_opt = if self.agent_model_popup_open
+            && self.agent_model_search_rect.contains(x, y)
+        {
+            Some(FocusTarget::AgentModelSearch)
+        } else if self
             .agent_hub
             .inline_edit
             .as_ref()
@@ -11522,7 +12748,7 @@ impl IdeApplicationState {
                     true,
                 ),
             ];
-            self.context_menu = Some(ContextMenuState { x, y, items });
+            self.context_menu = Some(ContextMenuState::new(x, y, items));
             return;
         }
 
@@ -11598,11 +12824,13 @@ impl IdeApplicationState {
                 items.push(item(
                     &run_lbl,
                     "Ctrl+Shift+F10",
-                    ContextMenuAction::RunFile(active_path),
+                    ContextMenuAction::RunFile(active_path.clone()),
                     true,
                 ));
             }
-            self.context_menu = Some(ContextMenuState { x, y, items });
+            let git_sub = self.build_git_context_submenu(&active_path, false, false);
+            items.push(ContextMenuItem::with_submenu("Git", git_sub, true));
+            self.context_menu = Some(ContextMenuState::new(x, y, items));
             return;
         }
 
@@ -11633,7 +12861,7 @@ impl IdeApplicationState {
                 ContextMenuAction::AgentCopyAllChat,
                 true,
             ));
-            self.context_menu = Some(ContextMenuState { x, y, items });
+            self.context_menu = Some(ContextMenuState::new(x, y, items));
             return;
         }
 
@@ -11679,6 +12907,7 @@ impl IdeApplicationState {
 
     pub fn execute_context_menu_action(&mut self, action: ContextMenuAction) {
         match action {
+            ContextMenuAction::OpenSubmenu(_) => {}
             ContextMenuAction::Ide(ide_act) => self.execute_ide_action(ide_act),
             ContextMenuAction::EditorCut => {
                 self.focus = FocusTarget::Editor;
@@ -11755,10 +12984,56 @@ impl IdeApplicationState {
             | ContextMenuAction::TabRevealInExplorer(path) => {
                 self.reveal_path_in_os_explorer(&path);
             }
+            ContextMenuAction::TreeOpenInTerminal(path) => {
+                self.terminal.add_new_tab_in(&path);
+                self.bottom_tool = Some(ToolWindowId::Terminal);
+                self.focus = FocusTarget::TerminalInput;
+                self.touch_caret_activity();
+                let dir_disp = if path.is_dir() {
+                    path.display().to_string()
+                } else {
+                    path.parent()
+                        .unwrap_or(&self.workspace_root)
+                        .display()
+                        .to_string()
+                };
+                self.status_notification = format!(
+                    "{}: {dir_disp}",
+                    self.tr("已在终端中打开目录", "Opened directory in Terminal")
+                );
+            }
+            ContextMenuAction::TreeLocateInProject(path) => {
+                self.locate_path_in_project_tree(&path);
+            }
             ContextMenuAction::TreeCopyPath(path) | ContextMenuAction::TabCopyPath(path) => {
                 let s = path.display().to_string();
                 write_windows_clipboard_text(&s);
                 self.status_notification = format!("{}: {s}", self.tr("已复制路径", "Copied path"));
+            }
+            ContextMenuAction::TreeCopyRelativePath(path) => {
+                let clean = clean_workspace_path(path);
+                let rel = clean
+                    .strip_prefix(&self.workspace_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| clean.to_string_lossy().replace('\\', "/"));
+                let out = if rel.is_empty() { ".".to_string() } else { rel };
+                write_windows_clipboard_text(&out);
+                self.status_notification = format!(
+                    "{}: {out}",
+                    self.tr("已复制相对路径", "Copied relative path")
+                );
+            }
+            ContextMenuAction::TreeCopyFileName(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !name.is_empty() {
+                    write_windows_clipboard_text(&name);
+                    self.status_notification =
+                        format!("{}: {name}", self.tr("已复制名称", "Copied name"));
+                }
             }
             ContextMenuAction::TreeExpandAll => {
                 self.project_tree.expand_all();
@@ -11840,6 +13115,142 @@ impl IdeApplicationState {
             ContextMenuAction::OpenNewRunConfigModal => {
                 let last_cmd = self.terminal.active_pty().history.last().cloned();
                 self.open_new_run_config_modal(last_cmd.as_deref());
+            }
+            ContextMenuAction::GitInitRepo => {
+                self.git_engine.request_init_repo(true);
+                self.left_tool = Some(ToolWindowId::Commit);
+                self.status_notification = self
+                    .tr("正在初始化 Git 仓库...", "Initializing Git repository...")
+                    .to_string();
+            }
+            ContextMenuAction::GitCommitPath(path) => {
+                let target = clean_workspace_path(path);
+                let matching: Vec<PathBuf> = self
+                    .git_engine
+                    .changed_files
+                    .iter()
+                    .filter(|f| path_is_same_or_descendant_tree(&f.path, &target))
+                    .map(|f| f.path.clone())
+                    .collect();
+                if !matching.is_empty() {
+                    for p in &matching {
+                        self.git_engine.commit_checked_files.insert(p.clone());
+                    }
+                    self.selected_git_working_file = matching.first().cloned();
+                }
+                self.git_engine.request_refresh();
+                self.left_tool = Some(ToolWindowId::Commit);
+                self.focus = FocusTarget::GitCommitInput;
+                self.touch_caret_activity();
+                self.status_notification = format!(
+                    "{}: {}",
+                    self.tr("已定位到 Git 提交面板", "Opened Git Commit panel for"),
+                    target.display()
+                );
+            }
+            ContextMenuAction::GitStagePath(path) => {
+                self.git_engine.request_stage_path(&path);
+                self.status_notification = format!(
+                    "{}: {}",
+                    self.tr("正在暂存 (Git Add)", "Staging with Git Add"),
+                    path.display()
+                );
+            }
+            ContextMenuAction::GitUnstagePath(path) => {
+                self.git_engine.request_unstage_path(&path);
+                self.status_notification = format!(
+                    "{}: {}",
+                    self.tr("正在取消暂存", "Unstaging"),
+                    path.display()
+                );
+            }
+            ContextMenuAction::GitShowFolderDiff(dir) => {
+                let target_dir = clean_workspace_path(dir);
+                if let Some(first_changed) = self
+                    .git_engine
+                    .changed_files
+                    .iter()
+                    .find(|f| path_is_same_or_descendant_tree(&f.path, &target_dir))
+                    .map(|f| f.path.clone())
+                {
+                    self.left_tool = Some(ToolWindowId::Commit);
+                    self.open_git_working_diff_in_editor(&first_changed);
+                } else {
+                    self.status_notification = format!(
+                        "{}: {}",
+                        self.tr("该目录暂无未提交变更", "No uncommitted changes in folder"),
+                        target_dir.display()
+                    );
+                }
+            }
+            ContextMenuAction::GitShowPathHistory(path) => {
+                self.git_file_history_filter = Some(path.clone());
+                self.git_log_scroll = 0;
+                self.selected_git_commit_hash = None;
+                self.git_engine.request_load_file_history(&path);
+                self.bottom_tool = Some(ToolWindowId::GitLog);
+                self.status_notification = format!(
+                    "{}: {}",
+                    self.tr("正在加载 Git 提交历史", "Loading Git history for"),
+                    path.display()
+                );
+            }
+            ContextMenuAction::GitAnnotatePath(path) => {
+                self.open_file(path.clone());
+                self.git_blame_visible = true;
+                self.git_engine.request_load_file_blame(&path);
+                self.focus = FocusTarget::Editor;
+                self.touch_caret_activity();
+                self.status_notification = format!(
+                    "{}: {}",
+                    self.tr("已开启 Git Blame 逐行注释", "Enabled Git Blame for"),
+                    path.display()
+                );
+            }
+            ContextMenuAction::GitAddToGitignore(path, is_dir) => {
+                let clean = clean_workspace_path(path);
+                let rel = clean
+                    .strip_prefix(&self.workspace_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| clean.to_string_lossy().replace('\\', "/"));
+                let entry = if is_dir && !rel.ends_with('/') && !rel.is_empty() {
+                    format!("{rel}/")
+                } else {
+                    rel
+                };
+                if !entry.is_empty() {
+                    let gi_path = self.workspace_root.join(".gitignore");
+                    let existing = std::fs::read_to_string(&gi_path).unwrap_or_default();
+                    let already = existing
+                        .lines()
+                        .any(|l| l.trim() == entry.trim());
+                    if !already {
+                        let mut next = existing;
+                        if !next.is_empty() && !next.ends_with('\n') {
+                            next.push('\n');
+                        }
+                        next.push_str(&entry);
+                        next.push('\n');
+                        if let Err(err) = std::fs::write(&gi_path, next) {
+                            self.status_notification = format!(
+                                "{}: {err}",
+                                self.tr("写入 .gitignore 失败", "Failed to update .gitignore")
+                            );
+                        } else {
+                            self.refresh_project_tree();
+                            self.git_engine.request_refresh();
+                            self.status_notification = format!(
+                                "{}: {entry}",
+                                self.tr("已添加到 .gitignore", "Added to .gitignore")
+                            );
+                        }
+                    } else {
+                        self.status_notification = format!(
+                            "{}: {entry}",
+                            self.tr("已在 .gitignore 中", "Already in .gitignore")
+                        );
+                    }
+                }
             }
             ContextMenuAction::GitToggleCommitCheck(path) => {
                 let checked = self.git_engine.toggle_commit_file_checked(&path);
@@ -11938,69 +13349,101 @@ impl IdeApplicationState {
         }
     }
 
-    fn render_context_menu_popup(&mut self, canvas: &mut SurfaceCanvas, win_w: i32, win_h: i32) {
-        let Some(menu) = self.context_menu.clone() else {
-            return;
-        };
-        if menu.items.is_empty() {
-            return;
-        }
-        let t = self.theme;
-        let (hx, hy) = self.hover_pos;
-        let sep_count = menu.items.iter().filter(|i| i.separator_before).count() as i32;
-        let mut max_row_w = 276;
-        for item in &menu.items {
+    fn measure_context_menu_size(
+        canvas: &SurfaceCanvas,
+        items: &[ContextMenuItem],
+        win_w: i32,
+    ) -> (i32, i32) {
+        let sep_count = items.iter().filter(|i| i.separator_before).count() as i32;
+        let mut max_row_w = 248;
+        for item in items {
             let (lw, _) = canvas.measure_text(&item.label, FontStyle::UiRegular);
-            let (sw, _) = if item.shortcut.is_empty() {
-                (0, 0)
+            let sw = if !item.submenu.is_empty() {
+                18
+            } else if item.shortcut.is_empty() {
+                0
             } else {
-                canvas.measure_text(&item.shortcut, FontStyle::UiSmall)
+                canvas.measure_text(&item.shortcut, FontStyle::UiSmall).0
             };
             max_row_w = max_row_w.max(lw + sw + 56);
         }
-        let menu_w = max_row_w.min((win_w - 16).max(220));
-        let menu_h = (menu.items.len() as i32) * 29 + sep_count * 8 + 10;
-        let mx = menu.x.clamp(8, (win_w - menu_w - 8).max(8));
-        let my = menu.y.clamp(8, (win_h - menu_h - 8).max(8));
-        let rect = Rect::new(mx, my, menu_w, menu_h);
-        self.context_menu_rect = rect;
-        self.active_overlay_rects.push(rect);
+        let menu_w = max_row_w.min((win_w - 16).max(200));
+        let menu_h = (items.len() as i32) * 29 + sep_count * 8 + 10;
+        (menu_w, menu_h)
+    }
 
+    fn layout_context_menu_rows(rect: Rect, items: &[ContextMenuItem]) -> Vec<Rect> {
+        let mut rows = Vec::with_capacity(items.len());
+        let mut ry = rect.y + 5;
+        for item in items {
+            if item.separator_before {
+                ry += 8;
+            }
+            rows.push(Rect::new(rect.x + 5, ry, rect.w - 10, 28));
+            ry += 29;
+        }
+        rows
+    }
+
+    fn render_context_menu_box(
+        &mut self,
+        canvas: &mut SurfaceCanvas,
+        rect: Rect,
+        items: &[ContextMenuItem],
+        pinned_sub_idx: Option<usize>,
+    ) {
+        let t = self.theme;
+        let (hx, hy) = self.hover_pos;
         canvas.fill_rounded_shadow(rect, 7);
         canvas.stroke_rounded_rect(rect, 7, t.border_color, t.popup_bg);
 
-        let mut ry = my + 5;
-        for item in menu.items {
+        let mut ry = rect.y + 5;
+        for (idx, item) in items.iter().enumerate() {
             if item.separator_before {
-                canvas.fill_rect(Rect::new(mx + 8, ry + 3, menu_w - 16, 1), t.border_color);
+                canvas.fill_rect(
+                    Rect::new(rect.x + 8, ry + 3, rect.w - 16, 1),
+                    t.border_color,
+                );
                 ry += 8;
             }
-            let row = Rect::new(mx + 5, ry, menu_w - 10, 28);
-            let hovered = row.contains(hx, hy);
+            let row = Rect::new(rect.x + 5, ry, rect.w - 10, 28);
+            let hovered = row.contains(hx, hy) || pinned_sub_idx == Some(idx);
             if hovered {
                 canvas.fill_rounded_rect(row, 5, t.popup_hover_bg);
             }
-            let sw = if item.shortcut.is_empty() {
+            let has_sub = !item.submenu.is_empty();
+            let sw = if has_sub {
+                14
+            } else if item.shortcut.is_empty() {
                 0
             } else {
                 canvas.measure_text(&item.shortcut, FontStyle::UiSmall).0
             };
             let label_max_w = if sw > 0 {
-                (menu_w - sw - 40).max(90)
+                (rect.w - sw - 40).max(90)
             } else {
-                (menu_w - 28).max(90)
+                (rect.w - 28).max(90)
             };
             canvas.draw_text_styled(
-                mx + 14,
+                rect.x + 14,
                 ry + 4,
                 &item.label,
                 if hovered { 0xFFFFFF } else { t.text_primary },
                 label_max_w,
                 FontStyle::UiRegular,
             );
-            if !item.shortcut.is_empty() {
+            if has_sub {
                 canvas.draw_text_styled(
-                    mx + menu_w - sw - 14,
+                    rect.x + rect.w - 20,
+                    ry + 4,
+                    "›",
+                    if hovered { 0xFFFFFF } else { t.text_muted },
+                    14,
+                    FontStyle::UiRegular,
+                );
+            } else if !item.shortcut.is_empty() {
+                canvas.draw_text_styled(
+                    rect.x + rect.w - sw - 14,
                     ry + 5,
                     &item.shortcut,
                     if hovered { 0xE2E8F0 } else { t.text_muted },
@@ -12008,9 +13451,71 @@ impl IdeApplicationState {
                     FontStyle::UiSmall,
                 );
             }
-            self.hit_regions
-                .push((row, HitAction::TriggerContextMenuAction(item.action)));
+            self.hit_regions.push((
+                row,
+                HitAction::TriggerContextMenuAction(item.action.clone()),
+            ));
             ry += 29;
+        }
+    }
+
+    fn render_context_menu_popup(&mut self, canvas: &mut SurfaceCanvas, win_w: i32, win_h: i32) {
+        let Some(menu) = self.context_menu.clone() else {
+            return;
+        };
+        if menu.items.is_empty() {
+            return;
+        }
+        let (hx, hy) = self.hover_pos;
+        let (menu_w, menu_h) = Self::measure_context_menu_size(canvas, &menu.items, win_w);
+        let mx = menu.x.clamp(8, (win_w - menu_w - 8).max(8));
+        let my = menu.y.clamp(8, (win_h - menu_h - 8).max(8));
+        let rect = Rect::new(mx, my, menu_w, menu_h);
+        self.context_menu_rect = rect;
+        self.active_overlay_rects.push(rect);
+
+        let main_rows = Self::layout_context_menu_rows(rect, &menu.items);
+        let hovered_row = main_rows.iter().position(|r| r.contains(hx, hy));
+        let active_sub_idx = if rect.contains(hx, hy) {
+            match hovered_row {
+                Some(idx) if !menu.items[idx].submenu.is_empty() => Some(idx),
+                Some(_) => None,
+                None => menu.open_submenu_idx,
+            }
+        } else {
+            menu.open_submenu_idx
+        };
+
+        self.render_context_menu_box(canvas, rect, &menu.items, active_sub_idx);
+
+        let mut next_sub_rect = Rect::new(0, 0, 0, 0);
+        if let Some(sub_idx) = active_sub_idx {
+            if let Some(parent_item) = menu.items.get(sub_idx) {
+                if !parent_item.submenu.is_empty() {
+                    let (sub_w, sub_h) =
+                        Self::measure_context_menu_size(canvas, &parent_item.submenu, win_w);
+                    let parent_y = main_rows.get(sub_idx).map(|r| r.y).unwrap_or(my + 5);
+                    let sub_x = if rect.x + rect.w + sub_w + 4 <= win_w - 8 {
+                        rect.x + rect.w - 2
+                    } else {
+                        (rect.x - sub_w + 2).max(8)
+                    };
+                    let sub_y = (parent_y - 5).clamp(8, (win_h - sub_h - 8).max(8));
+                    next_sub_rect = Rect::new(sub_x, sub_y, sub_w, sub_h);
+                    self.active_overlay_rects.push(next_sub_rect);
+                    self.render_context_menu_box(
+                        canvas,
+                        next_sub_rect,
+                        &parent_item.submenu,
+                        None,
+                    );
+                }
+            }
+        }
+
+        if let Some(m) = self.context_menu.as_mut() {
+            m.open_submenu_idx = active_sub_idx;
+            m.submenu_rect = next_sub_rect;
         }
     }
 
@@ -12033,6 +13538,16 @@ impl IdeApplicationState {
         self.editor_find_input_rect = Rect::new(0, 0, 0, 0);
         self.editor_replace_input_rect = Rect::new(0, 0, 0, 0);
         self.agent_input_text_rect = Rect::new(0, 0, 0, 0);
+        self.agent_model_search_rect = Rect::new(0, 0, 0, 0);
+        self.ai_cfg_field_rects = [Rect::new(0, 0, 0, 0); 3];
+        if !self.agent_model_popup_open {
+            self.agent_model_popup_rect = Rect::new(0, 0, 0, 0);
+            self.agent_model_scroll_info = ScrollTrackInfo::default();
+        }
+        if !matches!(self.focus, FocusTarget::AiConfigModal(_)) {
+            self.ai_cfg_models_rect = Rect::new(0, 0, 0, 0);
+            self.ai_cfg_models_scroll_info = ScrollTrackInfo::default();
+        }
         self.terminal_content_rect = Rect::new(0, 0, 0, 0);
         self.left_pane_rect = Rect::new(0, 0, 0, 0);
         self.right_pane_rect = Rect::new(0, 0, 0, 0);
@@ -12269,6 +13784,9 @@ impl IdeApplicationState {
         }
         if self.agent_sessions_popup_open && self.right_agent_open {
             self.render_agent_sessions_popup(canvas);
+        } else {
+            self.agent_sessions_list_rect = Rect::new(0, 0, 0, 0);
+            self.agent_sessions_list_scroll_info = ScrollTrackInfo::default();
         }
         match self.focus {
             FocusTarget::SearchEverywhereModal => {
@@ -13533,8 +15051,26 @@ impl IdeApplicationState {
                     }
                 }
 
+                if self.focus != FocusTarget::GitCommitInput
+                    && self.git_engine.commit_message_draft != self.git_commit_input.as_str()
+                {
+                    let draft = self.git_engine.commit_message_draft.clone();
+                    self.git_commit_input.set_text(&draft);
+                }
                 let list_top = y;
-                let commit_box_y = rect.y + rect.h - 134;
+                let commit_box_w = (rect.w - 16).max(24);
+                let commit_text_w = (commit_box_w - 16).max(24);
+                let wrapped_commit_lines = self.git_commit_input.wrapped_line_count(
+                    canvas,
+                    commit_text_w,
+                    FontStyle::UiSmall,
+                );
+                let desired_commit_lines = wrapped_commit_lines.clamp(3, 8) as i32;
+                let max_msg_box_h = (rect.y + rect.h - list_top - 48 - 68).max(66);
+                let msg_box_h = (desired_commit_lines * 18 + 12)
+                    .min(max_msg_box_h)
+                    .max(66);
+                let commit_box_y = rect.y + rect.h - (68 + msg_box_h);
                 let list_h = (commit_box_y - list_top - 6).max(24);
                 let row_h = 23;
                 let visible_rows = (list_h / row_h).max(1) as usize;
@@ -13956,14 +15492,8 @@ impl IdeApplicationState {
                 }
 
                 // 4. Commit Message 多行输入框 + 双按钮：[提交 Commit (N)]  [提交并推送…]
-                let msg_box = Rect::new(rect.x + 8, commit_box_y + 26, rect.w - 16, 66);
+                let msg_box = Rect::new(rect.x + 8, commit_box_y + 26, commit_box_w, msg_box_h);
                 self.git_commit_input_box_rect = msg_box;
-                if self.focus != FocusTarget::GitCommitInput
-                    && self.git_engine.commit_message_draft != self.git_commit_input.as_str()
-                {
-                    let draft = self.git_engine.commit_message_draft.clone();
-                    self.git_commit_input.set_text(&draft);
-                }
                 let is_git_focused = self.focus == FocusTarget::GitCommitInput;
                 canvas.stroke_rounded_rect(
                     msg_box,
@@ -13999,7 +15529,7 @@ impl IdeApplicationState {
                 self.hit_regions
                     .push((msg_box, HitAction::FocusGitCommitMessageInput));
 
-                let btn_row_y = commit_box_y + 98;
+                let btn_row_y = commit_box_y + 26 + msg_box_h + 6;
                 let half_w = ((rect.w - 22) / 2).max(60);
                 let commit_btn = Rect::new(rect.x + 8, btn_row_y, half_w - 6, 28);
                 let can_commit = checked_total > 0 || self.git_amend_commit;
@@ -14155,23 +15685,213 @@ impl IdeApplicationState {
         }
     }
 
-    fn render_editor_locate_button(&mut self, canvas: &mut SurfaceCanvas, btn: Rect) {
+    fn render_tab_locate_icon(
+        &mut self,
+        canvas: &mut SurfaceCanvas,
+        icon_btn: Rect,
+        action: HitAction,
+        record_as_active: bool,
+    ) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let hov = btn.contains(hx, hy);
-        canvas.stroke_rounded_rect(
-            btn,
-            4,
-            if hov { t.accent_blue } else { t.border_color },
-            if hov { t.popup_hover_bg } else { t.panel_bg },
-        );
+        let hov = icon_btn.contains(hx, hy);
+        if hov {
+            canvas.stroke_rounded_rect(icon_btn, 4, t.accent_blue, t.popup_hover_bg);
+        }
         canvas.draw_locate_file_icon(
-            btn.x + (btn.w - 14) / 2,
-            btn.y + (btn.h - 14) / 2,
-            if hov { 0xFFFFFF } else { t.text_primary },
+            icon_btn.x + (icon_btn.w - 14) / 2,
+            icon_btn.y + (icon_btn.h - 14) / 2,
+            if hov { 0xFFFFFF } else { t.accent_blue },
+        );
+        self.hit_regions.push((icon_btn, action));
+        if record_as_active {
+            self.editor_locate_btn_rect = icon_btn;
+        }
+    }
+
+    fn render_loading_file_view(
+        &mut self,
+        canvas: &mut SurfaceCanvas,
+        rect: Rect,
+        load_id: u64,
+    ) {
+        let Some((path, total_bytes, loaded_bytes, started_at)) = self
+            .pending_file_loads
+            .iter()
+            .find(|l| l.id == load_id)
+            .map(|l| {
+                (
+                    l.path.clone(),
+                    l.total_bytes,
+                    l.loaded_bytes.load(Ordering::Acquire),
+                    l.started_at,
+                )
+            })
+        else {
+            return;
+        };
+        self.editor_code_rect = Rect::new(0, 0, 0, 0);
+        self.editor_scroll_info = ScrollTrackInfo::default();
+        self.editor_horiz_scroll_info = ScrollTrackInfo::default();
+
+        let t = self.theme;
+        let (hx, hy) = self.hover_pos;
+
+        let rel_path = path
+            .strip_prefix(&self.workspace_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "  ›  ");
+        canvas.draw_text_ellipsis(
+            rect.x + 14,
+            rect.y + 39,
+            &rel_path,
+            t.text_muted,
+            (rect.w - 28).max(40),
+            FontStyle::UiSmall,
+        );
+
+        let body_top_y = rect.y + 60;
+        let body_rect = Rect::new(
+            rect.x + 1,
+            body_top_y,
+            (rect.w - 2).max(60),
+            (rect.y + rect.h - body_top_y - 2).max(40),
+        );
+        let card_w = (body_rect.w - 40).clamp(260, 480);
+        let card_h = 164;
+        let card = Rect::new(
+            body_rect.x + (body_rect.w - card_w) / 2,
+            body_rect.y + ((body_rect.h - card_h) / 2).max(12),
+            card_w,
+            card_h,
+        );
+        canvas.stroke_rounded_rect(card, 10, t.border_color, t.panel_bg);
+
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        canvas.draw_subtle_spinner(
+            card.x + 24,
+            card.y + 24,
+            7.0,
+            self.spinner_phase(),
+            t.accent_blue,
+            t.border_color,
+            1.0,
+        );
+        let size_badge_txt = format_byte_size(total_bytes);
+        let (sbw, _) = canvas.measure_text(&size_badge_txt, FontStyle::UiSmall);
+        let badge_w = (sbw + 16).max(52);
+        let size_badge = Rect::new(card.x + card.w - badge_w - 16, card.y + 13, badge_w, 22);
+        canvas.fill_rounded_rect(size_badge, 5, blend_rgb(t.panel_bg, t.accent_blue, 0.18));
+        canvas.draw_text_centered(size_badge, &size_badge_txt, t.accent_blue, FontStyle::UiSmall);
+
+        let title = format!(
+            "{}: {}",
+            self.tr("正在加载大文件", "Loading large file"),
+            fname
+        );
+        canvas.draw_text_ellipsis(
+            card.x + 40,
+            card.y + 15,
+            &title,
+            t.text_primary,
+            (size_badge.x - card.x - 48).max(60),
+            FontStyle::UiBold,
+        );
+
+        let subtitle = self.tr(
+            "正在后台流式读取并构建文本索引，界面保持可响应...",
+            "Streaming file into Ropey text buffer in background...",
+        );
+        canvas.draw_text_ellipsis(
+            card.x + 20,
+            card.y + 44,
+            subtitle,
+            t.text_secondary,
+            card.w - 40,
+            FontStyle::UiSmall,
+        );
+
+        let bar_rect = Rect::new(card.x + 20, card.y + 74, (card.w - 40).max(80), 9);
+        canvas.stroke_rounded_rect(bar_rect, 4, t.border_color, t.window_bg);
+
+        let (pct_text, fill_rect) = if total_bytes > 0 {
+            let ratio = (loaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0);
+            let pct = (ratio * 100.0).round() as u32;
+            let fw = ((bar_rect.w as f64) * ratio).round() as i32;
+            let fw = if loaded_bytes > 0 { fw.max(6).min(bar_rect.w) } else { 0 };
+            (
+                format!("{pct}%"),
+                if fw > 0 {
+                    Some(Rect::new(bar_rect.x, bar_rect.y, fw, bar_rect.h))
+                } else {
+                    None
+                },
+            )
+        } else {
+            let seg_w = (bar_rect.w / 3).max(36);
+            let travel = (bar_rect.w - seg_w).max(1);
+            let t_phase = ((started_at.elapsed().as_secs_f32() * 1.4) % 2.0 - 1.0).abs();
+            let fx = bar_rect.x + ((travel as f32) * t_phase).round() as i32;
+            (
+                "...".to_string(),
+                Some(Rect::new(fx, bar_rect.y, seg_w, bar_rect.h)),
+            )
+        };
+        if let Some(fr) = fill_rect {
+            canvas.fill_rounded_rect(fr, 4, t.accent_blue);
+        }
+
+        let bytes_label = if total_bytes > 0 {
+            format!(
+                "{} / {}",
+                format_byte_size(loaded_bytes.min(total_bytes)),
+                format_byte_size(total_bytes)
+            )
+        } else {
+            format_byte_size(loaded_bytes)
+        };
+        canvas.draw_text_styled(
+            card.x + 20,
+            card.y + 92,
+            &bytes_label,
+            t.text_muted,
+            card.w - 110,
+            FontStyle::UiSmall,
+        );
+        let (pw, _) = canvas.measure_text(&pct_text, FontStyle::UiBold);
+        canvas.draw_text_styled(
+            card.x + card.w - pw - 20,
+            card.y + 92,
+            &pct_text,
+            t.accent_blue,
+            pw + 6,
+            FontStyle::UiBold,
+        );
+
+        let cancel_btn = Rect::new(card.x + (card.w - 136) / 2, card.y + 122, 136, 26);
+        let chov = cancel_btn.contains(hx, hy);
+        canvas.stroke_rounded_rect(
+            cancel_btn,
+            6,
+            if chov { t.breakpoint_red } else { t.border_color },
+            if chov {
+                t.diff_removed_bg
+            } else {
+                t.window_bg
+            },
+        );
+        canvas.draw_text_centered(
+            cancel_btn,
+            self.tr("取消加载 (Esc)", "Cancel (Esc)"),
+            if chov { t.diff_removed_fg } else { t.text_primary },
+            FontStyle::UiSmall,
         );
         self.hit_regions
-            .push((btn, HitAction::LocateActiveFileInTree));
+            .push((cancel_btn, HitAction::CancelFileLoad(load_id)));
     }
 
     fn render_center_editor(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
@@ -14184,13 +15904,18 @@ impl IdeApplicationState {
 
         if self.open_buffers.is_empty()
             && self.media_tabs.is_empty()
+            && self.pending_file_loads.is_empty()
             && self.active_editor_diff.is_none()
         {
             self.render_editor_welcome(canvas, rect);
             return;
         }
 
-        // 1. 顶部多文件 Editor Tabs 栏（带文件图标、关闭按钮 `×` 与同名文件自动区分）
+        let header_rect = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, 58);
+        self.editor_header_rect = header_rect;
+        let header_hovered = header_rect.contains(hx, hy) && self.context_menu.is_none();
+
+        // 1. 顶部多文件 Editor Tabs 栏（带文件图标、悬停变为定位图标、关闭按钮 `×` 与同名文件自动区分）
         let tab_bar = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, 34);
         canvas.fill_rounded_rect(tab_bar, 7, t.tab_inactive_bg);
         canvas.fill_rect(
@@ -14212,6 +15937,12 @@ impl IdeApplicationState {
             self.active_media_tab
                 .filter(|&i| i < self.media_tabs.len())
         };
+        let active_loading_id = if has_diff_tab || active_media_idx.is_some() {
+            None
+        } else {
+            self.active_loading_file_id
+                .filter(|id| self.pending_file_loads.iter().any(|l| l.id == *id))
+        };
         let tabs_right_limit = if has_diff_tab {
             rect.x + rect.w - 196
         } else {
@@ -14227,9 +15958,12 @@ impl IdeApplicationState {
             select_action: HitAction,
             close_action: Option<HitAction>,
             buffer_idx: Option<usize>,
+            loading_progress: Option<f32>,
         }
 
-        let mut bar_items: Vec<EditorBarItem> = Vec::with_capacity(open_snapshot.len() + self.media_tabs.len());
+        let mut bar_items: Vec<EditorBarItem> = Vec::with_capacity(
+            open_snapshot.len() + self.media_tabs.len() + self.pending_file_loads.len(),
+        );
         for (idx, (path, dirty, _lang)) in open_snapshot.iter().enumerate() {
             let fname = path
                 .file_name()
@@ -14262,7 +15996,10 @@ impl IdeApplicationState {
                 disambiguated
             };
 
-            let is_active = !has_diff_tab && active_media_idx.is_none() && idx == self.active_tab;
+            let is_active = !has_diff_tab
+                && active_media_idx.is_none()
+                && active_loading_id.is_none()
+                && idx == self.active_tab;
             let font_style = if is_active {
                 FontStyle::UiBold
             } else {
@@ -14279,6 +16016,42 @@ impl IdeApplicationState {
                 select_action: HitAction::SelectTab(idx),
                 close_action: Some(HitAction::CloseTab(idx)),
                 buffer_idx: Some(idx),
+                loading_progress: None,
+            });
+        }
+
+        for load in &self.pending_file_loads {
+            let fname = load
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("loading");
+            let loaded = load.loaded_bytes.load(Ordering::Acquire);
+            let frac = if load.total_bytes > 0 {
+                (loaded as f32 / load.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (frac * 100.0).round() as u32;
+            let label = format!("{fname} ({pct}%)");
+            let is_active = active_loading_id == Some(load.id);
+            let font_style = if is_active {
+                FontStyle::UiBold
+            } else {
+                FontStyle::UiRegular
+            };
+            let (tw, _) = canvas.measure_text(&label, font_style);
+            let tab_w = (tw + 58).clamp(124, 240);
+            bar_items.push(EditorBarItem {
+                path: load.path.clone(),
+                label,
+                is_active,
+                font_style,
+                tab_w,
+                select_action: HitAction::SelectLoadingTab(load.id),
+                close_action: Some(HitAction::CancelFileLoad(load.id)),
+                buffer_idx: None,
+                loading_progress: Some(frac),
             });
         }
 
@@ -14306,6 +16079,7 @@ impl IdeApplicationState {
                 select_action: HitAction::SelectMediaTab(m_idx),
                 close_action: Some(HitAction::CloseMediaTab(m_idx)),
                 buffer_idx: None,
+                loading_progress: None,
             });
         }
 
@@ -14323,32 +16097,86 @@ impl IdeApplicationState {
             }
         }
 
+        let mut visible_tabs: Vec<(EditorBarItem, Rect)> = Vec::new();
         for item in bar_items.into_iter().skip(first_visible) {
             if tab_x + item.tab_w > tabs_right_limit {
                 break;
             }
             let tab_rect = Rect::new(tab_x, rect.y + 3, item.tab_w, 30);
+            tab_x += item.tab_w + 2;
+            visible_tabs.push((item, tab_rect));
+        }
+
+        let diff_tab_geom = self
+            .active_editor_diff
+            .as_ref()
+            .map(|d| d.path.clone())
+            .map(|diff_path| {
+                let fname = diff_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("diff");
+                let diff_label = format!("Diff: {fname}");
+                let (tw, _) = canvas.measure_text(&diff_label, FontStyle::UiBold);
+                let dtab_w = (tw + 52)
+                    .clamp(124, 240)
+                    .min((rect.x + rect.w - tab_x - 6).max(110));
+                let dtab_x = tab_x.min(rect.x + rect.w - dtab_w - 6);
+                let dtab_rect = Rect::new(dtab_x, rect.y + 3, dtab_w, 30);
+                (diff_path, diff_label, dtab_rect)
+            });
+
+        let hovered_any_tab = self.context_menu.is_none()
+            && (visible_tabs.iter().any(|(_, r)| r.contains(hx, hy))
+                || diff_tab_geom
+                    .as_ref()
+                    .is_some_and(|(_, _, r)| r.contains(hx, hy)));
+
+        for (item, tab_rect) in visible_tabs {
             if let Some(b_idx) = item.buffer_idx {
                 self.tab_rects.push((tab_rect, b_idx));
             }
-            let tab_hovered = !item.is_active && tab_rect.contains(hx, hy);
+            let tab_hovered = tab_rect.contains(hx, hy);
+            let show_locate = self.context_menu.is_none()
+                && item.loading_progress.is_none()
+                && (tab_hovered || (item.is_active && header_hovered && !hovered_any_tab));
 
             if item.is_active {
                 canvas.fill_rounded_rect(tab_rect, 6, t.tab_active_bg);
                 canvas.fill_rounded_rect(
-                    Rect::new(tab_x + 10, rect.y + 31, item.tab_w - 20, 3),
+                    Rect::new(tab_rect.x + 10, rect.y + 31, item.tab_w - 20, 3),
                     1,
                     t.tab_underline_accent,
                 );
             } else if tab_hovered {
                 canvas.fill_rounded_rect(tab_rect, 6, t.panel_header_bg);
             }
-            canvas.draw_path_file_icon(tab_x + 10, rect.y + 11, &item.path);
+            if let Some(ratio) = item.loading_progress {
+                canvas.draw_subtle_spinner(
+                    tab_rect.x + 16,
+                    rect.y + 17,
+                    4.8,
+                    self.spinner_phase(),
+                    t.accent_blue,
+                    t.border_color,
+                    1.0,
+                );
+                let prog_w = ((item.tab_w - 20) as f32 * ratio).round() as i32;
+                if prog_w > 0 && !item.is_active {
+                    canvas.fill_rounded_rect(
+                        Rect::new(tab_rect.x + 10, rect.y + 31, prog_w, 2),
+                        1,
+                        t.accent_blue,
+                    );
+                }
+            } else if !show_locate {
+                canvas.draw_path_file_icon(tab_rect.x + 10, rect.y + 11, &item.path);
+            }
             let label_max_w = (item.tab_w - 46).max(32);
             let shown_label =
                 canvas.ellipsize_filename(&item.label, label_max_w, item.font_style);
             canvas.draw_text_styled(
-                tab_x + 28,
+                tab_rect.x + 28,
                 rect.y + 9,
                 &shown_label,
                 if item.is_active || tab_hovered {
@@ -14361,8 +16189,18 @@ impl IdeApplicationState {
             );
             self.hit_regions.push((tab_rect, item.select_action));
 
+            if show_locate {
+                let icon_btn = Rect::new(tab_rect.x + 8, rect.y + 9, 20, 20);
+                let act = if item.is_active {
+                    HitAction::LocateActiveFileInTree
+                } else {
+                    HitAction::LocateFileInTree(item.path.clone())
+                };
+                self.render_tab_locate_icon(canvas, icon_btn, act, item.is_active || tab_hovered);
+            }
+
             if let Some(close_act) = item.close_action {
-                let close_rect = Rect::new(tab_x + item.tab_w - 22, rect.y + 9, 16, 16);
+                let close_rect = Rect::new(tab_rect.x + item.tab_w - 22, rect.y + 9, 16, 16);
                 let close_hov = close_rect.contains(hx, hy);
                 if close_hov {
                     canvas.fill_rounded_rect(close_rect, 4, t.popup_hover_bg);
@@ -14375,44 +16213,36 @@ impl IdeApplicationState {
                 );
                 self.hit_regions.push((close_rect, close_act));
             }
-            tab_x += item.tab_w + 2;
         }
 
-        if let Some(diff_tab_info) = self
-            .active_editor_diff
-            .as_ref()
-            .map(|d| d.path.clone())
-        {
-            let fname = diff_tab_info
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("diff");
-            let diff_label = format!("Diff: {fname}");
-            let (tw, _) = canvas.measure_text(&diff_label, FontStyle::UiBold);
-            let dtab_w = (tw + 52)
-                .clamp(124, 240)
-                .min((rect.x + rect.w - tab_x - 6).max(110));
-            let dtab_x = tab_x.min(rect.x + rect.w - dtab_w - 6);
-            let dtab_rect = Rect::new(dtab_x, rect.y + 3, dtab_w, 30);
+        if let Some((_diff_path, diff_label, dtab_rect)) = diff_tab_geom {
+            let show_locate = self.context_menu.is_none()
+                && (dtab_rect.contains(hx, hy) || (header_hovered && !hovered_any_tab));
             canvas.fill_rounded_rect(dtab_rect, 6, t.tab_active_bg);
             canvas.fill_rounded_rect(
-                Rect::new(dtab_x + 10, rect.y + 31, dtab_w - 20, 3),
+                Rect::new(dtab_rect.x + 10, rect.y + 31, dtab_rect.w - 20, 3),
                 1,
                 t.tab_underline_accent,
             );
-            canvas.draw_changes_diff_icon(dtab_x + 8, rect.y + 10, t.accent_blue);
-            let diff_max_w = (dtab_w - 50).max(40);
+            if !show_locate {
+                canvas.draw_changes_diff_icon(dtab_rect.x + 8, rect.y + 10, t.accent_blue);
+            }
+            let diff_max_w = (dtab_rect.w - 50).max(40);
             let shown_diff =
                 canvas.ellipsize_filename(&diff_label, diff_max_w, FontStyle::UiBold);
             canvas.draw_text_styled(
-                dtab_x + 26,
+                dtab_rect.x + 26,
                 rect.y + 9,
                 &shown_diff,
                 t.text_primary,
                 diff_max_w,
                 FontStyle::UiBold,
             );
-            let close_diff_r = Rect::new(dtab_x + dtab_w - 22, rect.y + 9, 16, 16);
+            if show_locate {
+                let icon_btn = Rect::new(dtab_rect.x + 6, rect.y + 8, 20, 20);
+                self.render_tab_locate_icon(canvas, icon_btn, HitAction::LocateActiveFileInTree, true);
+            }
+            let close_diff_r = Rect::new(dtab_rect.x + dtab_rect.w - 22, rect.y + 9, 16, 16);
             let cd_hov = close_diff_r.contains(hx, hy);
             if cd_hov {
                 canvas.fill_rounded_rect(close_diff_r, 4, t.popup_hover_bg);
@@ -14435,17 +16265,6 @@ impl IdeApplicationState {
             t.border_color,
         );
 
-        let header_rect = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, 58);
-        self.editor_header_rect = header_rect;
-        let header_hovered = header_rect.contains(hx, hy) && self.context_menu.is_none();
-        if header_hovered && rect.w > 48 {
-            let loc_btn = Rect::new(rect.x + rect.w - 30, rect.y + 37, 22, 19);
-            self.editor_locate_btn_rect = loc_btn;
-            self.render_editor_locate_button(canvas, loc_btn);
-        } else {
-            self.editor_locate_btn_rect = Rect::new(0, 0, 0, 0);
-        }
-
         if self.active_editor_diff.is_some() {
             self.render_active_editor_diff(canvas, rect, rect.y + 60);
             return;
@@ -14453,6 +16272,11 @@ impl IdeApplicationState {
 
         if let Some(m_idx) = active_media_idx {
             self.render_active_media_preview(canvas, rect, m_idx, rect.y + 60);
+            return;
+        }
+
+        if let Some(load_id) = active_loading_id {
+            self.render_loading_file_view(canvas, rect, load_id);
             return;
         }
 
@@ -14464,16 +16288,33 @@ impl IdeApplicationState {
             return;
         }
 
-        let (active_path_buf, active_buf_lang) = {
+        let (active_path_buf, active_buf_lang, active_is_large, active_buf_bytes) = {
             let b = self.active_buffer();
-            (b.path.clone(), b.language)
+            (
+                b.path.clone(),
+                b.language,
+                b.is_large_file(),
+                b.len_bytes() as u64,
+            )
         };
         let is_markdown_doc = active_buf_lang == ide_core::LanguageId::Markdown;
-        let locate_reserve = if self.editor_locate_btn_rect.w > 0 { 26 } else { 0 };
-        let mut crumb_right_limit = rect.x + rect.w - 14 - locate_reserve;
+        let mut crumb_right_limit = rect.x + rect.w - 14;
+        if active_is_large && !is_markdown_doc {
+            let badge_txt = format!(
+                "{} · {}",
+                self.tr("大文件优化模式", "Large File Mode"),
+                format_byte_size(active_buf_bytes)
+            );
+            let (bw, _) = canvas.measure_text(&badge_txt, FontStyle::UiSmall);
+            let pill_w = (bw + 16).min((rect.w / 3).max(96));
+            let pill = Rect::new(rect.x + rect.w - pill_w - 10, rect.y + 37, pill_w, 19);
+            canvas.fill_rounded_rect(pill, 4, blend_rgb(t.panel_bg, t.accent_blue, 0.18));
+            canvas.draw_text_centered(pill, &badge_txt, t.accent_blue, FontStyle::UiSmall);
+            crumb_right_limit = (pill.x - 10).max(rect.x + 60);
+        }
         if is_markdown_doc {
             let cur_mode = self.active_markdown_view_mode(&active_path_buf);
-            let mut rx = rect.x + rect.w - 8 - locate_reserve;
+            let mut rx = rect.x + rect.w - 8;
 
             // 格式化源文件按钮 (Ctrl+Alt+L)
             let fmt_w = 56;
@@ -14734,7 +16575,7 @@ impl IdeApplicationState {
 
         // 3.5 IDEA 风格编辑器内查找与替换栏 (Ctrl+F / Ctrl+R)
         if self.editor_find_open {
-            let find_matches = self.current_editor_find_matches();
+            let (find_count, find_truncated) = self.editor_find_matches_summary();
             let bar_h = if self.editor_replace_open { 62 } else { 32 };
             let bar_rect = Rect::new(rect.x + 12, code_top_y + 2, (rect.w - 24).max(200), bar_h);
             canvas.stroke_rounded_rect(bar_rect, 6, t.border_color, t.panel_bg);
@@ -14791,20 +16632,26 @@ impl IdeApplicationState {
 
             let count_str = if self.editor_find_input.is_empty() {
                 "0/0".to_string()
-            } else if find_matches.is_empty() {
+            } else if find_count == 0 {
                 self.tr("无匹配", "0 results").to_string()
+            } else if find_truncated {
+                format!(
+                    "{}/{}+",
+                    (self.editor_find_match_idx + 1).min(find_count),
+                    find_count
+                )
             } else {
                 format!(
                     "{}/{}",
-                    (self.editor_find_match_idx + 1).min(find_matches.len()),
-                    find_matches.len()
+                    (self.editor_find_match_idx + 1).min(find_count),
+                    find_count
                 )
             };
             canvas.draw_text_styled(
                 find_box.x + find_box.w + 8,
                 find_box.y + 4,
                 &count_str,
-                if !self.editor_find_input.is_empty() && find_matches.is_empty() {
+                if !self.editor_find_input.is_empty() && find_count == 0 {
                     t.breakpoint_red
                 } else {
                     t.text_secondary
@@ -15024,15 +16871,61 @@ impl IdeApplicationState {
             self.scroll_line = max_scroll;
         }
 
-        let visible_lines: Vec<(usize, String)> = {
+        struct VisibleRenderLine {
+            line_idx: usize,
+            total_chars: usize,
+            win_start_col: usize,
+            win_start_px: i32,
+            win_char_len: usize,
+            text: String,
+            is_windowed: bool,
+        }
+
+        let visible_lines: Vec<VisibleRenderLine> = {
             let buf = self.active_buffer();
             (0..max_visible_lines)
                 .map(|vis_idx| self.scroll_line + vis_idx)
                 .take_while(|&line_idx| line_idx < total_lines)
-                .map(|line_idx| (line_idx, buf.line_text(line_idx)))
+                .map(|line_idx| {
+                    let total_chars = buf.line_len_chars(line_idx);
+                    if total_chars > ULTRA_LONG_LINE_CHARS {
+                        let (win_start_col, win_start_px, text) = buf.line_window_for_scroll(
+                            line_idx,
+                            self.editor_scroll_x,
+                            horiz_avail_w,
+                            char_w,
+                        );
+                        let win_char_len = text.chars().count();
+                        VisibleRenderLine {
+                            line_idx,
+                            total_chars,
+                            win_start_col,
+                            win_start_px,
+                            win_char_len,
+                            text,
+                            is_windowed: true,
+                        }
+                    } else {
+                        let text = buf.line_text(line_idx);
+                        VisibleRenderLine {
+                            line_idx,
+                            total_chars,
+                            win_start_col: 0,
+                            win_start_px: 0,
+                            win_char_len: total_chars,
+                            text,
+                            is_windowed: false,
+                        }
+                    }
+                })
                 .collect()
         };
-        self.ensure_highlight_lines_cached(&buf_path, buf_rev, buf_lang, &visible_lines);
+        let cache_input_lines: Vec<(usize, String)> = visible_lines
+            .iter()
+            .filter(|l| !l.is_windowed)
+            .map(|l| (l.line_idx, l.text.clone()))
+            .collect();
+        self.ensure_highlight_lines_cached(&buf_path, buf_rev, buf_lang, &cache_input_lines);
 
         let code_clip_rect = Rect::new(
             code_body_rect.x,
@@ -15065,8 +16958,9 @@ impl IdeApplicationState {
             );
         }
 
-        for (vis_idx, (line_idx, line_str)) in visible_lines.iter().enumerate() {
-            let line_idx = *line_idx;
+        for (vis_idx, vline) in visible_lines.iter().enumerate() {
+            let line_idx = vline.line_idx;
+            let line_str = &vline.text;
             let row_y = code_top_y + (vis_idx as i32) * line_h;
             let is_dap_paused_line = dap_paused_line == Some(line_idx);
             let line_diag = self.lsp_hub.diagnostic_at_line(&buf_path, line_idx).cloned();
@@ -15178,17 +17072,31 @@ impl IdeApplicationState {
             self.hit_regions
                 .push((code_row, HitAction::ClickEditorLine));
 
+            let col_to_screen_x = |c: &SurfaceCanvas, col: usize| -> i32 {
+                if !vline.is_windowed {
+                    let p: String = line_str.chars().take(col).collect();
+                    let (w, _) = c.measure_text(&p, FontStyle::CodeMono);
+                    code_start_x - self.editor_scroll_x + w
+                } else if col <= vline.win_start_col {
+                    let delta = (vline.win_start_col - col).min(50_000) as i32;
+                    code_start_x - self.editor_scroll_x + vline.win_start_px - delta * char_w
+                } else {
+                    let local_col = col - vline.win_start_col;
+                    if local_col <= vline.win_char_len {
+                        let p: String = line_str.chars().take(local_col).collect();
+                        let (w, _) = c.measure_text(&p, FontStyle::CodeMono);
+                        code_start_x - self.editor_scroll_x + vline.win_start_px + w
+                    } else {
+                        right_limit + 16
+                    }
+                }
+            };
+
             // Ctrl+F 查找匹配高亮与配对括号高亮
             for &(m_line, m_sc, m_ec) in &active_find_matches {
                 if m_line == line_idx && m_ec > m_sc {
-                    let p0: String = line_str.chars().take(m_sc).collect();
-                    let p1: String = line_str.chars().take(m_ec).collect();
-                    let (w0, _) = canvas.measure_text(&p0, FontStyle::CodeMono);
-                    let (w1, _) = canvas.measure_text(&p1, FontStyle::CodeMono);
-                    let cx0 = (code_start_x - self.editor_scroll_x + w0)
-                        .clamp(code_body_rect.x, right_limit);
-                    let cx1 = (code_start_x - self.editor_scroll_x + w1)
-                        .clamp(code_body_rect.x, right_limit);
+                    let cx0 = col_to_screen_x(canvas, m_sc).clamp(code_body_rect.x, right_limit);
+                    let cx1 = col_to_screen_x(canvas, m_ec).clamp(code_body_rect.x, right_limit);
                     if cx1 > cx0 {
                         canvas.fill_rounded_rect(
                             Rect::new(cx0, row_y + 2, cx1 - cx0, line_h - 4),
@@ -15201,14 +17109,8 @@ impl IdeApplicationState {
             if let Some((b_open, b_close)) = matching_brackets {
                 for (bl, bc) in [b_open, b_close] {
                     if bl == line_idx {
-                        let p0: String = line_str.chars().take(bc).collect();
-                        let p1: String = line_str.chars().take(bc + 1).collect();
-                        let (w0, _) = canvas.measure_text(&p0, FontStyle::CodeMono);
-                        let (w1, _) = canvas.measure_text(&p1, FontStyle::CodeMono);
-                        let cx0 = (code_start_x - self.editor_scroll_x + w0)
-                            .clamp(code_body_rect.x, right_limit);
-                        let cx1 = (code_start_x - self.editor_scroll_x + w1)
-                            .clamp(code_body_rect.x, right_limit);
+                        let cx0 = col_to_screen_x(canvas, bc).clamp(code_body_rect.x, right_limit);
+                        let cx1 = col_to_screen_x(canvas, bc + 1).clamp(code_body_rect.x, right_limit);
                         if cx1 > cx0 {
                             canvas.stroke_rounded_rect(
                                 Rect::new(cx0, row_y + 2, (cx1 - cx0).max(6), line_h - 4),
@@ -15224,7 +17126,7 @@ impl IdeApplicationState {
             // 字符级选区高亮渲染
             if let Some(((sl, sc), (el, ec))) = sel_range {
                 if line_idx >= sl && line_idx <= el {
-                    let line_chars = line_str.chars().count();
+                    let line_chars = vline.total_chars;
                     let col_start = if line_idx == sl {
                         sc.min(line_chars)
                     } else {
@@ -15235,13 +17137,9 @@ impl IdeApplicationState {
                     } else {
                         line_chars
                     };
-                    let p0: String = line_str.chars().take(col_start).collect();
-                    let p1: String = line_str.chars().take(col_end).collect();
-                    let (w0, _) = canvas.measure_text(&p0, FontStyle::CodeMono);
-                    let (w1, _) = canvas.measure_text(&p1, FontStyle::CodeMono);
                     let extra_w = if line_idx < el { 8 } else { 0 };
-                    let raw_x0 = code_start_x - self.editor_scroll_x + w0;
-                    let raw_x1 = code_start_x - self.editor_scroll_x + w1 + extra_w;
+                    let raw_x0 = col_to_screen_x(canvas, col_start);
+                    let raw_x1 = col_to_screen_x(canvas, col_end) + extra_w;
                     let cx0 = raw_x0.clamp(code_body_rect.x, right_limit);
                     let cx1 = raw_x1.clamp(code_body_rect.x, right_limit);
                     if cx1 > cx0 {
@@ -15253,8 +17151,18 @@ impl IdeApplicationState {
                 }
             }
 
-            if let Some(spans) = self.cached_highlight_lines.2.get(&line_idx) {
-                let mut code_x = code_start_x - self.editor_scroll_x;
+            let windowed_spans: Option<Vec<HighlightSpan>> = if vline.is_windowed {
+                let mut st = HighlightState::default();
+                Some(highlight_line_with_state(line_str, buf_lang, &mut st))
+            } else {
+                None
+            };
+            let spans_opt = windowed_spans
+                .as_deref()
+                .or_else(|| self.cached_highlight_lines.2.get(&line_idx).map(|v| v.as_slice()));
+
+            if let Some(spans) = spans_opt {
+                let mut code_x = code_start_x - self.editor_scroll_x + vline.win_start_px;
                 for span in spans {
                     if code_x >= right_limit {
                         break;
@@ -15264,6 +17172,32 @@ impl IdeApplicationState {
                     } else {
                         FontStyle::CodeMono
                     };
+                    if span.text.len() <= 256
+                        && code_x + (span.text.len() as i32) * char_w * 2 < code_body_rect.x
+                    {
+                        code_x += canvas.measure_text(&span.text, font_style).0;
+                        continue;
+                    }
+                    let max_fit_chars = (((right_limit - code_x).max(0) / char_w) as usize) + 32;
+                    if span.text.len() > max_fit_chars
+                        && span.text.chars().count() > max_fit_chars
+                    {
+                        let cut_byte = span
+                            .text
+                            .char_indices()
+                            .nth(max_fit_chars)
+                            .map(|(b, _)| b)
+                            .unwrap_or(span.text.len());
+                        code_x = canvas.draw_text_clipped(
+                            code_x,
+                            row_y + 2,
+                            &span.text[..cut_byte],
+                            span.kind.color(&t),
+                            code_clip_rect,
+                            font_style,
+                        );
+                        break;
+                    }
                     code_x = canvas.draw_text_clipped(
                         code_x,
                         row_y + 2,
@@ -15275,14 +17209,8 @@ impl IdeApplicationState {
                 }
                 if let Some((hl, hsc, hec, _)) = ctrl_hover_target.as_ref() {
                     if *hl == line_idx && *hec > *hsc {
-                        let p0: String = line_str.chars().take(*hsc).collect();
-                        let p1: String = line_str.chars().take(*hec).collect();
-                        let (w0, _) = canvas.measure_text(&p0, FontStyle::CodeMono);
-                        let (w1, _) = canvas.measure_text(&p1, FontStyle::CodeMono);
-                        let ux0 = (code_start_x - self.editor_scroll_x + w0)
-                            .clamp(code_body_rect.x, right_limit);
-                        let ux1 = (code_start_x - self.editor_scroll_x + w1)
-                            .clamp(code_body_rect.x, right_limit);
+                        let ux0 = col_to_screen_x(canvas, *hsc).clamp(code_body_rect.x, right_limit);
+                        let ux1 = col_to_screen_x(canvas, *hec).clamp(code_body_rect.x, right_limit);
                         if ux1 > ux0 {
                             canvas.fill_rect(
                                 Rect::new(ux0, row_y + line_h - 3, ux1 - ux0, 1),
@@ -15313,9 +17241,7 @@ impl IdeApplicationState {
 
             // 绘制编辑器光标 Caret 并更新 IME 候选框锚点
             if line_idx == cursor_line && self.focus == FocusTarget::Editor {
-                let prefix: String = line_str.chars().take(cursor_col).collect();
-                let (px_off, _) = canvas.measure_text(&prefix, FontStyle::CodeMono);
-                let caret_x = code_start_x - self.editor_scroll_x + px_off;
+                let caret_x = col_to_screen_x(canvas, cursor_col);
                 if self.caret_visible && caret_x >= code_body_rect.x && caret_x < right_limit - 1 {
                     canvas.fill_rect(Rect::new(caret_x, row_y + 3, 2, 17), t.accent_blue);
                 }
@@ -15453,8 +17379,7 @@ impl IdeApplicationState {
         let (hx, hy) = self.hover_pos;
 
         // 1. 面包屑栏右侧操作按钮（系统打开、SVG 查看源码、图片缩放 +/-/100%）
-        let locate_reserve = if self.editor_locate_btn_rect.w > 0 { 26 } else { 0 };
-        let mut right_x = rect.x + rect.w - 8 - locate_reserve;
+        let mut right_x = rect.x + rect.w - 8;
         let ext_w = 78;
         right_x -= ext_w;
         let ext_btn = Rect::new(right_x, rect.y + 37, ext_w, 19);
@@ -15880,8 +17805,7 @@ impl IdeApplicationState {
             .unwrap_or(&diff_snap.path)
             .to_string_lossy()
             .replace('\\', "  ›  ");
-        let locate_reserve = if self.editor_locate_btn_rect.w > 0 { 26 } else { 0 };
-        let close_btn = Rect::new(rect.x + rect.w - 78 - locate_reserve, rect.y + 37, 70, 19);
+        let close_btn = Rect::new(rect.x + rect.w - 78, rect.y + 37, 70, 19);
         let open_btn = Rect::new(close_btn.x - 84, rect.y + 37, 78, 19);
         let stats_str = format!("+{}  -{}", diff_snap.added_lines, diff_snap.removed_lines);
         let crumb_txt = format!("{rel_path}  ·  {}   ({stats_str})", diff_snap.subtitle);
@@ -15964,10 +17888,14 @@ impl IdeApplicationState {
             let px = candidates
                 .into_iter()
                 .take(12)
-                .map(|(idx, _)| {
-                    canvas
-                        .measure_text(&diff_snap.diff_lines[idx].content, FontStyle::CodeMono)
-                        .0
+                .map(|(idx, est)| {
+                    if diff_snap.diff_lines[idx].content.len() > 8192 {
+                        est
+                    } else {
+                        canvas
+                            .measure_text(&diff_snap.diff_lines[idx].content, FontStyle::CodeMono)
+                            .0
+                    }
                 })
                 .max()
                 .unwrap_or(0);
@@ -16093,10 +18021,24 @@ impl IdeApplicationState {
                     FontStyle::CodeMonoBold,
                 );
 
+                let max_fit_chars = (((horiz_avail_w + clamped_scroll_x).max(0) / char_w) as usize) + 64;
+                let drawn_diff_text: &str = if dl.content.len() > max_fit_chars
+                    && dl.content.chars().count() > max_fit_chars
+                {
+                    let cut_byte = dl
+                        .content
+                        .char_indices()
+                        .nth(max_fit_chars)
+                        .map(|(b, _)| b)
+                        .unwrap_or(dl.content.len());
+                    &dl.content[..cut_byte]
+                } else {
+                    &dl.content
+                };
                 canvas.draw_text_clipped(
                     code_start_x - clamped_scroll_x,
                     row_y + 2,
-                    &dl.content,
+                    drawn_diff_text,
                     fg,
                     code_clip_rect,
                     FontStyle::CodeMono,
@@ -17929,8 +19871,26 @@ impl IdeApplicationState {
                 t.kind.display_name()
             )
         };
+        let loading_badge = self.pending_file_loads.first().map(|load| {
+            let fname = load
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            let loaded = load.loaded_bytes.load(Ordering::Acquire);
+            let frac = if load.total_bytes > 0 {
+                (loaded as f32 / load.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (frac * 100.0).round() as u32;
+            (fname.to_string(), frac, format!("{pct}%"))
+        });
+
         let (right_w, _) = canvas.measure_text(&right_info, FontStyle::UiSmall);
+        let load_widget_w = if loading_badge.is_some() { 164 } else { 0 };
         let right_x = (rect.w - right_w - 16).max(rect.w / 2);
+        let left_max_right = (right_x - load_widget_w - 12).max(rect.x + 120);
 
         let left_info = if editor_open {
             let rel_path = buf
@@ -17956,7 +19916,8 @@ impl IdeApplicationState {
         let busy_alpha = self
             .startup_load_alpha
             .max(self.git_load_alpha)
-            .max(self.tree_load_alpha);
+            .max(self.tree_load_alpha)
+            .max(if loading_badge.is_some() { 1.0 } else { 0.0 });
         let left_text_x = if busy_alpha > 0.02 {
             canvas.draw_subtle_spinner(
                 rect.x + 17,
@@ -17976,9 +19937,35 @@ impl IdeApplicationState {
             rect.y + 5,
             &left_info,
             t.text_muted,
-            right_x - left_text_x - 12,
+            (left_max_right - left_text_x).max(24),
             FontStyle::UiSmall,
         );
+
+        if let Some((fname, frac, pct_str)) = loading_badge {
+            let lx = left_max_right + 4;
+            let bar_w = 56;
+            let bar_y = rect.y + 10;
+            let lbl = canvas.ellipsize_filename(&fname, 64, FontStyle::UiSmall);
+            canvas.draw_text_styled(lx, rect.y + 5, &lbl, t.text_secondary, 66, FontStyle::UiSmall);
+            let track = Rect::new(lx + 68, bar_y, bar_w, 6);
+            canvas.stroke_rounded_rect(track, 3, t.border_color, t.window_bg);
+            let fw = ((bar_w as f32) * frac).round() as i32;
+            if fw > 0 {
+                canvas.fill_rounded_rect(
+                    Rect::new(track.x, track.y, fw.max(4).min(bar_w), track.h),
+                    3,
+                    t.accent_blue,
+                );
+            }
+            canvas.draw_text_styled(
+                track.x + bar_w + 5,
+                rect.y + 5,
+                &pct_str,
+                t.accent_blue,
+                32,
+                FontStyle::UiSmall,
+            );
+        }
 
         canvas.draw_text_styled(
             right_x,
@@ -24332,6 +26319,79 @@ mod tests {
     }
 
     #[test]
+    fn agent_history_list_keeps_closed_tabs_and_folds_week_old_chats() {
+        let mut state = IdeApplicationState::new(PathBuf::from("."));
+        let mut canvas = SurfaceCanvas::new(1560, 940);
+        state.right_agent_open = true;
+        state.right_panel_tab = RightPanelTab::Chat;
+        state.create_new_agent_session();
+        assert_eq!(state.agent_hub.sessions.len(), 2);
+        let closed_idx = state
+            .agent_hub
+            .sessions
+            .iter()
+            .position(|session| session.id != state.agent_hub.active_session().id)
+            .expect("older session");
+        state.close_agent_session(closed_idx);
+        assert!(state.agent_hub.sessions[closed_idx].tab_closed);
+        assert_eq!(state.agent_hub.sessions.len(), 2);
+
+        state.render(&mut canvas);
+        let toggle = state
+            .hit_regions
+            .iter()
+            .find(|(_, action)| matches!(action, HitAction::ToggleAgentSessionsPopup))
+            .map(|(rect, _)| *rect)
+            .expect("show-list button");
+        assert!(toggle.w >= 72);
+        let strip = state.agent_session_tab_strip;
+        assert!(!state.hit_regions.iter().any(|(rect, action)| {
+            strip.contains(rect.x + 2, rect.y + 2)
+                && matches!(action, HitAction::SelectAgentSession(idx) if *idx == closed_idx)
+        }));
+
+        state.agent_sessions_popup_open = true;
+        state.agent_sessions_older_expanded = false;
+        state.render(&mut canvas);
+        let popup = state.agent_sessions_list_rect;
+        assert!(popup.h > 80);
+        let select_in = |popup: Rect, regions: &[(Rect, HitAction)], idx: usize| {
+            regions.iter().any(|(rect, action)| {
+                popup.contains(rect.x + 2, rect.y + 2)
+                    && matches!(action, HitAction::SelectAgentSession(i) if *i == idx)
+            })
+        };
+        assert!(select_in(popup, &state.hit_regions, closed_idx));
+        assert!(state.hit_regions.iter().any(|(rect, action)| {
+            popup.contains(rect.x + 2, rect.y + 2)
+                && matches!(action, HitAction::DeleteAgentSession(idx) if *idx == closed_idx)
+        }));
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        state.agent_hub.sessions[closed_idx].last_user_sent_ms =
+            now.saturating_sub(10 * 24 * 60 * 60 * 1000);
+        state.render(&mut canvas);
+        let popup = state.agent_sessions_list_rect;
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, action)| matches!(action, HitAction::ToggleAgentOlderSessionsGroup)));
+        assert!(!select_in(popup, &state.hit_regions, closed_idx));
+
+        state.agent_sessions_older_expanded = true;
+        state.render(&mut canvas);
+        let popup = state.agent_sessions_list_rect;
+        assert!(select_in(popup, &state.hit_regions, closed_idx));
+
+        state.delete_agent_session(closed_idx);
+        assert_eq!(state.agent_hub.sessions.len(), 1);
+        assert!(state.agent_hub.sessions.iter().all(|session| !session.tab_closed));
+    }
+
+    #[test]
     fn agent_sessions_drag_drop_image_preview_and_collapsible_code_work() {
         let mut state = IdeApplicationState::new(PathBuf::from("."));
         let mut canvas = SurfaceCanvas::new(1560, 940);
@@ -27257,12 +29317,30 @@ fn hello() {}
             .iter()
             .any(|(_, a)| matches!(a, HitAction::LocateActiveFileInTree)));
 
-        // Moving mouse into the file header triggers redraw and shows the locate button.
+        // Moving mouse into the file header triggers redraw and shows the locate button
+        // directly in the active tab's file-icon slot (replacing the file type icon).
         let hx = state.editor_header_rect.x + 24;
         let hy = state.editor_header_rect.y + 42;
         assert!(state.handle_mouse_move(hx, hy));
         state.render(&mut canvas);
         assert!(state.editor_locate_btn_rect.w > 0);
+        let tab_r = state
+            .tab_rects
+            .iter()
+            .find(|(_, b_idx)| *b_idx == state.active_tab)
+            .map(|(r, _)| *r)
+            .expect("active tab rect should be present");
+        assert!(
+            state.editor_locate_btn_rect.x >= tab_r.x
+                && state.editor_locate_btn_rect.x + state.editor_locate_btn_rect.w
+                    <= tab_r.x + 32
+                && state.editor_locate_btn_rect.y >= tab_r.y
+                && state.editor_locate_btn_rect.y + state.editor_locate_btn_rect.h
+                    <= tab_r.y + tab_r.h,
+            "locate icon {:?} should replace the file type icon inside active tab {:?}",
+            state.editor_locate_btn_rect,
+            tab_r
+        );
         let loc_btn = state
             .hit_regions
             .iter()
@@ -27565,6 +29643,491 @@ fn hello() {}
                 .any(|(_, a)| matches!(a, HitAction::InitGitRepository)));
             assert!(state.git_commit_input_box_rect.w > 40);
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_model_selector_supports_unlimited_models_scrolling_filtering_and_custom_id() {
+        let mut state = IdeApplicationState::new(PathBuf::from("."));
+        let mut canvas = SurfaceCanvas::new(1560, 900);
+        state.right_agent_open = true;
+        state.right_panel_tab = RightPanelTab::Chat;
+
+        // Populate 40 models (well above the former 12-model hard cap) on the active provider.
+        let active_kind = state.agent_hub.active_provider;
+        let models: Vec<String> = (0..40).map(|i| format!("test-llm-model-{i:02}")).collect();
+        if let Some(reg) = state
+            .agent_hub
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == active_kind)
+        {
+            reg.available = true;
+            reg.discovered_models = models.clone();
+            reg.active_model = "test-llm-model-00".to_string();
+        }
+
+        state.render(&mut canvas);
+        let pill_rect = state.agent_model_pill_rect;
+        assert!(pill_rect.w > 0);
+
+        // 1. Open AI input model popup via pill click: all 40 models are available, popup stays above pill.
+        state.handle_mouse_click_with_mods(
+            pill_rect.x + pill_rect.w / 2,
+            pill_rect.y + pill_rect.h / 2,
+            false,
+            &canvas,
+        );
+        assert!(state.agent_model_popup_open);
+        assert_eq!(state.focus, FocusTarget::AgentModelSearch);
+        assert_eq!(state.agent_model_popup_items().len(), 40);
+
+        state.render(&mut canvas);
+        let popup_rect = state.agent_model_popup_rect;
+        assert!(popup_rect.y >= 46);
+        assert!(
+            popup_rect.y + popup_rect.h <= pill_rect.y,
+            "model popup {:?} must not overlap model pill {:?}",
+            popup_rect,
+            pill_rect
+        );
+        let vis = state.agent_model_max_visible;
+        assert!(vis >= 4 && vis < 40);
+        assert!(state.agent_model_scroll_info.total == 40);
+
+        // 2. Mouse wheel scrolling inside popup reaches the 40th model (`test-llm-model-39`).
+        state.handle_mouse_wheel_2d(
+            popup_rect.x + popup_rect.w / 2,
+            popup_rect.y + popup_rect.h / 2,
+            100,
+            0,
+        );
+        assert_eq!(state.agent_model_popup_scroll, 40 - vis);
+        state.render(&mut canvas);
+        assert!(state.hit_regions.iter().any(|(_, a)| {
+            matches!(a, HitAction::SelectAgentModel(m) if m == "test-llm-model-39")
+        }));
+
+        // 3. Scrollbar drag on popup grabs AgentModelPopup (never RightPanel underneath).
+        let track = state.agent_model_scroll_info.track;
+        assert!(state.try_begin_scrollbar_drag(track.x + track.w / 2, track.y + 2));
+        assert_eq!(
+            state.active_scrollbar_drag,
+            Some(DragScrollbar::AgentModelPopup)
+        );
+        assert!(state.update_scrollbar_drag(track.x + track.w / 2, track.y));
+        assert_eq!(state.agent_model_popup_scroll, 0);
+        state.end_scrollbar_drag();
+
+        // 4. Keyboard navigation past index 12 auto-scrolls & confirms.
+        state.agent_model_selected_idx = 0;
+        state.move_agent_model_selection(25);
+        assert_eq!(state.agent_model_selected_idx, 25);
+        assert!(state.agent_model_popup_scroll > 0);
+        assert!(state.confirm_selected_agent_model());
+        assert!(!state.agent_model_popup_open);
+        assert_eq!(state.agent_hub.active_model(), "test-llm-model-25");
+        assert_eq!(state.focus, FocusTarget::AgentChatInput);
+
+        // 5. Re-open when active model is #25: auto-reveals #25, supports filtering & custom model entry.
+        state.open_agent_model_popup();
+        assert_eq!(state.agent_model_selected_idx, 25);
+        assert!(state.agent_model_popup_scroll + vis > 25);
+
+        state.agent_model_query_input.set_text("model-37");
+        state.on_active_input_mutated();
+        let filtered = state.agent_model_popup_items();
+        assert_eq!(filtered[0], ("test-llm-model-37".to_string(), false));
+
+        state.agent_model_query_input.set_text("my-custom-finetuned-v9");
+        state.on_active_input_mutated();
+        let custom_items = state.agent_model_popup_items();
+        assert_eq!(
+            custom_items,
+            vec![("my-custom-finetuned-v9".to_string(), true)]
+        );
+        assert!(state.confirm_selected_agent_model());
+        assert_eq!(state.agent_hub.active_model(), "my-custom-finetuned-v9");
+
+        // 6. Compact viewport height flips/fits popup cleanly without overlapping pill or leaving screen.
+        let mut compact_canvas = SurfaceCanvas::new(1280, 460);
+        state.open_agent_model_popup();
+        state.render(&mut compact_canvas);
+        let cp = state.agent_model_popup_rect;
+        let cpill = state.agent_model_pill_rect;
+        assert!(cp.y >= 46);
+        assert!(cp.y + cp.h <= compact_canvas.height as i32 - 26);
+        assert!(
+            cp.y + cp.h <= cpill.y || cp.y >= cpill.y + cpill.h,
+            "compact popup {:?} must not overlap model pill {:?}",
+            cp,
+            cpill
+        );
+        state.close_agent_model_popup();
+
+        // 7. AI Config Modal also exposes all 40+ models via scrolling without a 12-item cap.
+        if let Some(reg) = state
+            .agent_hub
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == active_kind)
+        {
+            reg.discovered_models = models;
+            reg.active_model = "test-llm-model-00".to_string();
+        }
+        state.focus = FocusTarget::AiConfigModal(2);
+        state.ai_cfg_models_scroll = 0;
+        state.render(&mut canvas);
+        assert!(state.ai_cfg_models_total_rows > state.ai_cfg_models_max_visible);
+        state.handle_mouse_wheel_2d(780, 450, 100, 0);
+        state.render(&mut canvas);
+        assert!(state.hit_regions.iter().any(|(_, a)| {
+            matches!(a, HitAction::SelectAgentModel(m) if m == "test-llm-model-39")
+        }));
+    }
+
+    #[test]
+    fn editor_inactive_tab_hover_locate_icon_locates_that_file() {
+        let root = std::env::temp_dir().join(format!(
+            "rust_ai_ide_inactive_tab_locate_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("beta");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("first.rs");
+        let file_b = dir_b.join("second.ts");
+        std::fs::write(&file_a, "pub fn one() {}\n").unwrap();
+        std::fs::write(&file_b, "export const two = 2;\n").unwrap();
+
+        let mut state = IdeApplicationState::new(root.clone());
+        state.wakeup_enabled = false;
+        state.open_buffers.clear();
+        state.active_tab = 0;
+        state.open_file(file_a.clone());
+        state.open_file(file_b.clone());
+        state.project_tree.collapse_all();
+        assert_eq!(state.active_tab, 1);
+
+        let mut canvas = SurfaceCanvas::new_with_scale(1440, 820, 1.0);
+        state.render(&mut canvas);
+        let tab0_rect = state.tab_rects[0].0;
+
+        // Hover over inactive tab 0's file type icon area -> locate icon appears on tab 0.
+        assert!(state.handle_mouse_move(tab0_rect.x + 14, tab0_rect.y + 14));
+        state.render(&mut canvas);
+        let loc_r = state
+            .hit_regions
+            .iter()
+            .rev()
+            .find_map(|(r, a)| match a {
+                HitAction::LocateFileInTree(p) if workspace_paths_equal(p, &clean_workspace_path(file_a.clone())) => Some(*r),
+                _ => None,
+            })
+            .expect("inactive tab should show LocateFileInTree on its file icon when hovered");
+        assert!(loc_r.x >= tab0_rect.x && loc_r.x + loc_r.w <= tab0_rect.x + 32);
+
+        state.handle_mouse_click_with_mods(loc_r.x + loc_r.w / 2, loc_r.y + loc_r.h / 2, false, &canvas);
+        assert!(workspace_paths_equal(
+            state.project_tree.selected_path.as_deref().unwrap(),
+            &clean_workspace_path(file_a.clone())
+        ));
+        // Active tab remains tab 1 when only locating tab 0.
+        assert_eq!(state.active_tab, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_tree_file_and_folder_context_menu_git_and_idea_actions() {
+        let root = std::env::temp_dir().join(format!(
+            "rust_ai_ide_tree_git_context_menu_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file_rs = src_dir.join("main.rs");
+        std::fs::write(&file_rs, "fn main() {}\n").unwrap();
+
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&root)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&root)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&root)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&root)
+            .output();
+        std::fs::write(&file_rs, "fn main() { println!(\"changed\"); }\n").unwrap();
+
+        let mut state = IdeApplicationState::new(root.clone());
+        state.wakeup_enabled = false;
+        state.git_engine.refresh();
+        state.left_tool = Some(ToolWindowId::Project);
+        let src_clean = clean_workspace_path(src_dir.clone());
+        let file_clean = clean_workspace_path(file_rs.clone());
+        state.project_tree.reveal_path(&file_clean);
+
+        let mut canvas = SurfaceCanvas::new_with_scale(1440, 820, 1.0);
+        state.render(&mut canvas);
+
+        // 1. Right-click folder `src` -> verify Copy Path & Git submenus and cascading hover.
+        let src_row = state
+            .project_entry_rects
+            .iter()
+            .find(|(_, p, is_dir)| *is_dir && workspace_paths_equal(p, &src_clean))
+            .map(|(r, _, _)| *r)
+            .expect("src folder row should be rendered");
+        state.open_context_menu_at(src_row.x + 20, src_row.y + 10, &canvas);
+        let menu = state.context_menu.as_ref().expect("folder context menu");
+        assert!(menu
+            .items
+            .iter()
+            .any(|i| matches!(i.action, ContextMenuAction::TreeOpenInTerminal(_))));
+        let git_item = menu
+            .items
+            .iter()
+            .find(|i| i.label == "Git")
+            .expect("Git submenu should exist on folder context menu");
+        assert!(git_item
+            .submenu
+            .iter()
+            .any(|s| matches!(s.action, ContextMenuAction::GitStagePath(_))));
+        assert!(git_item
+            .submenu
+            .iter()
+            .any(|s| matches!(s.action, ContextMenuAction::GitShowFolderDiff(_))));
+        assert!(git_item
+            .submenu
+            .iter()
+            .any(|s| matches!(s.action, ContextMenuAction::GitShowPathHistory(_))));
+
+        // Hover the Git row and verify cascading submenu opens & registers hit regions.
+        let git_idx = menu.items.iter().position(|i| i.label == "Git").unwrap();
+        state.render(&mut canvas);
+        let git_row_rect = state
+            .hit_regions
+            .iter()
+            .find_map(|(r, a)| {
+                matches!(
+                    a,
+                    HitAction::TriggerContextMenuAction(ContextMenuAction::OpenSubmenu(idx))
+                        if *idx == git_idx
+                )
+                .then_some(*r)
+            })
+            .expect("Git submenu row hit region");
+        assert!(state.handle_mouse_move(git_row_rect.x + 12, git_row_rect.y + 10));
+        state.render(&mut canvas);
+        let menu_after = state.context_menu.as_ref().unwrap();
+        assert_eq!(menu_after.open_submenu_idx, Some(git_idx));
+        assert!(menu_after.submenu_rect.w > 0);
+        assert!(state.hit_regions.iter().any(|(_, a)| matches!(
+            a,
+            HitAction::TriggerContextMenuAction(ContextMenuAction::GitShowPathHistory(_))
+        )));
+
+        // Trigger folder Git history action -> opens GitLog filtered to `src`.
+        state.execute_context_menu_action(ContextMenuAction::GitShowPathHistory(src_clean.clone()));
+        assert_eq!(state.bottom_tool, Some(ToolWindowId::GitLog));
+        assert!(workspace_paths_equal(
+            state.git_file_history_filter.as_deref().unwrap(),
+            &src_clean
+        ));
+
+        // 2. Right-click file `src/main.rs` -> verify file Git actions & Add to .gitignore.
+        state.context_menu = None;
+        state.render(&mut canvas);
+        let file_row = state
+            .project_entry_rects
+            .iter()
+            .find(|(_, p, is_dir)| !*is_dir && workspace_paths_equal(p, &file_clean))
+            .map(|(r, _, _)| *r)
+            .expect("main.rs row should be rendered");
+        state.open_context_menu_at(file_row.x + 20, file_row.y + 10, &canvas);
+        let fmenu = state.context_menu.as_ref().expect("file context menu");
+        let fgit = fmenu
+            .items
+            .iter()
+            .find(|i| i.label == "Git")
+            .expect("Git submenu should exist on file context menu");
+        assert!(fgit
+            .submenu
+            .iter()
+            .any(|s| matches!(s.action, ContextMenuAction::GitShowWorkingDiff(_))));
+        assert!(fgit
+            .submenu
+            .iter()
+            .any(|s| matches!(s.action, ContextMenuAction::GitAnnotatePath(_))));
+
+        state.execute_context_menu_action(ContextMenuAction::GitAddToGitignore(
+            file_clean.clone(),
+            false,
+        ));
+        let gi = std::fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+        assert!(gi.lines().any(|l| l.trim() == "src/main.rs"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_and_agent_inputs_auto_expand_and_wheel_scroll() {
+        let unique = format!(
+            "rust_ai_ide_multiline_inputs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = IdeApplicationState::new(root.clone());
+        state.wakeup_enabled = false;
+        state.left_tool = Some(ToolWindowId::Commit);
+        state.right_agent_open = true;
+        state.right_panel_tab = RightPanelTab::Chat;
+        state.git_engine.has_loaded_snapshot = true;
+        state.git_engine.git_installed = true;
+        state.git_engine.is_git_repo = true;
+        let mut canvas = SurfaceCanvas::new_with_scale(1280, 800, 1.0);
+
+        // 1. Default empty inputs start at 3-line base height.
+        state.render(&mut canvas);
+        assert_eq!(state.git_commit_input_box_rect.h, 66);
+        let base_ai_h = state.agent_input_text_rect.h;
+        assert_eq!(base_ai_h, 63);
+
+        // 2. 5-line commit draft expands the commit box; 12-line prompt expands AI composer and supports wheel scroll.
+        state.git_engine.commit_message_draft =
+            "line1\nline2\nline3\nline4\nline5".to_string();
+        state.agent_chat_input.set_text(
+            "p1\np2\np3\np4\np5\np6\np7\np8\np9\np10\np11\np12",
+        );
+        state.render(&mut canvas);
+        assert!(
+            state.git_commit_input_box_rect.h > 66,
+            "commit box should auto-expand for 5 lines, got {}",
+            state.git_commit_input_box_rect.h
+        );
+        assert!(
+            state.agent_input_text_rect.h > base_ai_h,
+            "AI input should auto-expand for multiline prompt, got {}",
+            state.agent_input_text_rect.h
+        );
+
+        let ai_scroll_before = state.agent_chat_input.scroll_y;
+        assert!(ai_scroll_before > 0);
+        let ax = state.agent_input_text_rect.x + 12;
+        let ay = state.agent_input_text_rect.y + 12;
+        state.handle_mouse_wheel_2d(ax, ay, -1, 0);
+        assert_eq!(state.agent_chat_input.scroll_y, ai_scroll_before - 1);
+
+        // 3. Overflowing commit box (>8 lines) also supports mouse-wheel scrolling.
+        state.git_engine.commit_message_draft =
+            "c1\nc2\nc3\nc4\nc5\nc6\nc7\nc8\nc9\nc10".to_string();
+        state.render(&mut canvas);
+        let git_scroll_before = state.git_commit_input.scroll_y;
+        assert!(git_scroll_before > 0);
+        let gx = state.git_commit_input_box_rect.x + 12;
+        let gy = state.git_commit_input_box_rect.y + 12;
+        state.handle_mouse_wheel_2d(gx, gy, -1, 0);
+        assert_eq!(state.git_commit_input.scroll_y, git_scroll_before - 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_file_async_loading_progress_cancel_and_fast_rendering() {
+        let unique = format!(
+            "rust_ai_ide_large_file_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let large_path = root.join("huge_log.txt");
+        let mut content = String::with_capacity(2_600_000);
+        for i in 0..60_000 {
+            content.push_str(&format!(
+                "2026-11-30 INFO line={i:05} request_id=req_{i} ok\n"
+            ));
+        }
+        // Append an ultra-long line at the end to verify windowed rendering & hit-testing.
+        content.push_str(&"A".repeat(20_000));
+        content.push_str(" TAIL_MARKER\n");
+        std::fs::write(&large_path, &content).unwrap();
+
+        let cancel_target = root.join("cancel_me.txt");
+        std::fs::write(&cancel_target, "line_cancel\n".repeat(120_000)).unwrap();
+
+        let mut state = IdeApplicationState::new(root.clone());
+        state.wakeup_enabled = false;
+        let mut canvas = SurfaceCanvas::new_with_scale(1280, 800, 1.0);
+
+        // 1. Opening a >1MB file triggers background loading immediately without blocking.
+        state.open_file_at_line_col(large_path.clone(), Some(55_000), Some(6));
+        assert_eq!(state.pending_file_loads.len(), 1);
+        assert!(state.active_loading_file_id.is_some());
+        assert!(state.has_active_animations());
+
+        // Rendering while loading draws the loading tab, progress card, and status bar without panic.
+        state.render(&mut canvas);
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::CancelFileLoad(_))));
+
+        // 2. Poll until background load finishes and jumps to requested line/col.
+        let start = Instant::now();
+        while !state.pending_file_loads.is_empty() && start.elapsed() < Duration::from_secs(10) {
+            let _ = state.poll_background_updates();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.pending_file_loads.is_empty());
+        assert!(state.active_loading_file_id.is_none());
+        assert!(workspace_paths_equal(&state.active_buffer().path, &large_path));
+        assert!(state.active_buffer().is_large_file());
+        assert_eq!(state.active_buffer().cursor_line, 54_999);
+        assert_eq!(state.active_buffer().cursor_col, 5);
+
+        // 3. Render scrolled view, ultra-long line, and Ctrl+F search quickly on large buffer.
+        state.scroll_line = 59_980;
+        state.editor_find_open = true;
+        state.editor_find_input.set_text("request_id");
+        state.render(&mut canvas);
+        let (match_count, truncated) = state.editor_find_matches_summary();
+        assert_eq!(match_count, MAX_EDITOR_FIND_MATCHES);
+        assert!(truncated);
+
+        // 4. Opening another large file and cancelling it cleans up pending loads.
+        state.open_file(cancel_target);
+        assert_eq!(state.pending_file_loads.len(), 1);
+        let load_id = state.active_loading_file_id.unwrap();
+        state.cancel_file_load(load_id);
+        assert!(state.pending_file_loads.is_empty());
+        assert!(state.active_loading_file_id.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

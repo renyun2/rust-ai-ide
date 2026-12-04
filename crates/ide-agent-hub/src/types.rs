@@ -424,6 +424,34 @@ pub struct AgentChatMessage {
     pub file_changes: Vec<TurnFileChange>,
     #[serde(default)]
     pub attachments: Vec<AgentAttachedItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_summary: Option<String>,
+    #[serde(default)]
+    pub is_plan: bool,
+}
+
+impl Default for AgentChatMessage {
+    fn default() -> Self {
+        Self {
+            role: "assistant".to_string(),
+            agent: AgentProviderKind::CursorCli,
+            content: String::new(),
+            thought: None,
+            checkpoint_id: None,
+            patch: None,
+            modified_files: Vec::new(),
+            file_changes: Vec::new(),
+            attachments: Vec::new(),
+            model: None,
+            duration_ms: None,
+            route_summary: None,
+            is_plan: false,
+        }
+    }
 }
 
 /// 实时流式处理阶段快照（在 AI 处理过程中同时展示思考过程、执行步骤与流式回复）
@@ -529,6 +557,99 @@ pub struct QueuedAgentPrompt {
     pub queued_at_ms: u64,
 }
 
+/// 单个 CLI Provider 在会话中的独立原生续接状态，支持多 Agent 交替切换后无缝续接与增量注入。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderCliSessionState {
+    pub cli_session_id: String,
+    pub mode: AgentWorkbenchMode,
+    /// 该 Provider 上一次执行完毕时 `session.messages.len()`，用于切回时计算遗漏消息增量。
+    #[serde(default)]
+    pub last_synced_msg_idx: usize,
+}
+
+/// Plan-First 阶段生成的待执行/已执行方案快照。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentPendingPlan {
+    pub requirement: String,
+    pub plan_text: String,
+    pub planner_agent: AgentProviderKind,
+    pub planner_model: String,
+    pub plan_msg_idx: usize,
+    #[serde(default)]
+    pub executed: bool,
+}
+
+/// 智能调度任务类型分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchTaskKind {
+    /// Stage 1：只读快速生成方案（Plan-First）
+    PlanFirst,
+    /// 快速问答/解释
+    QuickQa,
+    /// 小范围编辑/单点修复
+    SimpleEdit,
+    /// Stage 2：复杂实现/按方案执行/多文件重构与排错
+    ComplexImpl,
+}
+
+/// 模型速度档位分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelSpeedTier {
+    UltraFast,
+    Balanced,
+    DeepReasoning,
+}
+
+/// 实测延迟与健康度统计（按 Agent / 模型维度 EMA 更新）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentSpeedStat {
+    #[serde(default)]
+    pub sample_count: u32,
+    #[serde(default)]
+    pub ema_latency_ms: f64,
+    #[serde(default)]
+    pub last_latency_ms: u64,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
+impl Default for AgentSpeedStat {
+    fn default() -> Self {
+        Self {
+            sample_count: 0,
+            ema_latency_ms: 0.0,
+            last_latency_ms: 0,
+            consecutive_failures: 0,
+        }
+    }
+}
+
+/// 智能路由单次分配决策。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartRouteDecision {
+    pub provider: AgentProviderKind,
+    pub model: String,
+    pub fast_mode: bool,
+    pub effort: ReasoningEffort,
+    pub mode: AgentWorkbenchMode,
+    pub task_kind: DispatchTaskKind,
+    pub score: i32,
+    pub reason: String,
+    pub is_plan_first: bool,
+}
+
+/// 手动或自动切换 Agent 时的上下文衔接摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffSwitchInfo {
+    pub prev_provider: AgentProviderKind,
+    pub new_provider: AgentProviderKind,
+    pub history_turns: usize,
+    pub changed_files_count: usize,
+    pub has_pending_plan: bool,
+    pub will_resume_native: bool,
+    pub missed_turns_for_target: usize,
+}
+
 /// 独立的 AI 多会话状态容器
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSession {
@@ -563,6 +684,10 @@ pub struct AgentSession {
     #[serde(default)]
     pub pending_fork_session: bool,
     #[serde(default)]
+    pub cli_sessions_by_provider: HashMap<AgentProviderKind, ProviderCliSessionState>,
+    #[serde(default)]
+    pub pending_plan: Option<AgentPendingPlan>,
+    #[serde(default)]
     pub changed_files: Vec<SessionFileChange>,
     #[serde(default)]
     pub turn_anchors: Vec<TurnSyncAnchor>,
@@ -575,6 +700,10 @@ pub struct PersistedAgentHistory {
     pub sessions: Vec<AgentSession>,
     pub active_session_idx: usize,
     pub next_session_seq: usize,
+    #[serde(default)]
+    pub smart_dispatch_enabled: bool,
+    #[serde(default)]
+    pub speed_stats: HashMap<String, AgentSpeedStat>,
 }
 
 /// 传入 AI 编辑台的真实 IDE 编辑器与工程上下文

@@ -327,6 +327,14 @@ pub(crate) enum CachedChatRow {
     AgentHeader {
         msg_idx: usize,
         agent_name: String,
+        meta_badge: Option<String>,
+    },
+    RouteSummaryBadge {
+        text: String,
+    },
+    PlanActions {
+        msg_idx: usize,
+        executed: bool,
     },
     ThoughtToggle {
         msg_idx: usize,
@@ -440,6 +448,8 @@ impl CachedChatRow {
         match self {
             Self::UserHeader { .. } => 21,
             Self::AgentHeader { .. } => 24,
+            Self::RouteSummaryBadge { .. } => 19,
+            Self::PlanActions { .. } => 26,
             Self::UserBubbleTop { .. } | Self::UserBubbleBottom { .. } => 9,
             Self::UserFilesRow { .. } => 26,
             Self::UserImageCard { .. } => 86,
@@ -1872,6 +1882,13 @@ impl IdeApplicationState {
             }
         }
 
+        let plan_exec_bit = u64::from(
+            self.agent_hub
+                .active_session()
+                .pending_plan
+                .as_ref()
+                .is_some_and(|p| p.executed),
+        ) << 41;
         let applied_sig: u64 = self
             .agent_hub
             .messages
@@ -1889,11 +1906,16 @@ impl IdeApplicationState {
                         .iter()
                         .fold(0u64, |a, fc| a.wrapping_add((fc.added_lines as u64) * 17 + (fc.removed_lines as u64) * 31));
                 let att_bit = (m.attachments.len() as u64).wrapping_mul(977);
-                p_bit ^ mf_bit ^ att_bit
+                let route_bit = (u64::from(m.is_plan) << (i & 15))
+                    ^ (m.duration_ms.unwrap_or(0).wrapping_mul(37))
+                    ^ ((m.route_summary.as_ref().map(|s| s.len()).unwrap_or(0) as u64)
+                        .wrapping_mul(193));
+                p_bit ^ mf_bit ^ att_bit ^ route_bit
             })
             .fold(
                 self.agent_chat_signature_salt
                     ^ (u64::from(supports_rewind) << 40)
+                    ^ plan_exec_bit
                     ^ (self.editing_sent_msg_idx.unwrap_or(usize::MAX) as u64)
                         .wrapping_mul(2654435761),
                 |acc, x| acc.wrapping_add(x),
@@ -2288,10 +2310,30 @@ impl IdeApplicationState {
                     );
                     rebuilt.push(CachedChatRow::UserBubbleBottom { bubble_w });
                 } else {
+                    let meta_badge = match (msg.model.as_deref(), msg.duration_ms) {
+                        (Some(m), Some(ms)) if !m.trim().is_empty() => {
+                            let short_m = m.rsplit('/').next().unwrap_or(m);
+                            Some(format!("{short_m} · {:.1}s", (ms as f64) / 1000.0))
+                        }
+                        (Some(m), None) if !m.trim().is_empty() => {
+                            let short_m = m.rsplit('/').next().unwrap_or(m);
+                            Some(short_m.to_string())
+                        }
+                        (None, Some(ms)) => Some(format!("{:.1}s", (ms as f64) / 1000.0)),
+                        _ => None,
+                    };
                     rebuilt.push(CachedChatRow::AgentHeader {
                         msg_idx,
                         agent_name: msg.agent.compact_name().to_string(),
+                        meta_badge,
                     });
+                    if let Some(route_txt) = &msg.route_summary {
+                        if !route_txt.trim().is_empty() {
+                            rebuilt.push(CachedChatRow::RouteSummaryBadge {
+                                text: route_txt.clone(),
+                            });
+                        }
+                    }
                     if let Some(thought) = &msg.thought {
                         if !thought.trim().is_empty() && msg.role == "assistant" {
                             let expanded = self
@@ -2400,6 +2442,18 @@ impl IdeApplicationState {
                             }
                         }
                     }
+                    if msg.is_plan
+                        && msg.role == "assistant"
+                        && !msg.content.trim_start().starts_with("✕ ")
+                    {
+                        let executed = self
+                            .agent_hub
+                            .active_session()
+                            .pending_plan
+                            .as_ref()
+                            .is_some_and(|p| p.plan_msg_idx == msg_idx && p.executed);
+                        rebuilt.push(CachedChatRow::PlanActions { msg_idx, executed });
+                    }
                     if let Some(patch) = &msg.patch {
                         rebuilt.push(CachedChatRow::PatchHeader {
                             summary: patch.summary.clone(),
@@ -2424,6 +2478,7 @@ impl IdeApplicationState {
                 rebuilt.push(CachedChatRow::AgentHeader {
                     msg_idx: usize::MAX,
                     agent_name: self.agent_hub.active_provider.compact_name().to_string(),
+                    meta_badge: Some(self.agent_hub.active_model()),
                 });
                 if let Some(prog) = stream_progress {
                     if !prog.thought_text.trim().is_empty() {
@@ -2800,9 +2855,11 @@ impl IdeApplicationState {
                 CachedChatRow::AgentHeader {
                     msg_idx,
                     agent_name,
+                    meta_badge,
                 } => {
                     let hdr_fg = blend_rgb(t.text_primary, t.text_secondary, 0.25);
                     canvas.draw_agent_cube_icon(row_rect.x + 4, cy + 5, hdr_fg);
+                    let (an_w, _) = canvas.measure_text(agent_name, FontStyle::ChatMetaBold);
                     canvas.draw_text_styled(
                         row_rect.x + 22,
                         cy + 4,
@@ -2811,6 +2868,20 @@ impl IdeApplicationState {
                         wrap_w - 64,
                         FontStyle::ChatMetaBold,
                     );
+                    if let Some(badge) = meta_badge {
+                        let bx = row_rect.x + 22 + an_w + 8;
+                        let max_bw = (row_rect.x + row_rect.w - 44 - bx).max(0);
+                        if max_bw >= 36 {
+                            canvas.draw_text_ellipsis(
+                                bx,
+                                cy + 4,
+                                badge,
+                                t.text_muted,
+                                max_bw,
+                                FontStyle::ChatMeta,
+                            );
+                        }
+                    }
                     if *msg_idx != usize::MAX {
                         let copy_btn = Rect::new(row_rect.x + row_rect.w - 38, cy + 3, 34, 17);
                         let chov = copy_btn.contains(hx, hy);
@@ -2829,6 +2900,87 @@ impl IdeApplicationState {
                         );
                         self.hit_regions
                             .push((copy_btn, HitAction::CopyAgentMessage(*msg_idx)));
+                    }
+                }
+                CachedChatRow::RouteSummaryBadge { text } => {
+                    let badge_bg = blend_rgb(t.panel_bg, t.accent_blue, 0.11);
+                    let badge_r = Rect::new(row_rect.x + 2, cy + 1, (row_rect.w - 6).max(40), 17);
+                    canvas.fill_rounded_rect(badge_r, 4, badge_bg);
+                    canvas.draw_text_ellipsis(
+                        badge_r.x + 6,
+                        badge_r.y + 1,
+                        text,
+                        t.accent_blue,
+                        (badge_r.w - 12).max(24),
+                        FontStyle::ChatMeta,
+                    );
+                }
+                CachedChatRow::PlanActions { msg_idx, executed } => {
+                    let bx = row_rect.x + 2;
+                    let smart_lbl = if *executed {
+                        self.tr("↻ 智能路由重新执行", "↻ Re-run Smart Route")
+                    } else {
+                        self.tr("▶ 智能路由执行", "▶ Smart Execute")
+                    };
+                    let (sw, _) = canvas.measure_text(smart_lbl, FontStyle::ChatMetaBold);
+                    let smart_w = (sw + 18).min((row_rect.w - 16).max(96));
+                    let smart_btn = Rect::new(bx, cy + 3, smart_w, 21);
+                    let shov = smart_btn.contains(hx, hy);
+                    canvas.fill_rounded_rect(
+                        smart_btn,
+                        5,
+                        if *executed {
+                            blend_rgb(t.panel_bg, t.run_green, 0.22)
+                        } else if shov {
+                            blend_rgb(t.accent_blue, 0xFFFFFF, 0.14)
+                        } else {
+                            t.accent_blue
+                        },
+                    );
+                    canvas.draw_text_centered(
+                        smart_btn,
+                        smart_lbl,
+                        if *executed { t.run_green } else { 0xFFFFFF },
+                        FontStyle::ChatMetaBold,
+                    );
+                    self.hit_regions.push((
+                        smart_btn,
+                        HitAction::ExecutePendingPlan {
+                            msg_idx: *msg_idx,
+                            smart_route: true,
+                        },
+                    ));
+
+                    let cur_lbl = self.tr("▶ 用当前 Agent 执行", "▶ Run with Active");
+                    let (cw, _) = canvas.measure_text(cur_lbl, FontStyle::ChatMeta);
+                    let cur_w = (cw + 16).max(96);
+                    let cur_x = smart_btn.x + smart_btn.w + 6;
+                    if cur_x + cur_w <= row_rect.x + row_rect.w - 2 {
+                        let cur_btn = Rect::new(cur_x, cy + 3, cur_w, 21);
+                        let chov = cur_btn.contains(hx, hy);
+                        canvas.stroke_rounded_rect(
+                            cur_btn,
+                            5,
+                            if chov { t.accent_blue } else { t.border_color },
+                            if chov {
+                                blend_rgb(t.panel_bg, t.accent_blue, 0.12)
+                            } else {
+                                code_block_bg
+                            },
+                        );
+                        canvas.draw_text_centered(
+                            cur_btn,
+                            cur_lbl,
+                            if chov { t.text_primary } else { t.text_secondary },
+                            FontStyle::ChatMeta,
+                        );
+                        self.hit_regions.push((
+                            cur_btn,
+                            HitAction::ExecutePendingPlan {
+                                msg_idx: *msg_idx,
+                                smart_route: false,
+                            },
+                        ));
                     }
                 }
                 CachedChatRow::ThoughtToggle {
@@ -3900,6 +4052,50 @@ impl IdeApplicationState {
         self.hit_regions
             .push((ctx_pill, HitAction::ToggleAttachActiveContext));
 
+        let smart_on = self.agent_hub.smart_dispatch_enabled;
+        let smart_text = if smart_on {
+            self.tr("⚡ 智能调度", "⚡ Smart")
+        } else {
+            self.tr("⚡ 智能", "⚡ Auto")
+        };
+        let (sw, _) = canvas.measure_text(smart_text, FontStyle::ChatMeta);
+        let smart_pill = Rect::new(ctx_pill.x + ctx_pill.w + 5, inner_top + 6, sw + 12, 18);
+        let left_limit_x = if smart_pill.x + smart_pill.w + 6 < composer_rect.x + composer_rect.w - 10 {
+            let shov = smart_pill.contains(hx, hy);
+            if smart_on {
+                canvas.fill_rounded_rect(
+                    smart_pill,
+                    4,
+                    blend_rgb(composer_bg, t.accent_blue, 0.24),
+                );
+            } else if shov {
+                canvas.fill_rounded_rect(smart_pill, 4, hover_pill_bg);
+            } else {
+                canvas.fill_rounded_rect(
+                    smart_pill,
+                    4,
+                    blend_rgb(composer_bg, t.text_primary, 0.04),
+                );
+            }
+            canvas.draw_text_centered(
+                smart_pill,
+                smart_text,
+                if smart_on {
+                    t.accent_blue
+                } else if shov {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                },
+                FontStyle::ChatMeta,
+            );
+            self.hit_regions
+                .push((smart_pill, HitAction::ToggleSmartDispatch));
+            smart_pill.x + smart_pill.w
+        } else {
+            ctx_pill.x + ctx_pill.w
+        };
+
         let mut opt_rx = composer_rect.x + composer_rect.w - 10;
         if self.agent_hub.supports_reasoning_effort() {
             let eff = self.agent_hub.active_reasoning_effort();
@@ -3910,7 +4106,7 @@ impl IdeApplicationState {
             let (ew, _) = canvas.measure_text(eff_txt, FontStyle::ChatMeta);
             let ew_pill = ew + 14;
             let eff_pill = Rect::new(opt_rx - ew_pill, inner_top + 6, ew_pill, 18);
-            if eff_pill.x > ctx_pill.x + ctx_pill.w + 6 {
+            if eff_pill.x > left_limit_x + 6 {
                 let ehov = eff_pill.contains(hx, hy);
                 if ehov {
                     canvas.fill_rounded_rect(eff_pill, 4, hover_pill_bg);
@@ -3940,7 +4136,7 @@ impl IdeApplicationState {
             let (fw, _) = canvas.measure_text(fast_txt, FontStyle::ChatMeta);
             let fw_pill = fw + 12;
             let fast_pill = Rect::new(opt_rx - fw_pill, inner_top + 6, fw_pill, 18);
-            if fast_pill.x > ctx_pill.x + ctx_pill.w + 6 {
+            if fast_pill.x > left_limit_x + 6 {
                 let fhov = fast_pill.contains(hx, hy);
                 if is_fast {
                     canvas.fill_rounded_rect(
@@ -5156,13 +5352,43 @@ impl IdeApplicationState {
             px + 12,
             py + 9,
             self.tr(
-                "切换本地 CLI 智能体 (自动获取模型)",
-                "Select Local CLI Agent (Auto-models)",
+                "切换本地 CLI 智能体",
+                "Select Local CLI Agent",
             ),
             t.text_muted,
-            pw - 134,
+            pw - 196,
             FontStyle::ChatMeta,
         );
+        let smart_on = self.agent_hub.smart_dispatch_enabled;
+        let smart_pill = Rect::new(px + pw - 184, py + 6, 58, 20);
+        let smart_hov = smart_pill.contains(hx, hy);
+        canvas.stroke_rounded_rect(
+            smart_pill,
+            4,
+            if smart_on || smart_hov {
+                t.accent_blue
+            } else {
+                t.border_color
+            },
+            if smart_on {
+                blend_rgb(t.window_bg, t.accent_blue, 0.22)
+            } else {
+                t.window_bg
+            },
+        );
+        canvas.draw_text_centered(
+            smart_pill,
+            self.tr("⚡ 智能", "⚡ Smart"),
+            if smart_on || smart_hov {
+                t.accent_blue
+            } else {
+                t.text_secondary
+            },
+            FontStyle::ChatMeta,
+        );
+        self.hit_regions
+            .push((smart_pill, HitAction::ToggleSmartDispatch));
+
         let hub_pill = Rect::new(px + pw - 122, py + 6, 50, 20);
         let hub_hov = hub_pill.contains(hx, hy);
         canvas.stroke_rounded_rect(
@@ -5251,17 +5477,21 @@ impl IdeApplicationState {
                 },
             );
             if reg.available {
-                let badge_txt = reg
+                let model_short = reg
                     .active_model
                     .rsplit('/')
                     .next()
                     .unwrap_or(&reg.active_model);
-                canvas.draw_text_styled(
-                    row.x + row.w - 122,
+                let badge_txt = match self.agent_hub.provider_speed_badge(reg.kind) {
+                    Some(spd) => format!("{model_short} · {spd}"),
+                    None => model_short.to_string(),
+                };
+                canvas.draw_text_ellipsis(
+                    row.x + row.w - 134,
                     row.y + 5,
-                    badge_txt,
+                    &badge_txt,
                     t.syn_function,
-                    116,
+                    128,
                     FontStyle::ChatMeta,
                 );
                 self.hit_regions

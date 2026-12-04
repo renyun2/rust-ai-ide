@@ -119,6 +119,8 @@ pub struct PersistedGlobalSettings {
     pub attach_active_context: bool,
     pub agent_mode: AgentWorkbenchMode,
     pub active_provider: AgentProviderKind,
+    #[serde(default)]
+    pub smart_dispatch_enabled: bool,
     pub provider_prefs: Vec<PersistedProviderPref>,
     pub ai_api_config: Option<AiApiConfig>,
     pub mobile_sdk: MobileSdkLocations,
@@ -151,6 +153,7 @@ impl Default for PersistedGlobalSettings {
             attach_active_context: true,
             agent_mode: AgentWorkbenchMode::Agent,
             active_provider: AgentProviderKind::CursorCli,
+            smart_dispatch_enabled: false,
             provider_prefs: Vec::new(),
             ai_api_config: None,
             mobile_sdk: MobileSdkLocations::default(),

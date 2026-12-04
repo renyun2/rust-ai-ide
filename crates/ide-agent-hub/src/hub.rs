@@ -180,17 +180,23 @@ fn compact_persisted_history(hist: &mut PersistedAgentHistory) -> usize {
     }
     reclaimed
 }
+use crate::handoff::{build_handoff_conversation_section, HandoffMode};
 use crate::http_fallback::{execute_agent_tool_loop, execute_curl_llm_streaming};
+use crate::router::{
+    classify_prompt_task_kind, format_provider_speed_badge, is_explicit_plan_exec_command,
+    record_failure_sample, record_latency_sample, select_smart_route, strip_dispatch_command_prefix,
+};
 use crate::tools::{
     extract_enclosing_block, extract_first_fenced_code_block, load_workspace_agent_rules,
     maybe_extract_patch_from_reply,
 };
 use crate::types::{
-    AgentAttachedItem, AgentChatMessage, AgentProviderKind, AgentRegistration, AgentSession,
-    AgentWakeupCallback, AgentWorkbenchMode, AiApiConfig, IdeCodeContext, InlineEditSession,
-    QueuedAgentPrompt,
-    PastedCodeSnippet, PersistedAgentHistory, ReasoningEffort, SessionFileChange,
-    StreamingAgentProgress, TurnFileChange, TurnSyncAnchor, WorkspaceCheckpoint,
+    AgentAttachedItem, AgentChatMessage, AgentPendingPlan, AgentProviderKind, AgentRegistration,
+    AgentSession, AgentSpeedStat, AgentWakeupCallback, AgentWorkbenchMode, AiApiConfig,
+    DispatchTaskKind, HandoffSwitchInfo, IdeCodeContext, InlineEditSession, PastedCodeSnippet,
+    PersistedAgentHistory, ProviderCliSessionState, QueuedAgentPrompt, ReasoningEffort,
+    SessionFileChange, SmartRouteDecision, StreamingAgentProgress, TurnFileChange, TurnSyncAnchor,
+    WorkspaceCheckpoint,
 };
 use ide_core::LanguageId;
 use ide_search::find_in_files;
@@ -225,6 +231,16 @@ struct PendingInlineMeta {
     end_line: usize,
     prompt: String,
     original_code: String,
+}
+
+#[derive(Clone)]
+struct TurnDispatchMeta {
+    model_label: String,
+    route_summary: Option<String>,
+    is_plan: bool,
+    extra_system_instruction: Option<String>,
+    handoff_mode: HandoffMode,
+    started_at: Instant,
 }
 
 enum ExecutionBackend {
@@ -286,6 +302,8 @@ pub struct AgentHub {
     pub active_session_idx: usize,
     next_session_seq: usize,
     pub loaded_rules_summary: String,
+    pub smart_dispatch_enabled: bool,
+    pub speed_stats: HashMap<String, AgentSpeedStat>,
     /// 全局汇总忙标志：任意会话正在运行时为 true（供 UI 动画驱动）
     pub is_busy: Arc<AtomicBool>,
     session_slots: Arc<Mutex<HashMap<String, SessionExecutionSlot>>>,
@@ -340,7 +358,7 @@ impl AgentHub {
             role: "system".to_string(),
             agent: active_provider,
             content: format!(
-                "AI 智能体工作台已就绪（零配置直连本地 CLI）\n• {}\n• 支持多会话切换、文件/图片直接拖拽预览、粘贴长代码折叠显示与文本/文件引用跳转\n• Ask：实时问答 | Edit：生成补丁卡片 | Agent：真实调用本地 CLI 读写工作区文件\n{}",
+                "AI 智能体工作台已就绪（零配置直连本地 CLI）\n• {}\n• 支持多会话切换、智能速度调度（Plan-First）、跨 Agent 无损上下文接力、文件/图片拖拽预览与文本/文件引用跳转\n• Ask：实时问答 | Edit：生成补丁卡片 | Agent：真实调用本地 CLI 读写工作区文件\n{}",
                 route_summary, rules_summary
             ),
             thought: Some(
@@ -352,6 +370,10 @@ impl AgentHub {
             modified_files: Vec::new(),
             file_changes: Vec::new(),
             attachments: Vec::new(),
+            model: None,
+            duration_ms: None,
+            route_summary: None,
+            is_plan: false,
         }];
 
         let first_session = AgentSession {
@@ -376,6 +398,8 @@ impl AgentHub {
             cli_session_mode: None,
             cli_session_provider: None,
             pending_fork_session: false,
+            cli_sessions_by_provider: HashMap::new(),
+            pending_plan: None,
             changed_files: Vec::new(),
             turn_anchors: Vec::new(),
         };
@@ -392,6 +416,8 @@ impl AgentHub {
             active_session_idx: 0,
             next_session_seq: 2,
             loaded_rules_summary: rules_summary,
+            smart_dispatch_enabled: false,
+            speed_stats: HashMap::new(),
             is_busy: Arc::new(AtomicBool::new(false)),
             session_slots: Arc::new(Mutex::new(HashMap::new())),
             async_inbox: Arc::new(Mutex::new(Vec::new())),
@@ -449,6 +475,8 @@ impl AgentHub {
             sessions,
             active_session_idx: active_idx,
             next_session_seq: self.next_session_seq,
+            smart_dispatch_enabled: self.smart_dispatch_enabled,
+            speed_stats: self.speed_stats.clone(),
         }
     }
 
@@ -483,6 +511,8 @@ impl AgentHub {
             cli_session_mode: &'a Option<AgentWorkbenchMode>,
             cli_session_provider: &'a Option<AgentProviderKind>,
             pending_fork_session: bool,
+            cli_sessions_by_provider: &'a HashMap<AgentProviderKind, ProviderCliSessionState>,
+            pending_plan: &'a Option<AgentPendingPlan>,
             changed_files: &'a [SessionFileChange],
             turn_anchors: &'a [TurnSyncAnchor],
         }
@@ -492,6 +522,8 @@ impl AgentHub {
             sessions: Vec<AgentSessionRef<'a>>,
             active_session_idx: usize,
             next_session_seq: usize,
+            smart_dispatch_enabled: bool,
+            speed_stats: &'a HashMap<String, AgentSpeedStat>,
         }
 
         let active_idx = self
@@ -549,6 +581,8 @@ impl AgentHub {
                     cli_session_mode: &s.cli_session_mode,
                     cli_session_provider: &s.cli_session_provider,
                     pending_fork_session: s.pending_fork_session,
+                    cli_sessions_by_provider: &s.cli_sessions_by_provider,
+                    pending_plan: &s.pending_plan,
                     changed_files: &s.changed_files,
                     turn_anchors: &s.turn_anchors,
                 }
@@ -560,6 +594,8 @@ impl AgentHub {
             sessions: sessions_ref,
             active_session_idx: active_idx,
             next_session_seq: self.next_session_seq,
+            smart_dispatch_enabled: self.smart_dispatch_enabled,
+            speed_stats: &self.speed_stats,
         };
 
         let tmp_path = path.with_extension("json.tmp");
@@ -603,6 +639,10 @@ impl AgentHub {
             .position(|s| s.id == active_id)
             .unwrap_or(0);
         self.sessions = hist.sessions;
+        self.smart_dispatch_enabled = hist.smart_dispatch_enabled;
+        if !hist.speed_stats.is_empty() {
+            self.speed_stats = hist.speed_stats;
+        }
         self.next_session_seq = hist.next_session_seq.max(self.sessions.len() + 1);
         self.active_session_idx = target_idx;
         if self.sessions[target_idx].tab_closed {
@@ -883,6 +923,137 @@ impl AgentHub {
         self.update_registration_status(kind);
     }
 
+    /// 切换当前活跃 Agent Provider，并返回用于 UI 反馈的多 Agent 衔接状态摘要。
+    pub fn switch_active_provider(&mut self, provider: AgentProviderKind) -> HandoffSwitchInfo {
+        let prev_provider = self.active_provider;
+        self.active_provider = provider;
+        let effective = self.effective_provider_kind();
+        let model = self.active_model();
+        let fast = self.active_fast_mode();
+        let effort = self.active_reasoning_effort();
+        let msg_count = self.messages.len();
+        let history_turns = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .count();
+
+        let (changed_files_count, has_pending_plan, will_resume_native, missed_turns_for_target) = {
+            let reg_supports_resume = self
+                .providers
+                .iter()
+                .find(|p| p.kind == effective)
+                .is_some_and(|r| r.available && r.supports_session_resume);
+            let idx = self.active_session_idx.min(self.sessions.len() - 1);
+            let sess = &mut self.sessions[idx];
+            sess.provider = provider;
+            sess.active_model = model;
+            sess.fast_mode = fast;
+            sess.reasoning_effort = effort;
+            let entry = sess.cli_sessions_by_provider.get(&effective);
+            let will_resume = reg_supports_resume
+                && (entry.is_some()
+                    || (sess.cli_session_provider == Some(effective)
+                        && sess.cli_session_id.is_some()));
+            let missed = if let Some(st) = entry {
+                self.messages
+                    .iter()
+                    .skip(st.last_synced_msg_idx.min(msg_count))
+                    .filter(|m| m.role == "user" || m.role == "assistant")
+                    .count()
+            } else {
+                history_turns
+            };
+            (
+                sess.changed_files.len(),
+                sess.pending_plan.as_ref().is_some_and(|p| !p.executed),
+                will_resume,
+                missed,
+            )
+        };
+        self.update_registration_status(effective);
+        self.save_history();
+
+        HandoffSwitchInfo {
+            prev_provider,
+            new_provider: provider,
+            history_turns,
+            changed_files_count,
+            has_pending_plan,
+            will_resume_native,
+            missed_turns_for_target,
+        }
+    }
+
+    pub fn toggle_smart_dispatch(&mut self) -> bool {
+        self.smart_dispatch_enabled = !self.smart_dispatch_enabled;
+        self.save_history();
+        self.smart_dispatch_enabled
+    }
+
+    pub fn provider_speed_badge(&self, kind: AgentProviderKind) -> Option<String> {
+        let model = self
+            .providers
+            .iter()
+            .find(|p| p.kind == kind)
+            .map(|p| p.active_model.as_str())
+            .unwrap_or("");
+        format_provider_speed_badge(&self.speed_stats, kind, model)
+    }
+
+    pub fn preview_smart_route(
+        &self,
+        prompt: &str,
+        requested_mode: AgentWorkbenchMode,
+    ) -> Option<SmartRouteDecision> {
+        let has_pending = self
+            .active_session()
+            .pending_plan
+            .as_ref()
+            .is_some_and(|p| !p.executed);
+        let task_kind = classify_prompt_task_kind(
+            prompt,
+            requested_mode,
+            self.smart_dispatch_enabled,
+            has_pending,
+        );
+        select_smart_route(
+            &self.providers,
+            &self.speed_stats,
+            task_kind,
+            self.active_provider,
+        )
+    }
+
+    fn apply_smart_route_decision(&mut self, decision: &SmartRouteDecision) {
+        self.active_provider = decision.provider;
+        if let Some(reg) = self
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == decision.provider)
+        {
+            if !decision.model.trim().is_empty() {
+                reg.active_model = decision.model.clone();
+                push_unique_model(&mut reg.discovered_models, &decision.model);
+            }
+            if decision.provider.supports_fast_mode() {
+                reg.fast_mode = decision.fast_mode;
+            }
+            if decision.provider.supports_reasoning_effort() {
+                reg.reasoning_effort = decision.effort;
+            }
+        }
+        self.update_registration_status(decision.provider);
+        let fast = self.active_fast_mode();
+        let eff = self.active_reasoning_effort();
+        let active_m = self.active_model();
+        let sess = self.active_session_mut();
+        sess.provider = decision.provider;
+        sess.active_model = active_m;
+        sess.fast_mode = fast;
+        sess.reasoning_effort = eff;
+    }
+
     fn update_registration_status(&mut self, kind: AgentProviderKind) {
         if let Some(reg) = self.providers.iter_mut().find(|p| p.kind == kind) {
             if let Some(bin) = &reg.binary_path {
@@ -1107,6 +1278,8 @@ impl AgentHub {
             cli_session_mode: None,
             cli_session_provider: None,
             pending_fork_session: false,
+            cli_sessions_by_provider: HashMap::new(),
+            pending_plan: None,
             changed_files: Vec::new(),
             turn_anchors: Vec::new(),
         };
@@ -1599,6 +1772,10 @@ impl AgentHub {
             modified_files: Vec::new(),
             file_changes: Vec::new(),
             attachments: Vec::new(),
+            model: Some(self.active_resolved_cli_model()),
+            duration_ms: None,
+            route_summary: None,
+            is_plan: false,
         };
         self.messages.push(msg);
         self.active_session_mut().is_busy = false;
@@ -1676,10 +1853,55 @@ impl AgentHub {
         {
             let mut inbox = self.async_inbox.lock();
             for (sid, msg) in inbox.drain(..) {
-                if sid == active_id {
+                if msg.role == "assistant" {
+                    let model_label = msg.model.as_deref().unwrap_or("");
+                    let is_err = msg.content.trim_start().starts_with("✕ ");
+                    if is_err {
+                        record_failure_sample(&mut self.speed_stats, msg.agent, model_label);
+                    } else if let Some(dur_ms) = msg.duration_ms {
+                        record_latency_sample(
+                            &mut self.speed_stats,
+                            msg.agent,
+                            model_label,
+                            dur_ms,
+                        );
+                    }
+                }
+                let is_ok_plan = msg.is_plan && !msg.content.trim_start().starts_with("✕ ");
+                let plan_text_opt = if is_ok_plan {
+                    Some((msg.content.clone(), msg.agent, msg.model.clone().unwrap_or_default()))
+                } else {
+                    None
+                };
+
+                let pushed_idx = if sid == active_id {
+                    let idx = self.messages.len();
                     self.messages.push(msg);
+                    idx
                 } else if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                    let idx = sess.messages.len();
                     sess.messages.push(msg);
+                    idx
+                } else {
+                    continue;
+                };
+
+                if let Some((plan_text, planner_agent, planner_model)) = plan_text_opt {
+                    if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        let req = sess
+                            .pending_plan
+                            .as_ref()
+                            .map(|p| p.requirement.clone())
+                            .unwrap_or_default();
+                        sess.pending_plan = Some(AgentPendingPlan {
+                            requirement: req,
+                            plan_text,
+                            planner_agent,
+                            planner_model,
+                            plan_msg_idx: pushed_idx,
+                            executed: false,
+                        });
+                    }
                 }
                 changed = true;
                 history_dirty = true;
@@ -1721,11 +1943,29 @@ impl AgentHub {
             None
         };
 
+        let synced_msg_len = if target_is_active {
+            self.messages.len()
+        } else {
+            self.sessions
+                .iter()
+                .find(|s| s.id == sync.session_id)
+                .map(|s| s.messages.len())
+                .unwrap_or(sync.user_msg_idx.saturating_add(2))
+        };
+
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sync.session_id) {
             if let Some(sid) = sync.cli_session_id {
-                sess.cli_session_id = Some(sid);
+                sess.cli_session_id = Some(sid.clone());
                 sess.cli_session_mode = Some(sync.turn_mode);
                 sess.cli_session_provider = Some(sync.provider_kind);
+                sess.cli_sessions_by_provider.insert(
+                    sync.provider_kind,
+                    ProviderCliSessionState {
+                        cli_session_id: sid,
+                        mode: sync.turn_mode,
+                        last_synced_msg_idx: synced_msg_len,
+                    },
+                );
             }
             if let Some(cid) = ckpt_id {
                 if let Some(anchor) = sess
@@ -1938,6 +2178,15 @@ impl AgentHub {
         let effective = self.effective_provider_kind();
         let sess = self.active_session_mut();
         sess.turn_anchors.retain(|a| a.user_msg_idx < user_msg_idx);
+        if sess
+            .pending_plan
+            .as_ref()
+            .is_some_and(|p| p.plan_msg_idx >= user_msg_idx)
+        {
+            sess.pending_plan = None;
+        }
+        sess.cli_sessions_by_provider
+            .retain(|k, st| st.last_synced_msg_idx <= user_msg_idx && (*k == AgentProviderKind::ClaudeCodeCli || *k != effective));
         if effective == AgentProviderKind::ClaudeCodeCli {
             sess.cli_session_id = pre_turn_sid.clone();
             sess.cli_session_mode = None;
@@ -2008,7 +2257,16 @@ impl AgentHub {
 
     pub fn clear_messages(&mut self) {
         self.messages.clear();
-        let active_id = self.active_session().id.clone();
+        let sess = self.active_session_mut();
+        sess.cli_session_id = None;
+        sess.cli_session_mode = None;
+        sess.cli_session_provider = None;
+        sess.pending_fork_session = false;
+        sess.cli_sessions_by_provider.clear();
+        sess.pending_plan = None;
+        sess.changed_files.clear();
+        sess.turn_anchors.clear();
+        let active_id = sess.id.clone();
         if let Some(slot) = self.session_slots.lock().get(&active_id).cloned() {
             *slot.streaming_text.lock() = None;
         }
@@ -2229,6 +2487,24 @@ impl AgentHub {
         });
     }
 
+    fn should_reset_cli_session_for_mode(
+        kind: AgentProviderKind,
+        prev_mode: Option<AgentWorkbenchMode>,
+        target_mode: AgentWorkbenchMode,
+    ) -> bool {
+        if matches!(
+            kind,
+            AgentProviderKind::CursorCli | AgentProviderKind::CursorInlineEngine
+        ) && target_mode != AgentWorkbenchMode::Ask
+        {
+            return !matches!(
+                prev_mode,
+                Some(AgentWorkbenchMode::Agent | AgentWorkbenchMode::Edit)
+            );
+        }
+        false
+    }
+
     /// Cursor CLI 在 `--resume` 时会沿用会话库里上一次持久化的 mode（如 `ask`/`plan`），
     /// 且 CLI 自身没有 `--mode agent` 参数将其切回。因此当需要以非 Ask 模式执行 Cursor CLI，
     /// 而现有 `cli_session_id` 曾处于 Ask（或旧版未记录模式）或属于其他 CLI 时，需重置以开启干净会话。
@@ -2243,17 +2519,48 @@ impl AgentHub {
         if sess.cli_session_provider.is_some_and(|p| p != kind) {
             return true;
         }
-        if matches!(
-            kind,
-            AgentProviderKind::CursorCli | AgentProviderKind::CursorInlineEngine
-        ) && target_mode != AgentWorkbenchMode::Ask
+        Self::should_reset_cli_session_for_mode(kind, sess.cli_session_mode, target_mode)
+    }
+
+    fn resolve_resume_session_for_provider(
+        sess: &AgentSession,
+        kind: AgentProviderKind,
+        mode: AgentWorkbenchMode,
+        supports_resume: bool,
+        allow_session_resume: bool,
+    ) -> (Option<String>, bool, usize) {
+        if !allow_session_resume || !supports_resume {
+            return (None, false, 0);
+        }
+        // 优先检查当前单槽指针（兼容历史数据及测试显式覆盖）
+        if sess.cli_session_provider == Some(kind)
+            || (sess.cli_session_provider.is_none() && sess.cli_session_id.is_some())
         {
-            return !matches!(
-                sess.cli_session_mode,
-                Some(AgentWorkbenchMode::Agent | AgentWorkbenchMode::Edit)
+            if Self::should_reset_cli_session_for_turn(kind, sess, mode) {
+                return (None, false, 0);
+            }
+            let synced_idx = sess
+                .cli_sessions_by_provider
+                .get(&kind)
+                .map(|s| s.last_synced_msg_idx)
+                .unwrap_or(usize::MAX);
+            return (
+                sess.cli_session_id.clone(),
+                sess.pending_fork_session,
+                synced_idx,
             );
         }
-        false
+        // 若最近轮次属于其他 Agent，则从每-Provider 映射中恢复该 Agent 自己的原生会话并准备增量接力
+        if let Some(entry) = sess.cli_sessions_by_provider.get(&kind) {
+            if !Self::should_reset_cli_session_for_mode(kind, Some(entry.mode), mode) {
+                return (
+                    Some(entry.cli_session_id.clone()),
+                    false,
+                    entry.last_synced_msg_idx,
+                );
+            }
+        }
+        (None, false, 0)
     }
 
     fn resolve_execution_backend_for(
@@ -2266,10 +2573,17 @@ impl AgentHub {
         let make_params = |kind: AgentProviderKind| -> Option<CliRunParams> {
             let reg = self.providers.iter().find(|p| p.kind == kind)?;
             let bin = reg.binary_path.clone()?;
-            let use_resume = allow_session_resume
-                && kind == target
-                && reg.supports_session_resume
-                && !Self::should_reset_cli_session_for_turn(kind, active_sess, mode);
+            let (resume_session_id, fork_session, _) = if kind == target {
+                Self::resolve_resume_session_for_provider(
+                    active_sess,
+                    kind,
+                    mode,
+                    reg.supports_session_resume,
+                    allow_session_resume,
+                )
+            } else {
+                (None, false, 0)
+            };
             Some(CliRunParams {
                 kind,
                 bin,
@@ -2279,12 +2593,8 @@ impl AgentHub {
                 fast_mode: reg.fast_mode,
                 effort: reg.reasoning_effort,
                 mode,
-                resume_session_id: if use_resume {
-                    active_sess.cli_session_id.clone()
-                } else {
-                    None
-                },
-                fork_session: use_resume && active_sess.pending_fork_session,
+                resume_session_id,
+                fork_session,
             })
         };
 
@@ -2312,13 +2622,85 @@ impl AgentHub {
         ExecutionBackend::LocalOffline
     }
 
+    /// 一键执行待确认方案（Stage 2）：支持智能路由至工程能力最强且健康的 Agent/模型，或沿用当前选定 Agent。
+    pub fn execute_pending_plan(
+        &mut self,
+        msg_idx: usize,
+        smart_route: bool,
+        ctx: Option<&IdeCodeContext>,
+    ) -> Option<SmartRouteDecision> {
+        let plan_opt = self
+            .active_session()
+            .pending_plan
+            .clone()
+            .filter(|p| p.plan_msg_idx == msg_idx || p.plan_text.trim().len() > 0)
+            .or_else(|| {
+                self.messages.get(msg_idx).map(|m| AgentPendingPlan {
+                    requirement: String::new(),
+                    plan_text: m.content.clone(),
+                    planner_agent: m.agent,
+                    planner_model: m.model.clone().unwrap_or_default(),
+                    plan_msg_idx: msg_idx,
+                    executed: false,
+                })
+            });
+        let Some(plan) = plan_opt else {
+            return None;
+        };
+
+        let decision = if smart_route {
+            select_smart_route(
+                &self.providers,
+                &self.speed_stats,
+                DispatchTaskKind::ComplexImpl,
+                self.active_provider,
+            )
+        } else {
+            None
+        };
+
+        if let Some(ref d) = decision {
+            self.apply_smart_route_decision(d);
+        }
+        if let Some(ref mut p) = self.active_session_mut().pending_plan {
+            p.executed = true;
+        }
+
+        let exec_prompt = if plan.requirement.trim().is_empty() {
+            "/exec 请严格按照上述已确认方案分步实施代码修改，完成后执行编译/测试验证并总结改动。".to_string()
+        } else {
+            format!(
+                "/exec 请严格按照上述方案实施需求「{}」，直接完成代码修改并验证编译/测试。",
+                plan.requirement
+            )
+        };
+        self.submit_workbench_prompt_internal(
+            &exec_prompt,
+            AgentWorkbenchMode::Agent,
+            ctx,
+            decision.clone(),
+            true,
+        );
+        decision
+    }
+
     pub fn submit_workbench_prompt(
         &mut self,
         user_prompt: &str,
         mode: AgentWorkbenchMode,
         ctx: Option<&IdeCodeContext>,
     ) {
-        let mode = self.normalize_mode_for_active(mode);
+        self.submit_workbench_prompt_internal(user_prompt, mode, ctx, None, false);
+    }
+
+    fn submit_workbench_prompt_internal(
+        &mut self,
+        user_prompt: &str,
+        requested_mode: AgentWorkbenchMode,
+        ctx: Option<&IdeCodeContext>,
+        precomputed_decision: Option<SmartRouteDecision>,
+        from_plan_exec: bool,
+    ) {
         let trimmed_raw = user_prompt.trim();
         let (attached_items, pasted_snippets) = {
             let s = self.active_session_mut();
@@ -2346,7 +2728,10 @@ impl AgentHub {
         {
             let s = self.active_session_mut();
             if !s.custom_title {
-                let raw_title = if !trimmed_raw.is_empty() {
+                let (title_src, _) = strip_dispatch_command_prefix(trimmed_raw);
+                let raw_title = if !title_src.is_empty() {
+                    title_src.lines().next().unwrap_or(title_src).trim()
+                } else if !trimmed_raw.is_empty() {
                     trimmed_raw.lines().next().unwrap_or(trimmed_raw).trim()
                 } else if let Some(first_att) = attached_items.first() {
                     first_att.display_name.as_str()
@@ -2388,6 +2773,59 @@ impl AgentHub {
             user_display.push_str(&format!("\n\n```{lang_tag}\n{}\n```", snip.content.trim_end()));
         }
 
+        let prev_assistant_agent = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.agent);
+
+        let trimmed = effective_prompt.as_str();
+        let is_builtin_cmd = trimmed.starts_with("/check")
+            || trimmed.eq_ignore_ascii_case("cargo check")
+            || trimmed == "编译检查"
+            || trimmed.starts_with("/search ");
+
+        let (clean_prompt, explicit_task) = strip_dispatch_command_prefix(&effective_prompt);
+        let has_pending_plan = self
+            .active_session()
+            .pending_plan
+            .as_ref()
+            .is_some_and(|p| !p.executed);
+
+        let route_decision = if is_builtin_cmd {
+            None
+        } else if let Some(d) = precomputed_decision {
+            Some(d)
+        } else if !from_plan_exec
+            && (self.smart_dispatch_enabled || explicit_task.is_some())
+        {
+            let task_kind = classify_prompt_task_kind(
+                &effective_prompt,
+                requested_mode,
+                self.smart_dispatch_enabled,
+                has_pending_plan,
+            );
+            select_smart_route(
+                &self.providers,
+                &self.speed_stats,
+                task_kind,
+                self.active_provider,
+            )
+        } else {
+            None
+        };
+
+        if let Some(ref decision) = route_decision {
+            self.apply_smart_route_decision(decision);
+        }
+
+        let mode = if let Some(ref d) = route_decision {
+            self.normalize_mode_for_active(d.mode)
+        } else {
+            self.normalize_mode_for_active(requested_mode)
+        };
+
         let user_msg_idx = self.messages.len();
         self.messages.push(AgentChatMessage {
             role: "user".to_string(),
@@ -2399,7 +2837,12 @@ impl AgentHub {
             modified_files: Vec::new(),
             file_changes: Vec::new(),
             attachments: attached_items.clone(),
+            model: None,
+            duration_ms: None,
+            route_summary: None,
+            is_plan: false,
         });
+        let resolved_planner_model = self.active_resolved_cli_model();
         {
             let sess = self.active_session_mut();
             let pre_sid = sess.cli_session_id.clone();
@@ -2409,10 +2852,29 @@ impl AgentHub {
                 pre_turn_cli_session_id: pre_sid,
                 checkpoint_id: None,
             });
+            if let Some(ref d) = route_decision {
+                if d.is_plan_first {
+                    sess.pending_plan = Some(AgentPendingPlan {
+                        requirement: clean_prompt.to_string(),
+                        plan_text: String::new(),
+                        planner_agent: d.provider,
+                        planner_model: resolved_planner_model,
+                        plan_msg_idx: user_msg_idx + 1,
+                        executed: false,
+                    });
+                } else if d.task_kind == DispatchTaskKind::ComplexImpl && is_explicit_plan_exec_command(clean_prompt) {
+                    if let Some(ref mut p) = sess.pending_plan {
+                        p.executed = true;
+                    }
+                }
+            } else if from_plan_exec {
+                if let Some(ref mut p) = sess.pending_plan {
+                    p.executed = true;
+                }
+            }
         }
         self.mark_active_session_user_sent();
 
-        let trimmed = effective_prompt.as_str();
         if trimmed.starts_with("/check")
             || trimmed.eq_ignore_ascii_case("cargo check")
             || trimmed == "编译检查"
@@ -2452,11 +2914,40 @@ impl AgentHub {
                 modified_files: hit_files,
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                model: None,
+                duration_ms: None,
+                route_summary: None,
+                is_plan: false,
             });
             return;
         }
 
         let effective_kind = self.effective_provider_kind();
+        let backend = self.resolve_execution_backend_for(mode, true);
+        let handoff_mode = match &backend {
+            ExecutionBackend::Cli(params) => {
+                if params.resume_session_id.is_some() {
+                    let prior_count = user_msg_idx;
+                    let synced = self
+                        .active_session()
+                        .cli_sessions_by_provider
+                        .get(&params.kind)
+                        .map(|st| st.last_synced_msg_idx)
+                        .unwrap_or(prior_count);
+                    if synced >= prior_count {
+                        HandoffMode::NativeResumeContinuous
+                    } else {
+                        HandoffMode::NativeResumeDelta {
+                            missed_start_idx: synced,
+                        }
+                    }
+                } else {
+                    HandoffMode::FullCrossAgentHandoff
+                }
+            }
+            _ => HandoffMode::FullCrossAgentHandoff,
+        };
+
         if Self::should_reset_cli_session_for_turn(effective_kind, self.active_session(), mode) {
             let sess = self.active_session_mut();
             sess.cli_session_id = None;
@@ -2472,19 +2963,57 @@ impl AgentHub {
             }
         }
 
+        let is_plan = route_decision.as_ref().is_some_and(|d| d.is_plan_first);
+        let route_summary = route_decision.as_ref().map(|d| d.reason.clone()).or_else(|| {
+            prev_assistant_agent
+                .filter(|prev| *prev != self.active_provider)
+                .map(|prev| {
+                    format!(
+                        "⇄ 跨 Agent 接力 ({} -> {})",
+                        prev.compact_name(),
+                        self.active_provider.compact_name()
+                    )
+                })
+        });
+        let extra_system_instruction = if is_plan {
+            Some(
+                "PLAN-FIRST MODE (Read-Only Stage 1): Do NOT edit, create, or delete any files. Inspect the relevant workspace files first and reply with a concise, actionable numbered implementation plan covering: (1) target files & modules, (2) concrete step-by-step changes with [Simple]/[Complex] tags, (3) verification commands (`cargo test`/`cargo check`), and (4) potential edge cases or risks.".to_string(),
+            )
+        } else if from_plan_exec || is_explicit_plan_exec_command(clean_prompt) {
+            Some(
+                "PLAN EXECUTION MODE (Stage 2): Execute the confirmed plan cleanly in the workspace, apply edits directly, verify builds/tests, and summarize exact changes.".to_string(),
+            )
+        } else {
+            None
+        };
+        let prompt_for_model = if clean_prompt.is_empty() {
+            effective_prompt.clone()
+        } else {
+            clean_prompt.to_string()
+        };
+        let dispatch_meta = TurnDispatchMeta {
+            model_label: self.active_resolved_cli_model(),
+            route_summary,
+            is_plan,
+            extra_system_instruction,
+            handoff_mode,
+            started_at: Instant::now(),
+        };
+
         let target_session_id = self.active_session().id.clone();
-        match self.resolve_execution_backend_for(mode, true) {
+        match backend {
             ExecutionBackend::Cli(params) => {
                 self.active_session_mut().pending_fork_session = false;
                 self.dispatch_cli_async(
                     params,
                     target_session_id,
                     user_msg_idx,
-                    effective_prompt,
+                    prompt_for_model,
                     mode,
                     ctx.cloned(),
                     attached_items,
                     pasted_snippets,
+                    dispatch_meta,
                 );
             }
             ExecutionBackend::Acp(acp_cmd) => {
@@ -2492,11 +3021,12 @@ impl AgentHub {
                     acp_cmd,
                     target_session_id,
                     user_msg_idx,
-                    effective_prompt,
+                    prompt_for_model,
                     mode,
                     ctx.cloned(),
                     attached_items,
                     pasted_snippets,
+                    dispatch_meta,
                 );
             }
             ExecutionBackend::HttpApi(cfg) => {
@@ -2505,20 +3035,22 @@ impl AgentHub {
                         cfg,
                         target_session_id,
                         user_msg_idx,
-                        effective_prompt,
+                        prompt_for_model,
                         ctx.cloned(),
                         attached_items,
                         pasted_snippets,
+                        dispatch_meta,
                     );
                 } else {
                     self.dispatch_http_api_async(
                         cfg,
                         target_session_id,
-                        effective_prompt,
+                        prompt_for_model,
                         mode,
                         ctx.cloned(),
                         attached_items,
                         pasted_snippets,
+                        dispatch_meta,
                     );
                 }
             }
@@ -2533,6 +3065,10 @@ impl AgentHub {
                     modified_files: Vec::new(),
                     file_changes: Vec::new(),
                     attachments: Vec::new(),
+                    model: None,
+                    duration_ms: None,
+                    route_summary: None,
+                    is_plan: false,
                 });
             }
         }
@@ -2545,6 +3081,7 @@ impl AgentHub {
         ctx: Option<&IdeCodeContext>,
         attachments: &[AgentAttachedItem],
         pasted_snippets: &[PastedCodeSnippet],
+        meta: &TurnDispatchMeta,
     ) -> (String, String) {
         let mut system = String::from(
             "You are an expert software engineer embedded inside Rust AI IDE (IntelliJ IDEA Islands UI). Reply clearly and concisely in the user's language.",
@@ -2558,31 +3095,31 @@ impl AgentHub {
                 " You are operating in Autonomous Agent mode in workspace root. Inspect files, verify code, edit files directly when requested, and check builds before summarizing what you changed.",
             );
         }
+        if let Some(extra) = &meta.extra_system_instruction {
+            system.push('\n');
+            system.push_str(extra);
+        }
         if !self.loaded_rules_summary.is_empty() {
             system.push_str("\nWorkspace rules detected: ");
             system.push_str(&self.loaded_rules_summary);
         }
 
         let mut user_msg = String::new();
-        let recent: Vec<&AgentChatMessage> = self
-            .messages
-            .iter()
-            .filter(|m| m.role == "user" || m.role == "assistant")
-            .rev()
-            .skip(1)
-            .take(6)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        if !recent.is_empty() {
-            user_msg.push_str("## Recent Conversation\n");
-            for m in recent {
-                let role_tag = if m.role == "user" { "User" } else { "Assistant" };
-                let snippet: String = m.content.chars().take(600).collect();
-                user_msg.push_str(&format!("{role_tag}: {snippet}\n"));
-            }
-            user_msg.push('\n');
+        // self.messages 末尾刚压入了本轮 User 消息，历史消息取截至倒数第二条
+        let prior_len = self.messages.len().saturating_sub(1);
+        let prior_slice = &self.messages[..prior_len];
+        let sess = self.active_session();
+        let handoff_section = build_handoff_conversation_section(
+            prior_slice,
+            self.effective_provider_kind(),
+            &meta.model_label,
+            meta.handoff_mode,
+            &sess.changed_files,
+            sess.pending_plan.as_ref(),
+            &self.workspace_root,
+        );
+        if !handoff_section.is_empty() {
+            user_msg.push_str(&handoff_section);
         }
 
         if let Some(c) = ctx {
@@ -2672,6 +3209,7 @@ impl AgentHub {
         ctx: Option<IdeCodeContext>,
         attachments: Vec<AgentAttachedItem>,
         pasted_snippets: Vec<PastedCodeSnippet>,
+        meta: TurnDispatchMeta,
     ) {
         let Some(slot) = self.try_begin_session_execution(
             &target_session_id,
@@ -2689,6 +3227,7 @@ impl AgentHub {
             ctx.as_ref(),
             &attachments,
             &pasted_snippets,
+            &meta,
         );
         let inbox = self.async_inbox.clone();
         let slots = self.session_slots.clone();
@@ -2713,6 +3252,7 @@ impl AgentHub {
                 &active_pid,
                 wakeup.as_ref(),
             );
+            let elapsed_ms = meta.started_at.elapsed().as_millis() as u64;
 
             if !cancel.load(Ordering::SeqCst) {
                 let (content, patch) = match reply_res {
@@ -2734,6 +3274,10 @@ impl AgentHub {
                         modified_files: Vec::new(),
                         file_changes: Vec::new(),
                         attachments: Vec::new(),
+                        model: Some(cfg.model.clone()),
+                        duration_ms: Some(elapsed_ms),
+                        route_summary: meta.route_summary,
+                        is_plan: meta.is_plan,
                     },
                 ));
             }
@@ -2755,6 +3299,7 @@ impl AgentHub {
         ctx: Option<IdeCodeContext>,
         attachments: Vec<AgentAttachedItem>,
         pasted_snippets: Vec<PastedCodeSnippet>,
+        meta: TurnDispatchMeta,
     ) {
         let Some(slot) = self.try_begin_session_execution(
             &target_session_id,
@@ -2772,6 +3317,7 @@ impl AgentHub {
             ctx.as_ref(),
             &attachments,
             &pasted_snippets,
+            &meta,
         );
         let root = self.workspace_root.clone();
         let inbox = self.async_inbox.clone();
@@ -2804,6 +3350,7 @@ impl AgentHub {
                 &active_pid,
                 wakeup.as_ref(),
             );
+            let elapsed_ms = meta.started_at.elapsed().as_millis() as u64;
 
             if !cancel.load(Ordering::SeqCst) {
                 let mut touched_files: Vec<PathBuf> = Vec::new();
@@ -2867,6 +3414,10 @@ impl AgentHub {
                         modified_files: touched_files,
                         file_changes,
                         attachments: Vec::new(),
+                        model: Some(cfg.model.clone()),
+                        duration_ms: Some(elapsed_ms),
+                        route_summary: meta.route_summary,
+                        is_plan: meta.is_plan,
                     },
                 ));
             }
@@ -2889,6 +3440,7 @@ impl AgentHub {
         ctx: Option<IdeCodeContext>,
         attachments: Vec<AgentAttachedItem>,
         pasted_snippets: Vec<PastedCodeSnippet>,
+        meta: TurnDispatchMeta,
     ) {
         let Some(slot) = self.try_begin_session_execution(
             &target_session_id,
@@ -2903,6 +3455,7 @@ impl AgentHub {
             ctx.as_ref(),
             &attachments,
             &pasted_snippets,
+            &meta,
         );
         let combined = format!("{sys_prompt}\n\n{user_prompt}");
         let diff_tracker = TurnDiffTracker::capture(&self.workspace_root, mode);
@@ -2934,6 +3487,7 @@ impl AgentHub {
                 Some(&mod_inbox),
                 wakeup.as_ref(),
             );
+            let elapsed_ms = meta.started_at.elapsed().as_millis() as u64;
 
             if !cancel.load(Ordering::SeqCst) {
                 let (content, patch, extra_files) = match res {
@@ -2973,6 +3527,10 @@ impl AgentHub {
                         modified_files,
                         file_changes,
                         attachments: Vec::new(),
+                        model: Some(meta.model_label),
+                        duration_ms: Some(elapsed_ms),
+                        route_summary: meta.route_summary,
+                        is_plan: meta.is_plan,
                     },
                 ));
             }
@@ -2994,6 +3552,7 @@ impl AgentHub {
         ctx: Option<IdeCodeContext>,
         attachments: Vec<AgentAttachedItem>,
         pasted_snippets: Vec<PastedCodeSnippet>,
+        meta: TurnDispatchMeta,
     ) {
         let cli_label = params
             .bin
@@ -3002,11 +3561,14 @@ impl AgentHub {
             .unwrap_or("cli")
             .to_string();
         let resolved_badge = self.active_resolved_cli_model();
+        let phase_prefix = if meta.is_plan {
+            format!("⚡ 智能调度只读方案 (`{cli_label}` [{resolved_badge}])")
+        } else {
+            format!("正在通过 `{cli_label}` [{resolved_badge}] 实时处理中...")
+        };
         let Some(slot) = self.try_begin_session_execution(
             &target_session_id,
-            StreamingAgentProgress::with_phase(format!(
-                "正在通过 `{cli_label}` [{resolved_badge}] 实时处理中..."
-            )),
+            StreamingAgentProgress::with_phase(phase_prefix),
         ) else {
             return;
         };
@@ -3017,6 +3579,7 @@ impl AgentHub {
             ctx.as_ref(),
             &attachments,
             &pasted_snippets,
+            &meta,
         );
         let combined_prompt = format!("{sys_prompt}\n\n{user_prompt}");
 
@@ -3046,9 +3609,10 @@ impl AgentHub {
                 Some(&mod_inbox),
                 wakeup.as_ref(),
             );
+            let elapsed_ms = meta.started_at.elapsed().as_millis() as u64;
 
             if !cancel.load(Ordering::SeqCst) {
-                let (content, thought, patch, modified_files, file_changes) = match run_res {
+                let (content, thought, patch, modified_files, file_changes, final_model) = match run_res {
                     Ok(out) => {
                         let p = maybe_extract_patch_from_reply(&out.reply, mode, ctx.as_ref());
                         let fc = build_turn_file_changes(
@@ -3065,6 +3629,11 @@ impl AgentHub {
                             checkpoint_backups: out.checkpoint_backups,
                             file_diff_stats: out.file_diff_stats,
                         });
+                        let used_model = if out.resolved_model.trim().is_empty() {
+                            meta.model_label.clone()
+                        } else {
+                            out.resolved_model.clone()
+                        };
                         (
                             out.reply,
                             out.thought.or_else(|| {
@@ -3073,6 +3642,7 @@ impl AgentHub {
                             p,
                             out.modified_files,
                             fc,
+                            used_model,
                         )
                     }
                     Err(err_msg) => (
@@ -3083,6 +3653,7 @@ impl AgentHub {
                         None,
                         Vec::new(),
                         Vec::new(),
+                        meta.model_label.clone(),
                     ),
                 };
 
@@ -3098,6 +3669,10 @@ impl AgentHub {
                         modified_files,
                         file_changes,
                         attachments: Vec::new(),
+                        model: Some(final_model),
+                        duration_ms: Some(elapsed_ms),
+                        route_summary: meta.route_summary,
+                        is_plan: meta.is_plan,
                     },
                 ));
             }
@@ -3176,6 +3751,10 @@ impl AgentHub {
                     modified_files: Vec::new(),
                     file_changes: Vec::new(),
                     attachments: Vec::new(),
+                    model: None,
+                    duration_ms: None,
+                    route_summary: None,
+                    is_plan: false,
                 },
             ));
             Self::finish_session_slot(&slots, &global_busy, &target_session_id);
@@ -3714,45 +4293,27 @@ mod tests {
             role: "user".to_string(),
             agent: AgentProviderKind::ClaudeCodeCli,
             content: "first prompt".to_string(),
-            thought: None,
-            checkpoint_id: None,
-            patch: None,
-            modified_files: Vec::new(),
-            file_changes: Vec::new(),
-            attachments: Vec::new(),
+            ..Default::default()
         });
         hub.messages.push(AgentChatMessage {
             role: "assistant".to_string(),
             agent: AgentProviderKind::ClaudeCodeCli,
             content: "first reply".to_string(),
-            thought: None,
-            checkpoint_id: None,
-            patch: None,
-            modified_files: Vec::new(),
-            file_changes: Vec::new(),
-            attachments: Vec::new(),
+            ..Default::default()
         });
         hub.messages.push(AgentChatMessage {
             role: "user".to_string(),
             agent: AgentProviderKind::ClaudeCodeCli,
             content: "second prompt".to_string(),
-            thought: None,
-            checkpoint_id: None,
-            patch: None,
             modified_files: vec![tmp_file.clone()],
-            file_changes: Vec::new(),
-            attachments: Vec::new(),
+            ..Default::default()
         });
         hub.messages.push(AgentChatMessage {
             role: "assistant".to_string(),
             agent: AgentProviderKind::ClaudeCodeCli,
             content: "second reply".to_string(),
-            thought: None,
-            checkpoint_id: None,
-            patch: None,
             modified_files: vec![tmp_file.clone()],
-            file_changes: Vec::new(),
-            attachments: Vec::new(),
+            ..Default::default()
         });
 
         let mut backups = HashMap::new();
@@ -3832,12 +4393,7 @@ mod tests {
             role: "user".to_string(),
             agent: AgentProviderKind::CursorCli,
             content: "持久化的第一条提问".to_string(),
-            thought: None,
-            checkpoint_id: None,
-            patch: None,
-            modified_files: Vec::new(),
-            file_changes: Vec::new(),
-            attachments: Vec::new(),
+            ..Default::default()
         });
         hub1.active_session_mut().cli_session_id = Some("cursor-chat-99".to_string());
         hub1.rename_active_session("修复支付逻辑");
@@ -3847,12 +4403,7 @@ mod tests {
             role: "user".to_string(),
             agent: AgentProviderKind::CursorCli,
             content: "第二个会话的问题".to_string(),
-            thought: None,
-            checkpoint_id: None,
-            patch: None,
-            modified_files: Vec::new(),
-            file_changes: Vec::new(),
-            attachments: Vec::new(),
+            ..Default::default()
         });
         hub1.save_history();
 
@@ -4206,6 +4757,8 @@ mod tests {
             active_provider: AgentProviderKind::CursorCli,
             active_session_idx: 0,
             next_session_seq: 2,
+            smart_dispatch_enabled: false,
+            speed_stats: HashMap::new(),
             sessions: vec![AgentSession {
                 id: "sess-compact".to_string(),
                 title: "Bloat Test".to_string(),
@@ -4219,20 +4772,13 @@ mod tests {
                         role: "user".to_string(),
                         agent: AgentProviderKind::CursorCli,
                         content: "请优化内存".to_string(),
-                        thought: None,
-                        checkpoint_id: None,
-                        patch: None,
-                        modified_files: Vec::new(),
-                        file_changes: Vec::new(),
-                        attachments: Vec::new(),
+                        ..Default::default()
                     },
                     AgentChatMessage {
                         role: "assistant".to_string(),
                         agent: AgentProviderKind::CursorCli,
                         content: "已完成优化".to_string(),
-                        thought: None,
                         checkpoint_id: Some("ckpt-15".to_string()),
-                        patch: None,
                         modified_files: vec![valid_src.clone()],
                         file_changes: vec![TurnFileChange {
                             path: valid_src.clone(),
@@ -4240,7 +4786,7 @@ mod tests {
                             removed_lines: 1,
                             before_content: Some("// duplicated huge copy".repeat(10_000)),
                         }],
-                        attachments: Vec::new(),
+                        ..Default::default()
                     },
                 ],
                 checkpoints: ckpts,
@@ -4256,6 +4802,8 @@ mod tests {
                 cli_session_mode: None,
                 cli_session_provider: None,
                 pending_fork_session: false,
+                cli_sessions_by_provider: HashMap::new(),
+                pending_plan: None,
                 changed_files: vec![
                     SessionFileChange {
                         path: valid_src.clone(),
@@ -4347,5 +4895,170 @@ mod tests {
             sanitize_generated_commit_message(with_preamble),
             "fix(agent): trim preamble and quotes"
         );
+    }
+
+    #[test]
+    fn multi_agent_switching_preserves_per_provider_sessions_and_delta_handoff() {
+        let mut hub = AgentHub::new(Path::new("."));
+        hub.messages.clear();
+        for kind in [
+            AgentProviderKind::CursorCli,
+            AgentProviderKind::ClaudeCodeCli,
+        ] {
+            if let Some(reg) = hub.providers.iter_mut().find(|p| p.kind == kind) {
+                reg.binary_path = Some(PathBuf::from("mock-cli"));
+                reg.available = true;
+                reg.supports_session_resume = true;
+            }
+        }
+        let sid = hub.active_session().id.clone();
+
+        // Turn 0..2 executed by Cursor CLI
+        hub.active_provider = AgentProviderKind::CursorCli;
+        hub.messages.push(AgentChatMessage {
+            role: "user".to_string(),
+            agent: AgentProviderKind::CursorCli,
+            content: "analyze architecture".to_string(),
+            ..Default::default()
+        });
+        hub.messages.push(AgentChatMessage {
+            role: "assistant".to_string(),
+            agent: AgentProviderKind::CursorCli,
+            content: "cursor architecture reply".to_string(),
+            model: Some("composer-2.5".to_string()),
+            ..Default::default()
+        });
+        hub.apply_cli_turn_sync_update(
+            CliTurnSyncUpdate {
+                session_id: sid.clone(),
+                user_msg_idx: 0,
+                cli_session_id: Some("cursor-sid-1".to_string()),
+                turn_mode: AgentWorkbenchMode::Agent,
+                provider_kind: AgentProviderKind::CursorCli,
+                checkpoint_backups: HashMap::new(),
+                file_diff_stats: HashMap::new(),
+            },
+            &sid,
+        );
+
+        // Switch to Claude CLI: cannot resume Cursor's session, gets FullCrossAgentHandoff
+        let info_to_claude = hub.switch_active_provider(AgentProviderKind::ClaudeCodeCli);
+        assert_eq!(info_to_claude.history_turns, 2);
+        assert!(!info_to_claude.will_resume_native);
+        match hub.resolve_execution_backend_for(AgentWorkbenchMode::Agent, true) {
+            ExecutionBackend::Cli(p) => assert_eq!(p.resume_session_id, None),
+            _ => panic!("expected CLI backend"),
+        }
+
+        // Turn 2..4 executed by Claude CLI
+        hub.messages.push(AgentChatMessage {
+            role: "user".to_string(),
+            agent: AgentProviderKind::ClaudeCodeCli,
+            content: "implement module".to_string(),
+            ..Default::default()
+        });
+        hub.messages.push(AgentChatMessage {
+            role: "assistant".to_string(),
+            agent: AgentProviderKind::ClaudeCodeCli,
+            content: "claude implemented step 1".to_string(),
+            model: Some("sonnet".to_string()),
+            ..Default::default()
+        });
+        hub.apply_cli_turn_sync_update(
+            CliTurnSyncUpdate {
+                session_id: sid.clone(),
+                user_msg_idx: 2,
+                cli_session_id: Some("claude-sid-2".to_string()),
+                turn_mode: AgentWorkbenchMode::Agent,
+                provider_kind: AgentProviderKind::ClaudeCodeCli,
+                checkpoint_backups: HashMap::new(),
+                file_diff_stats: HashMap::new(),
+            },
+            &sid,
+        );
+
+        // Switch BACK to Cursor CLI: preserves `cursor-sid-1` AND reports 2 missed turns for delta handoff!
+        let info_back_cursor = hub.switch_active_provider(AgentProviderKind::CursorCli);
+        assert!(info_back_cursor.will_resume_native);
+        assert_eq!(info_back_cursor.missed_turns_for_target, 2);
+        match hub.resolve_execution_backend_for(AgentWorkbenchMode::Agent, true) {
+            ExecutionBackend::Cli(p) => {
+                assert_eq!(p.resume_session_id.as_deref(), Some("cursor-sid-1"));
+            }
+            _ => panic!("expected CLI backend"),
+        }
+    }
+
+    #[test]
+    fn smart_dispatch_routes_plan_first_and_records_telemetry() {
+        let mut hub = AgentHub::new(Path::new("."));
+        hub.messages.clear();
+        hub.smart_dispatch_enabled = true;
+        for reg in &mut hub.providers {
+            reg.available = false;
+            reg.binary_path = None;
+        }
+        if let Some(agy) = hub
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == AgentProviderKind::GoogleAntigravityAcp)
+        {
+            agy.available = true;
+            agy.binary_path = Some(PathBuf::from("agy.exe"));
+            agy.discovered_models = vec!["Gemini 3.8 Flash (High)".to_string()];
+            agy.exact_model_catalog = vec!["Gemini 3.8 Flash (High)".to_string()];
+            agy.active_model = "Gemini 3.8 Flash (High)".to_string();
+        }
+        if let Some(claude) = hub
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == AgentProviderKind::ClaudeCodeCli)
+        {
+            claude.available = true;
+            claude.binary_path = Some(PathBuf::from("claude.cmd"));
+            claude.discovered_models = vec!["claude-opus-5-5".to_string()];
+            claude.exact_model_catalog = vec!["claude-opus-5-5".to_string()];
+            claude.active_model = "claude-opus-5-5".to_string();
+        }
+
+        let preview = hub
+            .preview_smart_route("帮我新增一个多 Agent 智能调度模块", AgentWorkbenchMode::Agent)
+            .expect("should produce smart route preview");
+        assert_eq!(preview.provider, AgentProviderKind::GoogleAntigravityAcp);
+        assert_eq!(preview.mode, AgentWorkbenchMode::Ask);
+        assert!(preview.is_plan_first);
+
+        // 模拟一条 Plan-First 回复进入 inbox，poll 后自动记录耗时遥测并填充 pending_plan
+        let sid = hub.active_session().id.clone();
+        hub.active_session_mut().pending_plan = Some(AgentPendingPlan {
+            requirement: "新增智能调度模块".to_string(),
+            plan_text: String::new(),
+            planner_agent: AgentProviderKind::GoogleAntigravityAcp,
+            planner_model: "Gemini 3.8 Flash (High)".to_string(),
+            plan_msg_idx: 1,
+            executed: false,
+        });
+        hub.async_inbox.lock().push((
+            sid,
+            AgentChatMessage {
+                role: "assistant".to_string(),
+                agent: AgentProviderKind::GoogleAntigravityAcp,
+                content: "1. 创建 router.rs\n2. 接入 hub.rs".to_string(),
+                model: Some("Gemini 3.8 Flash (High)".to_string()),
+                duration_ms: Some(1800),
+                route_summary: Some(preview.reason.clone()),
+                is_plan: true,
+                ..Default::default()
+            },
+        ));
+        assert!(hub.poll_async_messages());
+        assert_eq!(
+            hub.provider_speed_badge(AgentProviderKind::GoogleAntigravityAcp)
+                .as_deref(),
+            Some("1.8s")
+        );
+        let plan = hub.active_session().pending_plan.as_ref().unwrap();
+        assert!(!plan.executed);
+        assert!(plan.plan_text.contains("router.rs"));
     }
 }

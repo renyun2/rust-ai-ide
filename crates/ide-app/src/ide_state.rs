@@ -966,6 +966,11 @@ pub enum HitAction {
     // Multi-Agent 与内联编辑 / AI 编辑台补丁交互
     SelectAgentProvider(AgentProviderKind),
     ToggleAgentProviderPopup,
+    ToggleSmartDispatch,
+    ExecutePendingPlan {
+        msg_idx: usize,
+        smart_route: bool,
+    },
     ToggleAgentModelPopup,
     FocusAgentModelSearch,
     ClearAgentModelSearch,
@@ -2443,6 +2448,7 @@ impl IdeApplicationState {
             self.mobile_sdk_edited_locally = false;
             self.sync_mobile_sdk_inputs();
             self.agent_hub.active_provider = gs.active_provider;
+            self.agent_hub.smart_dispatch_enabled = gs.smart_dispatch_enabled;
             self.agent_mode = self.agent_hub.normalize_mode_for_active(gs.agent_mode);
         }
 
@@ -2538,6 +2544,7 @@ impl IdeApplicationState {
             attach_active_context: self.attach_active_context,
             agent_mode: self.agent_mode,
             active_provider: self.agent_hub.active_provider,
+            smart_dispatch_enabled: self.agent_hub.smart_dispatch_enabled,
             provider_prefs,
             ai_api_config: Some(self.agent_hub.api_config.clone()),
             mobile_sdk: persisted_mobile_sdk,
@@ -6083,16 +6090,26 @@ impl IdeApplicationState {
         }
         self.agent_hub
             .submit_workbench_prompt(&prompt, self.agent_mode, ctx.as_ref());
+        self.agent_mode = self.agent_hub.normalize_mode_for_active(self.agent_mode);
+        self.ai_cfg_model.set_text(&self.agent_hub.active_model());
         self.reveal_active_session_tab();
         self.right_agent_open = true;
         self.right_panel_tab = RightPanelTab::Chat;
         self.agent_scroll = usize::MAX;
         self.agent_chat_signature_salt = self.agent_chat_signature_salt.wrapping_add(1);
-        self.status_notification = format!(
-            "已发送至 {} ({})",
-            self.agent_hub.active_provider.display_name(),
-            self.agent_mode.label()
-        );
+        self.status_notification = if self.agent_hub.smart_dispatch_enabled {
+            format!(
+                "⚡ 智能调度 -> {} ({})",
+                self.agent_hub.active_provider.display_name(),
+                self.agent_hub.active_model(),
+            )
+        } else {
+            format!(
+                "已发送至 {} ({})",
+                self.agent_hub.active_provider.display_name(),
+                self.agent_mode.label()
+            )
+        };
     }
 
     pub fn create_new_agent_session(&mut self) {
@@ -10400,6 +10417,7 @@ impl IdeApplicationState {
         match &act {
             HitAction::ToggleAgentProviderPopup
             | HitAction::SelectAgentProvider(_)
+            | HitAction::ToggleSmartDispatch
             | HitAction::RefreshLocalCliAgents => {}
             _ => self.agent_provider_popup_open = false,
         }
@@ -11127,7 +11145,7 @@ impl IdeApplicationState {
             }
             HitAction::SelectAgentProvider(provider) => {
                 let in_ai_cfg_modal = matches!(self.focus, FocusTarget::AiConfigModal(_));
-                self.agent_hub.active_provider = provider;
+                let handoff = self.agent_hub.switch_active_provider(provider);
                 self.agent_mode = self.agent_hub.normalize_mode_for_active(self.agent_mode);
                 self.agent_provider_popup_open = false;
                 self.close_agent_model_popup();
@@ -11140,13 +11158,121 @@ impl IdeApplicationState {
                     FocusTarget::AgentChatInput
                 };
                 self.touch_caret_activity();
-                self.status_notification = format!(
-                    "已切换本地 CLI 智能体: {} · 当前模型: {} · 模式: {}",
-                    provider.display_name(),
-                    self.agent_hub.active_model(),
-                    self.agent_mode.label()
-                );
+                self.status_notification = if handoff.history_turns > 0 {
+                    let sync_desc = if handoff.will_resume_native && handoff.missed_turns_for_target == 0 {
+                        self.tr("原生会话无缝续接", "native resume").to_string()
+                    } else if handoff.will_resume_native {
+                        match self.ui_lang {
+                            UiLanguage::ZhCn => format!(
+                                "恢复原生会话 + 增量衔接 {} 条跨 Agent 对话",
+                                handoff.missed_turns_for_target
+                            ),
+                            UiLanguage::EnUs => format!(
+                                "native resume + {} delta turns",
+                                handoff.missed_turns_for_target
+                            ),
+                        }
+                    } else {
+                        match self.ui_lang {
+                            UiLanguage::ZhCn => format!(
+                                "自动衔接前序 {} 条对话{}",
+                                handoff.history_turns,
+                                if handoff.changed_files_count > 0 {
+                                    format!("与 {} 个改动文件", handoff.changed_files_count)
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            UiLanguage::EnUs => format!(
+                                "handoff {} prior turns{}",
+                                handoff.history_turns,
+                                if handoff.changed_files_count > 0 {
+                                    format!(" & {} changed files", handoff.changed_files_count)
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                        }
+                    };
+                    format!(
+                        "⇄ {}: {} ({}) · {}",
+                        self.tr("已切换", "Switched"),
+                        provider.compact_name(),
+                        self.agent_hub.active_model(),
+                        sync_desc,
+                    )
+                } else {
+                    format!(
+                        "已切换本地 CLI 智能体: {} · 当前模型: {} · 模式: {}",
+                        provider.display_name(),
+                        self.agent_hub.active_model(),
+                        self.agent_mode.label()
+                    )
+                };
                 self.save_global_settings();
+            }
+            HitAction::ToggleSmartDispatch => {
+                let enabled = self.agent_hub.toggle_smart_dispatch();
+                self.agent_chat_signature_salt = self.agent_chat_signature_salt.wrapping_add(1);
+                self.status_notification = if enabled {
+                    self.tr(
+                        "⚡ 已开启智能调度：发布需求将按 Agent 与模型速度优先出方案（只读）",
+                        "⚡ Smart Dispatch ON: requirements route to fastest Agent/Model for a read-only plan first",
+                    )
+                    .to_string()
+                } else {
+                    self.tr(
+                        "已关闭智能调度：将直接使用当前选定的 Agent 与模型",
+                        "Smart Dispatch OFF: using manually selected Agent & Model",
+                    )
+                    .to_string()
+                };
+                self.save_global_settings();
+            }
+            HitAction::ExecutePendingPlan {
+                msg_idx,
+                smart_route,
+            } => {
+                let ctx = if self.attach_active_context {
+                    self.build_active_ide_code_context()
+                } else {
+                    None
+                };
+                if !self.agent_hub.is_active_session_busy() {
+                    let decision =
+                        self.agent_hub
+                            .execute_pending_plan(msg_idx, smart_route, ctx.as_ref());
+                    self.agent_mode = self
+                        .agent_hub
+                        .normalize_mode_for_active(AgentWorkbenchMode::Agent);
+                    self.ai_cfg_model.set_text(&self.agent_hub.active_model());
+                    self.reveal_active_session_tab();
+                    self.right_agent_open = true;
+                    self.right_panel_tab = RightPanelTab::Chat;
+                    self.agent_scroll = usize::MAX;
+                    self.agent_chat_signature_salt = self.agent_chat_signature_salt.wrapping_add(1);
+                    self.status_notification = if let Some(d) = decision {
+                        format!(
+                            "▶ 已按方案智能路由至 {} ({}) 开始实施",
+                            d.provider.compact_name(),
+                            self.agent_hub.active_model()
+                        )
+                    } else {
+                        format!(
+                            "▶ 已调度当前 {} ({}) 按方案开始实施",
+                            self.agent_hub.active_provider.compact_name(),
+                            self.agent_hub.active_model()
+                        )
+                    };
+                    self.save_global_settings();
+                } else {
+                    self.status_notification = self
+                        .tr(
+                            "当前会话正在处理中，请稍候再执行方案",
+                            "Session is busy; wait for current turn to finish",
+                        )
+                        .to_string();
+                }
             }
             HitAction::ToggleAgentProviderPopup => {
                 self.agent_provider_popup_open = !self.agent_provider_popup_open;
@@ -26313,6 +26439,7 @@ mod tests {
             modified_files: vec![cargo_toml.clone()],
             file_changes: Vec::new(),
             attachments: Vec::new(),
+            ..Default::default()
         });
 
         state.render(&mut canvas);
@@ -26712,6 +26839,7 @@ mod tests {
                 modified_files: Vec::new(),
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
         state
             .agent_hub
@@ -26726,6 +26854,7 @@ mod tests {
                 modified_files: Vec::new(),
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
         state.render(&mut canvas);
         assert!(state
@@ -26825,6 +26954,7 @@ mod tests {
                 modified_files: Vec::new(),
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
         state
             .agent_hub
@@ -26839,6 +26969,7 @@ mod tests {
                 modified_files: vec![changed_path.clone()],
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
         state
             .agent_hub
@@ -27000,6 +27131,7 @@ mod tests {
                 modified_files: Vec::new(),
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
         state1.agent_hub.active_session_mut().draft_prompt = "alpha draft".to_string();
         state1.save_all_persisted_state();
@@ -27020,6 +27152,7 @@ mod tests {
                 modified_files: Vec::new(),
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
         state1.save_all_persisted_state();
 
@@ -27245,6 +27378,7 @@ mod tests {
                 modified_files: Vec::new(),
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
 
         let mut canvas = SurfaceCanvas::new(1400, 900);
@@ -27350,6 +27484,7 @@ mod tests {
                     before_content: Some("[package]\nname = \"old\"\n".to_string()),
                 }],
                 attachments: Vec::new(),
+                ..Default::default()
             });
         state
             .agent_hub
@@ -28130,6 +28265,7 @@ mod tests {
                 modified_files: Vec::new(),
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
+                ..Default::default()
             });
 
         // Expand code block inside user message (collapsed by default) to inspect wrapped code lines
@@ -28551,6 +28687,7 @@ mod tests {
             file_changes: Vec::new(),
             attachments: Vec::new(),
             checkpoint_id: None,
+            ..Default::default()
         });
         state.agent_hub.messages.push(ide_agent_hub::AgentChatMessage {
             role: "assistant".to_string(),
@@ -28562,6 +28699,7 @@ mod tests {
             file_changes: Vec::new(),
             attachments: Vec::new(),
             checkpoint_id: None,
+            ..Default::default()
         });
 
         state.render(&mut canvas);
@@ -28830,6 +28968,7 @@ mod tests {
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
                 checkpoint_id: None,
+                ..Default::default()
             });
             state.agent_hub.messages.push(ide_agent_hub::AgentChatMessage {
                 role: "assistant".to_string(),
@@ -28843,6 +28982,7 @@ mod tests {
                 file_changes: Vec::new(),
                 attachments: Vec::new(),
                 checkpoint_id: None,
+                ..Default::default()
             });
         }
 
@@ -29182,6 +29322,7 @@ fn hello() {}
             modified_files: Vec::new(),
             file_changes: Vec::new(),
             attachments: Vec::new(),
+            ..Default::default()
         });
 
         state.open_file(md_path.clone());
@@ -30203,5 +30344,86 @@ fn hello() {}
         assert!(state.active_loading_file_id.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smart_dispatch_toggle_plan_actions_and_handoff_status_render_cleanly() {
+        let mut state = IdeApplicationState::new(PathBuf::from("."));
+        let mut canvas = SurfaceCanvas::new(1560, 940);
+        state.right_agent_open = true;
+        state.right_panel_tab = RightPanelTab::Chat;
+        state.agent_hub.messages.clear();
+
+        // 1. Composer 顶部包含「智能调度」开关胶囊，点击可开启并刷新提示
+        state.render(&mut canvas);
+        let (smart_rect, _) = state
+            .hit_regions
+            .iter()
+            .find(|(_, a)| matches!(a, HitAction::ToggleSmartDispatch))
+            .cloned()
+            .expect("smart dispatch pill in composer");
+        assert!(!state.agent_hub.smart_dispatch_enabled);
+        state.handle_mouse_click_with_mods(smart_rect.x + 4, smart_rect.y + 4, false, &canvas);
+        assert!(state.agent_hub.smart_dispatch_enabled);
+
+        // 2. Plan-First 方案消息自动展示路由标签与「智能路由执行 / 用当前 Agent 执行」操作按钮
+        state.agent_hub.messages.push(ide_agent_hub::AgentChatMessage {
+            role: "user".to_string(),
+            agent: AgentProviderKind::GoogleAntigravityAcp,
+            content: "帮我加一个智能调度机器人".to_string(),
+            ..Default::default()
+        });
+        let plan_msg_idx = state.agent_hub.messages.len();
+        state.agent_hub.messages.push(ide_agent_hub::AgentChatMessage {
+            role: "assistant".to_string(),
+            agent: AgentProviderKind::GoogleAntigravityAcp,
+            content: "### 实施方案\n1. 新建 router.rs\n2. 接入 hub.rs".to_string(),
+            model: Some("Gemini 3.8 Flash (High)".to_string()),
+            duration_ms: Some(1650),
+            route_summary: Some("⚡ 智能调度 · Stage 1 只读方案 -> Antigravity / Gemini 3.8 Flash (High)".to_string()),
+            is_plan: true,
+            ..Default::default()
+        });
+        state.agent_hub.active_session_mut().pending_plan = Some(ide_agent_hub::AgentPendingPlan {
+            requirement: "加一个智能调度机器人".to_string(),
+            plan_text: "### 实施方案\n1. 新建 router.rs\n2. 接入 hub.rs".to_string(),
+            planner_agent: AgentProviderKind::GoogleAntigravityAcp,
+            planner_model: "Gemini 3.8 Flash (High)".to_string(),
+            plan_msg_idx,
+            executed: false,
+        });
+
+        state.render(&mut canvas);
+        assert!(state.hit_regions.iter().any(|(_, a)| matches!(
+            a,
+            HitAction::ExecutePendingPlan {
+                msg_idx,
+                smart_route: true
+            } if *msg_idx == plan_msg_idx
+        )));
+        assert!(state.hit_regions.iter().any(|(_, a)| matches!(
+            a,
+            HitAction::ExecutePendingPlan {
+                msg_idx,
+                smart_route: false
+            } if *msg_idx == plan_msg_idx
+        )));
+
+        // 3. 切换至另一个 Agent 时，status_notification 展示多 Agent 上下文衔接提示
+        state.agent_provider_popup_open = true;
+        state.render(&mut canvas);
+        let (claude_row, _) = state
+            .hit_regions
+            .iter()
+            .find(|(_, a)| matches!(a, HitAction::SelectAgentProvider(AgentProviderKind::ClaudeCodeCli)))
+            .cloned()
+            .expect("claude provider row");
+        state.handle_mouse_click_with_mods(claude_row.x + 6, claude_row.y + 6, false, &canvas);
+        assert_eq!(state.agent_hub.active_provider, AgentProviderKind::ClaudeCodeCli);
+        assert!(
+            state.status_notification.contains("2") || state.status_notification.contains("handoff"),
+            "unexpected status_notification: {}",
+            state.status_notification
+        );
     }
 }

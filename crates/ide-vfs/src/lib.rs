@@ -1643,13 +1643,15 @@ pub struct FileTreeEntry {
     pub language: LanguageId,
 }
 
-/// 可交互文件树状态管理器（支持任意目录点击展开/折叠、新建文件、新建目录、删除、重命名）
+/// 可交互文件树状态管理器（支持任意目录点击展开/折叠、紧凑中间目录、新建文件、新建目录、删除、重命名）
 #[derive(Debug, Clone)]
 pub struct ProjectTreeState {
     pub root: PathBuf,
     pub expanded_dirs: BTreeSet<PathBuf>,
     pub selected_path: Option<PathBuf>,
     pub visible_entries: Vec<FileTreeEntry>,
+    pub compact_middle_packages: bool,
+    pub show_hidden_files: bool,
 }
 
 impl ProjectTreeState {
@@ -1693,9 +1695,25 @@ impl ProjectTreeState {
             expanded_dirs,
             selected_path: None,
             visible_entries: Vec::new(),
+            compact_middle_packages: false,
+            show_hidden_files: true,
         };
         tree.rebuild();
         tree
+    }
+
+    pub fn set_compact_middle_packages(&mut self, compact: bool) {
+        if self.compact_middle_packages != compact {
+            self.compact_middle_packages = compact;
+            self.rebuild();
+        }
+    }
+
+    pub fn set_show_hidden_files(&mut self, show: bool) {
+        if self.show_hidden_files != show {
+            self.show_hidden_files = show;
+            self.rebuild();
+        }
     }
 
     pub fn rebuild(&mut self) {
@@ -1976,11 +1994,53 @@ impl ProjectTreeState {
             ) {
                 continue;
             }
-            let path = child.path();
+            if !self.show_hidden_files && name.starts_with('.') {
+                continue;
+            }
+            let mut path = child.path();
             let is_dir = child.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let expanded = is_dir && self.expanded_dirs.contains(&path);
+            let mut display_name = name;
+            let mut expanded = is_dir && self.expanded_dirs.contains(&path);
+
+            if is_dir && self.compact_middle_packages {
+                let mut hops = 0usize;
+                while hops < 8 {
+                    let Ok(rd) = fs::read_dir(&path) else {
+                        break;
+                    };
+                    let mut sub_items: Vec<(String, PathBuf, bool)> = Vec::new();
+                    for sub in rd.flatten() {
+                        let sn = sub.file_name().to_string_lossy().to_string();
+                        if matches!(
+                            sn.as_str(),
+                            ".git" | "target" | "node_modules" | "__pycache__" | ".venv"
+                        ) {
+                            continue;
+                        }
+                        if !self.show_hidden_files && sn.starts_with('.') {
+                            continue;
+                        }
+                        let sd = sub.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        sub_items.push((sn, sub.path(), sd));
+                        if sub_items.len() > 1 {
+                            break;
+                        }
+                    }
+                    if sub_items.len() == 1 && sub_items[0].2 {
+                        let (next_name, next_path, _) = sub_items.remove(0);
+                        display_name.push('/');
+                        display_name.push_str(&next_name);
+                        expanded = expanded || self.expanded_dirs.contains(&next_path);
+                        path = next_path;
+                        hops += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
             self.visible_entries.push(FileTreeEntry {
-                name,
+                name: display_name,
                 language: LanguageId::from_path(&path),
                 path: path.clone(),
                 is_dir,

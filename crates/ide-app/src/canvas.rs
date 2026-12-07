@@ -2647,11 +2647,13 @@ impl SurfaceCanvas {
             return rect;
         }
         let inner_pad = 2i32;
-        let max_w = (rect.w - inner_pad * 2).max(1) as f32;
-        let max_h = (rect.h - inner_pad * 2).max(1) as f32;
+        let max_w_i = (rect.w - inner_pad * 2).max(1);
+        let max_h_i = (rect.h - inner_pad * 2).max(1);
+        let max_w = max_w_i as f32;
+        let max_h = max_h_i as f32;
         let scale_fit = (max_w / img_w as f32).min(max_h / img_h as f32);
-        let draw_w = ((img_w as f32 * scale_fit).round() as i32).clamp(1, rect.w - inner_pad * 2);
-        let draw_h = ((img_h as f32 * scale_fit).round() as i32).clamp(1, rect.h - inner_pad * 2);
+        let draw_w = ((img_w as f32 * scale_fit).round() as i32).clamp(1, max_w_i);
+        let draw_h = ((img_h as f32 * scale_fit).round() as i32).clamp(1, max_h_i);
         let draw_x = rect.x + (rect.w - draw_w) / 2;
         let draw_y = rect.y + (rect.h - draw_h) / 2;
         let fitted = Rect::new(draw_x, draw_y, draw_w, draw_h);

@@ -21,9 +21,9 @@ impl ThemeKind {
 
     pub fn display_name(&self) -> &'static str {
         match self {
-            Self::IslandsDark => "JetBrains Dark (Islands)",
+            Self::IslandsDark => "Islands Dark",
             Self::DarculaClassic => "Darcula Classic",
-            Self::IslandsLight => "IntelliJ Light (Islands)",
+            Self::IslandsLight => "Islands Light",
         }
     }
 
@@ -98,22 +98,22 @@ impl IdeaTheme {
     pub const fn jetbrains_islands_dark() -> Self {
         Self {
             kind: ThemeKind::IslandsDark,
-            window_bg: 0x1E1F22,
-            main_toolbar_bg: 0x1E1F22,
-            tool_stripe_bg: 0x1E1F22,
-            panel_bg: 0x2B2D30,
-            panel_header_bg: 0x2B2D30,
+            window_bg: 0x16171A,
+            main_toolbar_bg: 0x16171A,
+            tool_stripe_bg: 0x16171A,
+            panel_bg: 0x202226,
+            panel_header_bg: 0x27292F,
             editor_bg: 0x1E1F22,
             editor_gutter_bg: 0x1E1F22,
             editor_current_line_bg: 0x26282E,
             editor_selection_bg: 0x214283,
-            tab_active_bg: 0x1E1F22,
-            tab_inactive_bg: 0x2B2D30,
+            tab_active_bg: 0x2A2D33,
+            tab_inactive_bg: 0x1E1F22,
             tab_underline_accent: 0x3574F0,
-            border_color: 0x393B40,
+            border_color: 0x2E3138,
             splitter_hover_color: 0x3574F0,
-            status_bar_bg: 0x1E1F22,
-            popup_bg: 0x2B2D30,
+            status_bar_bg: 0x16171A,
+            popup_bg: 0x25272D,
             popup_hover_bg: 0x2E436E,
             text_primary: 0xDFE1E5,
             text_secondary: 0xB4B8BF,
@@ -184,21 +184,21 @@ impl IdeaTheme {
     pub const fn jetbrains_islands_light() -> Self {
         Self {
             kind: ThemeKind::IslandsLight,
-            window_bg: 0xEBECF0,
-            main_toolbar_bg: 0xEBECF0,
-            tool_stripe_bg: 0xEBECF0,
+            window_bg: 0xE7E9EE,
+            main_toolbar_bg: 0xE7E9EE,
+            tool_stripe_bg: 0xE7E9EE,
             panel_bg: 0xF7F8FA,
-            panel_header_bg: 0xF2F3F5,
+            panel_header_bg: 0xEEF0F5,
             editor_bg: 0xFFFFFF,
-            editor_gutter_bg: 0xF7F8FA,
+            editor_gutter_bg: 0xFFFFFF,
             editor_current_line_bg: 0xF5F8FE,
             editor_selection_bg: 0xD4E2FF,
-            tab_active_bg: 0xFFFFFF,
-            tab_inactive_bg: 0xEBECF0,
+            tab_active_bg: 0xEEF1F7,
+            tab_inactive_bg: 0xFFFFFF,
             tab_underline_accent: 0x3574F0,
-            border_color: 0xD3D5DB,
+            border_color: 0xD4D7E0,
             splitter_hover_color: 0x3574F0,
-            status_bar_bg: 0xEBECF0,
+            status_bar_bg: 0xE7E9EE,
             popup_bg: 0xFFFFFF,
             popup_hover_bg: 0xDFE8FF,
             text_primary: 0x1E1F22,
@@ -453,6 +453,46 @@ impl LanguageId {
     pub fn is_sfc_or_html(&self) -> bool {
         matches!(self, Self::Vue | Self::Svelte | Self::Astro | Self::Html)
     }
+
+    pub fn is_component_sfc(&self) -> bool {
+        matches!(self, Self::Vue | Self::Svelte | Self::Astro)
+    }
+
+    /// 判断两种语言是否同属同一跨文件引用生态（如 Vue/Svelte/Astro/HTML 与 TS/JS 互通）
+    pub fn is_same_ecosystem(&self, other: Self) -> bool {
+        if *self == other {
+            return true;
+        }
+        let is_web = |l: Self| {
+            matches!(
+                l,
+                Self::TypeScript
+                    | Self::JavaScript
+                    | Self::Vue
+                    | Self::Svelte
+                    | Self::Astro
+                    | Self::Html
+            )
+        };
+        if is_web(*self) && is_web(other) {
+            return true;
+        }
+        matches!(
+            (*self, other),
+            (Self::C, Self::Cpp)
+                | (Self::Cpp, Self::C)
+                | (Self::Java, Self::Kotlin)
+                | (Self::Kotlin, Self::Java)
+        )
+    }
+
+    /// 是否为源码/模板语言（区别于纯数据/文档文件如 JSON/Markdown/YAML，避免锁文件污染代码引用索引）
+    pub fn is_code_language(&self) -> bool {
+        !matches!(
+            self,
+            Self::Json | Self::Toml | Self::Yaml | Self::Xml | Self::Markdown | Self::PlainText
+        )
+    }
 }
 
 /// 快捷键映射方案（支持 IntelliJ IDEA 默认方案与 Eclipse 经典方案）
@@ -603,7 +643,7 @@ impl UiLanguage {
     }
 }
 
-/// 顶部主菜单分类（对齐 IntelliJ IDEA Main Menu，支持中英文国际化）
+/// 顶部主菜单分类（对齐最新 IntelliJ IDEA Islands UI Main Menu，支持中英文国际化）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MainMenuCategory {
     File,
@@ -612,9 +652,10 @@ pub enum MainMenuCategory {
     Navigate,
     Code,
     Refactor,
+    Build,
     Run,
-    Git,
     Tools,
+    Git,
     Window,
     Help,
 }
@@ -628,9 +669,10 @@ impl MainMenuCategory {
             Self::Navigate,
             Self::Code,
             Self::Refactor,
+            Self::Build,
             Self::Run,
-            Self::Git,
             Self::Tools,
+            Self::Git,
             Self::Window,
             Self::Help,
         ]
@@ -654,12 +696,14 @@ impl MainMenuCategory {
             (Self::Code, UiLanguage::EnUs) => "Code",
             (Self::Refactor, UiLanguage::ZhCn) => "重构",
             (Self::Refactor, UiLanguage::EnUs) => "Refactor",
+            (Self::Build, UiLanguage::ZhCn) => "构建",
+            (Self::Build, UiLanguage::EnUs) => "Build",
             (Self::Run, UiLanguage::ZhCn) => "运行",
             (Self::Run, UiLanguage::EnUs) => "Run",
-            (Self::Git, UiLanguage::ZhCn) => "Git",
-            (Self::Git, UiLanguage::EnUs) => "Git",
             (Self::Tools, UiLanguage::ZhCn) => "工具",
             (Self::Tools, UiLanguage::EnUs) => "Tools",
+            (Self::Git, UiLanguage::ZhCn) => "Git",
+            (Self::Git, UiLanguage::EnUs) => "Git",
             (Self::Window, UiLanguage::ZhCn) => "窗口",
             (Self::Window, UiLanguage::EnUs) => "Window",
             (Self::Help, UiLanguage::ZhCn) => "帮助",
@@ -680,11 +724,12 @@ impl MainMenuCategory {
     pub fn entries(&self) -> Vec<MenuEntry> {
         match self {
             Self::File => vec![
-                MenuEntry::Action(IdeAction::OpenFolder),
-                MenuEntry::Action(IdeAction::OpenFromGitRepo),
-                MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::NewFileInProject),
                 MenuEntry::Action(IdeAction::NewFolderInProject),
+                MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::OpenFolder),
+                MenuEntry::Action(IdeAction::OpenFromGitRepo),
+                MenuEntry::Action(IdeAction::OpenRecentProjects),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::SaveActiveFile),
                 MenuEntry::Action(IdeAction::CloseActiveTab),
@@ -695,10 +740,12 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::UndoEdit),
                 MenuEntry::Action(IdeAction::RedoEdit),
                 MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::FindInActiveFile),
+                MenuEntry::Action(IdeAction::ReplaceInActiveFile),
+                MenuEntry::Action(IdeAction::FindInFiles),
+                MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::DuplicateLine),
                 MenuEntry::Action(IdeAction::DeleteLine),
-                MenuEntry::Separator,
-                MenuEntry::Action(IdeAction::FindInFiles),
             ],
             Self::View => vec![
                 MenuEntry::Action(IdeAction::ToggleProjectWindow),
@@ -706,7 +753,11 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::ToggleStructureWindow),
                 MenuEntry::Action(IdeAction::ToggleAgentHubWindow),
                 MenuEntry::Action(IdeAction::ToggleTerminalWindow),
+                MenuEntry::Action(IdeAction::ToggleProblemsWindow),
+                MenuEntry::Action(IdeAction::ToggleDebugWindow),
+                MenuEntry::Action(IdeAction::GitShowLog),
                 MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::ToggleMainMenuBar),
                 MenuEntry::Action(IdeAction::ZoomInUi),
                 MenuEntry::Action(IdeAction::ZoomOutUi),
                 MenuEntry::Action(IdeAction::ResetUiZoom),
@@ -718,20 +769,37 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::SearchEverywhere),
                 MenuEntry::Action(IdeAction::GoToFile),
                 MenuEntry::Action(IdeAction::FindAction),
+                MenuEntry::Action(IdeAction::GoToLine),
+                MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::NavigateBack),
+                MenuEntry::Action(IdeAction::NavigateForward),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::GoToDeclaration),
+                MenuEntry::Action(IdeAction::LocateInProjectView),
             ],
             Self::Code => vec![
+                MenuEntry::Action(IdeAction::ShowIntentionActions),
+                MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::ToggleLineComment),
                 MenuEntry::Action(IdeAction::ReformatCode),
             ],
-            Self::Refactor => vec![MenuEntry::Action(IdeAction::RenameSymbol)],
+            Self::Refactor => vec![
+                MenuEntry::Action(IdeAction::RenameSymbol),
+                MenuEntry::Action(IdeAction::DeleteSelectedPath),
+            ],
+            Self::Build => vec![
+                MenuEntry::Action(IdeAction::BuildProject),
+                MenuEntry::Action(IdeAction::RunActiveConfig),
+                MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::ToggleProblemsWindow),
+            ],
             Self::Run => vec![
                 MenuEntry::Action(IdeAction::RunActiveConfig),
                 MenuEntry::Action(IdeAction::RunCurrentFile),
                 MenuEntry::Action(IdeAction::DebugActiveConfig),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::ToggleBreakpoint),
+                MenuEntry::Action(IdeAction::ToggleDebugWindow),
             ],
             Self::Git => vec![
                 MenuEntry::Action(IdeAction::GitCommitPopup),
@@ -761,19 +829,25 @@ impl MainMenuCategory {
             ],
             Self::Tools => vec![
                 MenuEntry::Action(IdeAction::CheckMobileDevicesAndSdk),
+                MenuEntry::Action(IdeAction::ToggleTerminalWindow),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::SwitchToAntigravity),
                 MenuEntry::Action(IdeAction::SwitchToClaudeCode),
                 MenuEntry::Action(IdeAction::SwitchToCodexCli),
+                MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::RevertLastCheckpoint),
             ],
             Self::Window => vec![
                 MenuEntry::Action(IdeAction::WidenLeftPanel),
                 MenuEntry::Action(IdeAction::NarrowLeftPanel),
                 MenuEntry::Action(IdeAction::WidenRightPanel),
                 MenuEntry::Action(IdeAction::RaiseBottomPanel),
+                MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::ResetDefaultLayout),
             ],
             Self::Help => vec![
                 MenuEntry::Action(IdeAction::FindAction),
+                MenuEntry::Action(IdeAction::OpenKeymapSettings),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::SwitchUiLanguage),
                 MenuEntry::Action(IdeAction::OpenSettingsModal),
@@ -795,11 +869,18 @@ pub enum IdeAction {
     SearchEverywhere,        // Double Shift
     FindAction,              // Ctrl+Shift+A
     GoToFile,                // Ctrl+Shift+N / Ctrl+P
+    FindInActiveFile,        // Ctrl+F
+    ReplaceInActiveFile,     // Ctrl+R
     FindInFiles,             // Ctrl+Shift+F
+    GoToLine,                // Ctrl+G
+    NavigateBack,            // Ctrl+Alt+Left
+    NavigateForward,         // Ctrl+Alt+Right
     GoToDeclaration,         // Ctrl+B
+    LocateInProjectView,     // Alt+F1
     // 文件与工作区/项目树操作
     OpenFolder,              // Ctrl+O
     OpenFromGitRepo,
+    OpenRecentProjects,
     NewFileInProject,        // Alt+Insert / Ctrl+N
     NewFolderInProject,      // Ctrl+Alt+N
     DeleteSelectedPath,      // Delete
@@ -823,7 +904,8 @@ pub enum IdeAction {
     SwitchToAntigravity,
     SwitchToClaudeCode,
     SwitchToCodexCli,
-    // 运行与调试 (Run / Debug)
+    // 构建、运行与调试 (Build / Run / Debug)
+    BuildProject,            // Ctrl+F9
     RunActiveConfig,         // Shift+F10
     RunCurrentFile,          // Ctrl+Shift+F10
     DebugActiveConfig,       // Shift+F9
@@ -855,7 +937,11 @@ pub enum IdeAction {
     ToggleStructureWindow,   // Alt+7
     ToggleAgentHubWindow,    // Alt+8
     ToggleTerminalWindow,    // Alt+F12
+    ToggleProblemsWindow,    // Alt+6
+    ToggleDebugWindow,       // Alt+5
+    ToggleMainMenuBar,
     OpenSettingsModal,       // Ctrl+Alt+S
+    OpenKeymapSettings,
     SwitchTheme,             // Ctrl+`
     SwitchUiLanguage,        // Ctrl+Alt+U
     ZoomInUi,                // Ctrl+=
@@ -865,6 +951,7 @@ pub enum IdeAction {
     NarrowLeftPanel,
     WidenRightPanel,
     RaiseBottomPanel,
+    ResetDefaultLayout,
 }
 
 impl IdeAction {
@@ -872,11 +959,18 @@ impl IdeAction {
         &[
             Self::OpenFolder,
             Self::OpenFromGitRepo,
+            Self::OpenRecentProjects,
             Self::SearchEverywhere,
             Self::FindAction,
             Self::GoToFile,
+            Self::FindInActiveFile,
+            Self::ReplaceInActiveFile,
             Self::FindInFiles,
+            Self::GoToLine,
+            Self::NavigateBack,
+            Self::NavigateForward,
             Self::GoToDeclaration,
+            Self::LocateInProjectView,
             Self::NewFileInProject,
             Self::NewFolderInProject,
             Self::SaveActiveFile,
@@ -897,6 +991,7 @@ impl IdeAction {
             Self::SwitchToAntigravity,
             Self::SwitchToClaudeCode,
             Self::SwitchToCodexCli,
+            Self::BuildProject,
             Self::RunActiveConfig,
             Self::RunCurrentFile,
             Self::DebugActiveConfig,
@@ -926,12 +1021,17 @@ impl IdeAction {
             Self::ToggleStructureWindow,
             Self::ToggleAgentHubWindow,
             Self::ToggleTerminalWindow,
+            Self::ToggleProblemsWindow,
+            Self::ToggleDebugWindow,
+            Self::ToggleMainMenuBar,
             Self::OpenSettingsModal,
+            Self::OpenKeymapSettings,
             Self::SwitchTheme,
             Self::SwitchUiLanguage,
             Self::ZoomInUi,
             Self::ZoomOutUi,
             Self::ResetUiZoom,
+            Self::ResetDefaultLayout,
         ]
     }
 
@@ -945,10 +1045,17 @@ impl IdeAction {
                 Self::SearchEverywhere => "Double Shift",
                 Self::FindAction => "Ctrl+Shift+A",
                 Self::GoToFile => "Ctrl+Shift+N",
+                Self::FindInActiveFile => "Ctrl+F",
+                Self::ReplaceInActiveFile => "Ctrl+R",
                 Self::FindInFiles => "Ctrl+Shift+F",
+                Self::GoToLine => "Ctrl+G",
+                Self::NavigateBack => "Ctrl+Alt+←",
+                Self::NavigateForward => "Ctrl+Alt+→",
                 Self::GoToDeclaration => "Ctrl+B",
+                Self::LocateInProjectView => "Alt+F1",
                 Self::OpenFolder => "Ctrl+O",
                 Self::OpenFromGitRepo => "",
+                Self::OpenRecentProjects => "",
                 Self::NewFileInProject => "Alt+Insert",
                 Self::NewFolderInProject => "Ctrl+Alt+N",
                 Self::DeleteSelectedPath => "Delete",
@@ -970,6 +1077,7 @@ impl IdeAction {
                 Self::SwitchToAntigravity => "Alt+G",
                 Self::SwitchToClaudeCode => "Alt+C",
                 Self::SwitchToCodexCli => "Alt+X",
+                Self::BuildProject => "Ctrl+F9",
                 Self::RunActiveConfig => "Shift+F10",
                 Self::RunCurrentFile => "Ctrl+Shift+F10",
                 Self::DebugActiveConfig => "Shift+F9",
@@ -999,7 +1107,11 @@ impl IdeAction {
                 Self::ToggleStructureWindow => "Alt+7",
                 Self::ToggleAgentHubWindow => "Alt+8",
                 Self::ToggleTerminalWindow => "Alt+F12",
+                Self::ToggleProblemsWindow => "Alt+6",
+                Self::ToggleDebugWindow => "Alt+5",
+                Self::ToggleMainMenuBar => "",
                 Self::OpenSettingsModal => "Ctrl+Alt+S",
+                Self::OpenKeymapSettings => "",
                 Self::SwitchTheme => "Ctrl+`",
                 Self::SwitchUiLanguage => "Ctrl+Alt+U",
                 Self::ZoomInUi => "Ctrl+=",
@@ -1009,15 +1121,23 @@ impl IdeAction {
                 Self::NarrowLeftPanel => "Ctrl+Shift+Left",
                 Self::WidenRightPanel => "Ctrl+Alt+Left",
                 Self::RaiseBottomPanel => "Ctrl+Shift+Up",
+                Self::ResetDefaultLayout => "",
             },
             KeymapScheme::Eclipse => match self {
                 Self::SearchEverywhere => "Ctrl+3",
                 Self::FindAction => "Ctrl+Shift+L",
                 Self::GoToFile => "Ctrl+Shift+R",
+                Self::FindInActiveFile => "Ctrl+F",
+                Self::ReplaceInActiveFile => "Ctrl+F",
                 Self::FindInFiles => "Ctrl+H",
+                Self::GoToLine => "Ctrl+L",
+                Self::NavigateBack => "Alt+←",
+                Self::NavigateForward => "Alt+→",
                 Self::GoToDeclaration => "F3",
+                Self::LocateInProjectView => "Alt+Shift+W",
                 Self::OpenFolder => "Ctrl+O",
                 Self::OpenFromGitRepo => "",
+                Self::OpenRecentProjects => "",
                 Self::NewFileInProject => "Ctrl+N",
                 Self::NewFolderInProject => "Alt+Shift+N",
                 Self::DeleteSelectedPath => "Delete",
@@ -1039,6 +1159,7 @@ impl IdeAction {
                 Self::SwitchToAntigravity => "Alt+G",
                 Self::SwitchToClaudeCode => "Alt+C",
                 Self::SwitchToCodexCli => "Alt+X",
+                Self::BuildProject => "Ctrl+B",
                 Self::RunActiveConfig => "Ctrl+F11",
                 Self::RunCurrentFile => "Alt+Shift+X",
                 Self::DebugActiveConfig => "F11",
@@ -1068,7 +1189,11 @@ impl IdeAction {
                 Self::ToggleStructureWindow => "Alt+7",
                 Self::ToggleAgentHubWindow => "Alt+8",
                 Self::ToggleTerminalWindow => "Alt+F12",
+                Self::ToggleProblemsWindow => "Alt+6",
+                Self::ToggleDebugWindow => "Alt+5",
+                Self::ToggleMainMenuBar => "",
                 Self::OpenSettingsModal => "Ctrl+Alt+S",
+                Self::OpenKeymapSettings => "",
                 Self::SwitchTheme => "Ctrl+`",
                 Self::SwitchUiLanguage => "Ctrl+Alt+U",
                 Self::ZoomInUi => "Ctrl+=",
@@ -1078,6 +1203,7 @@ impl IdeAction {
                 Self::NarrowLeftPanel => "Ctrl+Shift+Left",
                 Self::WidenRightPanel => "Ctrl+Alt+Left",
                 Self::RaiseBottomPanel => "Ctrl+Shift+Up",
+                Self::ResetDefaultLayout => "",
             },
         }
     }
@@ -1092,16 +1218,30 @@ impl IdeAction {
             (Self::OpenFolder, UiLanguage::EnUs) => "Open Folder... (Switch to another project workspace)",
             (Self::OpenFromGitRepo, UiLanguage::ZhCn) => "从 Git 仓库打开... (通过远程 Git 地址克隆并打开)",
             (Self::OpenFromGitRepo, UiLanguage::EnUs) => "Open from Git Repository... (Clone from remote URL)",
+            (Self::OpenRecentProjects, UiLanguage::ZhCn) => "最近项目 Recent Projects... (查看全部最近工作区)",
+            (Self::OpenRecentProjects, UiLanguage::EnUs) => "Recent Projects... (Browse All Recent Workspaces)",
             (Self::SearchEverywhere, UiLanguage::ZhCn) => "随处搜索 Search Everywhere (全局搜索文件/符号/命令)",
             (Self::SearchEverywhere, UiLanguage::EnUs) => "Search Everywhere (Files / Symbols / Actions)",
             (Self::FindAction, UiLanguage::ZhCn) => "查找动作 Find Action... (查找并执行 IDE 动作)",
             (Self::FindAction, UiLanguage::EnUs) => "Find Action... (Search & Run IDE Commands)",
             (Self::GoToFile, UiLanguage::ZhCn) => "转到文件 Go to File... (按文件名快速跳转)",
             (Self::GoToFile, UiLanguage::EnUs) => "Go to File... (Quick Jump by File Name)",
+            (Self::FindInActiveFile, UiLanguage::ZhCn) => "当前文件查找 Find...",
+            (Self::FindInActiveFile, UiLanguage::EnUs) => "Find in Active File...",
+            (Self::ReplaceInActiveFile, UiLanguage::ZhCn) => "当前文件替换 Replace...",
+            (Self::ReplaceInActiveFile, UiLanguage::EnUs) => "Replace in Active File...",
             (Self::FindInFiles, UiLanguage::ZhCn) => "在文件中查找 Find in Files... (Ripgrep 全局文本搜索)",
             (Self::FindInFiles, UiLanguage::EnUs) => "Find in Files... (Ripgrep Workspace Text Search)",
+            (Self::GoToLine, UiLanguage::ZhCn) => "转到行/列 Go to Line:Column...",
+            (Self::GoToLine, UiLanguage::EnUs) => "Go to Line:Column...",
+            (Self::NavigateBack, UiLanguage::ZhCn) => "后退 Navigate Back",
+            (Self::NavigateBack, UiLanguage::EnUs) => "Navigate Back",
+            (Self::NavigateForward, UiLanguage::ZhCn) => "前进 Navigate Forward",
+            (Self::NavigateForward, UiLanguage::EnUs) => "Navigate Forward",
             (Self::GoToDeclaration, UiLanguage::ZhCn) => "转到声明或用法 Go to Declaration",
             (Self::GoToDeclaration, UiLanguage::EnUs) => "Go to Declaration or Usages",
+            (Self::LocateInProjectView, UiLanguage::ZhCn) => "在项目视图中定位当前文件 Select Opened File",
+            (Self::LocateInProjectView, UiLanguage::EnUs) => "Select Opened File in Project View",
             (Self::NewFileInProject, UiLanguage::ZhCn) => "新建文件 New File... (在当前目录下新建源码文件)",
             (Self::NewFileInProject, UiLanguage::EnUs) => "New File... (Create File in Active Directory)",
             (Self::NewFolderInProject, UiLanguage::ZhCn) => "新建目录 New Directory... (在当前目录下新建文件夹)",
@@ -1144,6 +1284,8 @@ impl IdeAction {
             (Self::SwitchToClaudeCode, UiLanguage::EnUs) => "Switch Agent: Claude Code CLI",
             (Self::SwitchToCodexCli, UiLanguage::ZhCn) => "切换智能体: OpenAI Codex CLI",
             (Self::SwitchToCodexCli, UiLanguage::EnUs) => "Switch Agent: OpenAI Codex CLI",
+            (Self::BuildProject, UiLanguage::ZhCn) => "构建项目 Build Project (编译与诊断检查)",
+            (Self::BuildProject, UiLanguage::EnUs) => "Build Project (Compile & Diagnostics Check)",
             (Self::RunActiveConfig, UiLanguage::ZhCn) => "运行当前配置 Run",
             (Self::RunActiveConfig, UiLanguage::EnUs) => "Run Active Configuration",
             (Self::RunCurrentFile, UiLanguage::ZhCn) => "运行当前文件 Run File",
@@ -1202,8 +1344,16 @@ impl IdeAction {
             (Self::ToggleAgentHubWindow, UiLanguage::EnUs) => "AI Assistant Tool Window",
             (Self::ToggleTerminalWindow, UiLanguage::ZhCn) => "终端工具窗口 Terminal",
             (Self::ToggleTerminalWindow, UiLanguage::EnUs) => "Terminal Tool Window",
+            (Self::ToggleProblemsWindow, UiLanguage::ZhCn) => "问题工具窗口 Problems",
+            (Self::ToggleProblemsWindow, UiLanguage::EnUs) => "Problems Tool Window",
+            (Self::ToggleDebugWindow, UiLanguage::ZhCn) => "调试工具窗口 Debug",
+            (Self::ToggleDebugWindow, UiLanguage::EnUs) => "Debug Tool Window",
+            (Self::ToggleMainMenuBar, UiLanguage::ZhCn) => "常驻显示顶部主菜单栏 Always Show Main Menu",
+            (Self::ToggleMainMenuBar, UiLanguage::EnUs) => "Always Show Main Menu in Toolbar",
             (Self::OpenSettingsModal, UiLanguage::ZhCn) => "设置 Settings... (语言、主题与快捷键)",
             (Self::OpenSettingsModal, UiLanguage::EnUs) => "Settings... (Language, Theme & Keymap)",
+            (Self::OpenKeymapSettings, UiLanguage::ZhCn) => "快捷键参考 Keymap Reference...",
+            (Self::OpenKeymapSettings, UiLanguage::EnUs) => "Keymap Reference...",
             (Self::SwitchTheme, UiLanguage::ZhCn) => "快速切换主题 Switch Theme",
             (Self::SwitchTheme, UiLanguage::EnUs) => "Quick Switch Theme",
             (Self::SwitchUiLanguage, UiLanguage::ZhCn) => "切换界面语言 (中文 / English)",
@@ -1222,6 +1372,8 @@ impl IdeAction {
             (Self::WidenRightPanel, UiLanguage::EnUs) => "Stretch Right Panel Left",
             (Self::RaiseBottomPanel, UiLanguage::ZhCn) => "加高底部工具面板",
             (Self::RaiseBottomPanel, UiLanguage::EnUs) => "Stretch Bottom Panel Up",
+            (Self::ResetDefaultLayout, UiLanguage::ZhCn) => "恢复默认工具窗口布局 Restore Default Layout",
+            (Self::ResetDefaultLayout, UiLanguage::EnUs) => "Restore Default Layout",
         }
     }
 
@@ -1235,16 +1387,30 @@ impl IdeAction {
             (Self::OpenFolder, UiLanguage::EnUs) => "Open Folder...",
             (Self::OpenFromGitRepo, UiLanguage::ZhCn) => "从 Git 仓库打开...",
             (Self::OpenFromGitRepo, UiLanguage::EnUs) => "Open from Git Repository...",
+            (Self::OpenRecentProjects, UiLanguage::ZhCn) => "最近项目...",
+            (Self::OpenRecentProjects, UiLanguage::EnUs) => "Recent Projects...",
             (Self::SearchEverywhere, UiLanguage::ZhCn) => "随处搜索...",
             (Self::SearchEverywhere, UiLanguage::EnUs) => "Search Everywhere...",
             (Self::FindAction, UiLanguage::ZhCn) => "查找动作...",
             (Self::FindAction, UiLanguage::EnUs) => "Find Action...",
             (Self::GoToFile, UiLanguage::ZhCn) => "转到文件...",
             (Self::GoToFile, UiLanguage::EnUs) => "Go to File...",
+            (Self::FindInActiveFile, UiLanguage::ZhCn) => "查找...",
+            (Self::FindInActiveFile, UiLanguage::EnUs) => "Find...",
+            (Self::ReplaceInActiveFile, UiLanguage::ZhCn) => "替换...",
+            (Self::ReplaceInActiveFile, UiLanguage::EnUs) => "Replace...",
             (Self::FindInFiles, UiLanguage::ZhCn) => "在文件中查找...",
             (Self::FindInFiles, UiLanguage::EnUs) => "Find in Files...",
+            (Self::GoToLine, UiLanguage::ZhCn) => "行/列...",
+            (Self::GoToLine, UiLanguage::EnUs) => "Line:Column...",
+            (Self::NavigateBack, UiLanguage::ZhCn) => "后退",
+            (Self::NavigateBack, UiLanguage::EnUs) => "Back",
+            (Self::NavigateForward, UiLanguage::ZhCn) => "前进",
+            (Self::NavigateForward, UiLanguage::EnUs) => "Forward",
             (Self::GoToDeclaration, UiLanguage::ZhCn) => "转到声明或用法",
             (Self::GoToDeclaration, UiLanguage::EnUs) => "Go to Declaration or Usages",
+            (Self::LocateInProjectView, UiLanguage::ZhCn) => "在项目视图中定位",
+            (Self::LocateInProjectView, UiLanguage::EnUs) => "Select in Project View",
             (Self::NewFileInProject, UiLanguage::ZhCn) => "新建文件...",
             (Self::NewFileInProject, UiLanguage::EnUs) => "New File...",
             (Self::NewFolderInProject, UiLanguage::ZhCn) => "新建文件夹...",
@@ -1287,6 +1453,8 @@ impl IdeAction {
             (Self::SwitchToClaudeCode, UiLanguage::EnUs) => "Use Claude Code CLI",
             (Self::SwitchToCodexCli, UiLanguage::ZhCn) => "使用 OpenAI Codex CLI",
             (Self::SwitchToCodexCli, UiLanguage::EnUs) => "Use OpenAI Codex CLI",
+            (Self::BuildProject, UiLanguage::ZhCn) => "构建项目",
+            (Self::BuildProject, UiLanguage::EnUs) => "Build Project",
             (Self::RunActiveConfig, UiLanguage::ZhCn) => "运行当前配置",
             (Self::RunActiveConfig, UiLanguage::EnUs) => "Run Active Configuration",
             (Self::RunCurrentFile, UiLanguage::ZhCn) => "运行当前文件",
@@ -1345,8 +1513,16 @@ impl IdeAction {
             (Self::ToggleAgentHubWindow, UiLanguage::EnUs) => "AI Assistant",
             (Self::ToggleTerminalWindow, UiLanguage::ZhCn) => "终端",
             (Self::ToggleTerminalWindow, UiLanguage::EnUs) => "Terminal",
+            (Self::ToggleProblemsWindow, UiLanguage::ZhCn) => "问题",
+            (Self::ToggleProblemsWindow, UiLanguage::EnUs) => "Problems",
+            (Self::ToggleDebugWindow, UiLanguage::ZhCn) => "调试",
+            (Self::ToggleDebugWindow, UiLanguage::EnUs) => "Debug",
+            (Self::ToggleMainMenuBar, UiLanguage::ZhCn) => "常驻显示主菜单栏",
+            (Self::ToggleMainMenuBar, UiLanguage::EnUs) => "Always Show Main Menu",
             (Self::OpenSettingsModal, UiLanguage::ZhCn) => "设置...",
             (Self::OpenSettingsModal, UiLanguage::EnUs) => "Settings...",
+            (Self::OpenKeymapSettings, UiLanguage::ZhCn) => "快捷键参考...",
+            (Self::OpenKeymapSettings, UiLanguage::EnUs) => "Keymap Reference...",
             (Self::SwitchTheme, UiLanguage::ZhCn) => "快速切换主题...",
             (Self::SwitchTheme, UiLanguage::EnUs) => "Quick Switch Theme...",
             (Self::SwitchUiLanguage, UiLanguage::ZhCn) => "界面语言: 中文 / English",
@@ -1365,6 +1541,8 @@ impl IdeAction {
             (Self::WidenRightPanel, UiLanguage::EnUs) => "Stretch Right Panel Left",
             (Self::RaiseBottomPanel, UiLanguage::ZhCn) => "上拉加高底部面板",
             (Self::RaiseBottomPanel, UiLanguage::EnUs) => "Stretch Bottom Panel Up",
+            (Self::ResetDefaultLayout, UiLanguage::ZhCn) => "恢复默认布局",
+            (Self::ResetDefaultLayout, UiLanguage::EnUs) => "Restore Default Layout",
         }
     }
 }

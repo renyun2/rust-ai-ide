@@ -27,16 +27,24 @@ use ide_git::{
     clone_repository_blocking, derive_repo_name_from_url, install_git_blocking, DiffLineKind,
     GitEngine, GIT_DOWNLOAD_URL,
 };
-use ide_lsp::{DiagnosticSeverityLevel, LspHub};
+use ide_lsp::{
+    DiagnosticSeverityLevel, LspHub, LspLocation, LspNavEvent, LspNavRequestKind,
+};
 use ide_search::{
-    find_in_files, find_in_files_indexed, find_workspace_symbol_definition, index_workspace_files,
-    search_everywhere, search_everywhere_indexed_with_keymap, ContentSearchHit,
-    SearchEverywhereItem, WorkspaceFileEntry,
+    find_in_files, find_in_files_indexed, find_workspace_symbol_definitions,
+    find_workspace_symbol_definitions_uncached, find_workspace_symbol_references,
+    index_workspace_files, resolve_es_module_specifier, search_everywhere,
+    search_everywhere_indexed_with_keymap, ContentSearchHit, SearchEverywhereItem,
+    WorkspaceFileEntry, WorkspaceSymbolLocation,
 };
 use ide_syntax::{
-    advance_highlight_state, detect_runnable_gutter_entries, extract_structure_symbols,
-    find_symbol_definition, highlight_line_with_state, supports_runnable_gutter_entries,
-    HighlightSpan, HighlightState, RunnableGutterEntry, StructureSymbol, TokenKind,
+    advance_highlight_state, analyze_symbol_usage_context, detect_runnable_gutter_entries,
+    extract_es_imports, extract_file_definitions_with_path, extract_import_hints,
+    extract_structure_symbols, find_enclosing_local_definition, find_symbol_definition,
+    find_symbol_references_in_source, highlight_code_snippet_for_lang, highlight_line_in_source,
+    highlight_line_with_state, import_specifier_at_line_col, navigable_symbol_at_line_col,
+    score_definition_for_context, supports_runnable_gutter_entries, HighlightSpan, HighlightState,
+    RunnableGutterEntry, StructureSymbol, SymbolAccessKind, SymbolUsageContext, TokenKind,
 };
 use ide_terminal::TerminalSession;
 use ide_vfs::{path_is_same_or_descendant_tree, ProjectTreeState, TextBuffer};
@@ -596,7 +604,33 @@ pub fn write_windows_clipboard_text(text: &str) -> bool {
     with_arboard_clipboard(|cb| cb.set_text(normalized).is_ok()).unwrap_or(false)
 }
 
-/// Settings 对话框页面，结构对齐 IntelliJ IDEA `Ctrl+Alt+S`。
+/// Project 工具窗口视图范围（对齐 IntelliJ IDEA Project Tool Window 顶部下拉选择器）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProjectViewScope {
+    #[default]
+    Project,
+    OpenFiles,
+    ChangedFiles,
+}
+
+impl ProjectViewScope {
+    pub fn all() -> &'static [Self] {
+        &[Self::Project, Self::OpenFiles, Self::ChangedFiles]
+    }
+
+    pub fn label_i18n(self, lang: UiLanguage) -> &'static str {
+        match (self, lang) {
+            (Self::Project, UiLanguage::ZhCn) => "项目",
+            (Self::Project, UiLanguage::EnUs) => "Project",
+            (Self::OpenFiles, UiLanguage::ZhCn) => "打开的文件",
+            (Self::OpenFiles, UiLanguage::EnUs) => "Open Files",
+            (Self::ChangedFiles, UiLanguage::ZhCn) => "更改的文件",
+            (Self::ChangedFiles, UiLanguage::EnUs) => "Changed Files",
+        }
+    }
+}
+
+/// Settings 对话框页面，结构对齐最新 IntelliJ IDEA Islands UI (`Ctrl+Alt+S`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettingsPage {
     Appearance,
@@ -610,6 +644,7 @@ pub enum SettingsPage {
     Plugins,
     Git,
     Debugger,
+    AiAssistant,
     Terminal,
     Languages,
     MobileSdk,
@@ -641,6 +676,8 @@ impl SettingsPage {
             (Self::Git, UiLanguage::EnUs) => "Git",
             (Self::Debugger, UiLanguage::ZhCn) => "调试器",
             (Self::Debugger, UiLanguage::EnUs) => "Debugger",
+            (Self::AiAssistant, UiLanguage::ZhCn) => "AI 助手与智能调度",
+            (Self::AiAssistant, UiLanguage::EnUs) => "AI Assistant & Agents",
             (Self::Terminal, UiLanguage::ZhCn) => "终端",
             (Self::Terminal, UiLanguage::EnUs) => "Terminal",
             (Self::Languages, UiLanguage::ZhCn) => "语言和框架",
@@ -654,36 +691,38 @@ impl SettingsPage {
 
     fn breadcrumb(self, lang: UiLanguage) -> &'static str {
         match (self, lang) {
-            (Self::Appearance, UiLanguage::ZhCn) => "外观与行为  /  外观",
-            (Self::Appearance, UiLanguage::EnUs) => "Appearance & Behavior  /  Appearance",
-            (Self::MenusAndToolbars, UiLanguage::ZhCn) => "外观与行为  /  菜单和工具栏",
+            (Self::Appearance, UiLanguage::ZhCn) => "外观与行为  ›  外观",
+            (Self::Appearance, UiLanguage::EnUs) => "Appearance & Behavior  ›  Appearance",
+            (Self::MenusAndToolbars, UiLanguage::ZhCn) => "外观与行为  ›  菜单和工具栏",
             (Self::MenusAndToolbars, UiLanguage::EnUs) => {
-                "Appearance & Behavior  /  Menus and Toolbars"
+                "Appearance & Behavior  ›  Menus and Toolbars"
             }
-            (Self::SystemSettings, UiLanguage::ZhCn) => "外观与行为  /  系统设置",
-            (Self::SystemSettings, UiLanguage::EnUs) => "Appearance & Behavior  /  System Settings",
-            (Self::EditorGeneral, UiLanguage::ZhCn) => "编辑器  /  常规",
-            (Self::EditorGeneral, UiLanguage::EnUs) => "Editor  /  General",
-            (Self::EditorFont, UiLanguage::ZhCn) => "编辑器  /  字体",
-            (Self::EditorFont, UiLanguage::EnUs) => "Editor  /  Font",
-            (Self::ColorScheme, UiLanguage::ZhCn) => "编辑器  /  配色方案",
-            (Self::ColorScheme, UiLanguage::EnUs) => "Editor  /  Color Scheme",
-            (Self::CodeStyle, UiLanguage::ZhCn) => "编辑器  /  代码样式",
-            (Self::CodeStyle, UiLanguage::EnUs) => "Editor  /  Code Style",
+            (Self::SystemSettings, UiLanguage::ZhCn) => "外观与行为  ›  系统设置",
+            (Self::SystemSettings, UiLanguage::EnUs) => "Appearance & Behavior  ›  System Settings",
+            (Self::EditorGeneral, UiLanguage::ZhCn) => "编辑器  ›  常规",
+            (Self::EditorGeneral, UiLanguage::EnUs) => "Editor  ›  General",
+            (Self::EditorFont, UiLanguage::ZhCn) => "编辑器  ›  字体",
+            (Self::EditorFont, UiLanguage::EnUs) => "Editor  ›  Font",
+            (Self::ColorScheme, UiLanguage::ZhCn) => "编辑器  ›  配色方案",
+            (Self::ColorScheme, UiLanguage::EnUs) => "Editor  ›  Color Scheme",
+            (Self::CodeStyle, UiLanguage::ZhCn) => "编辑器  ›  代码样式",
+            (Self::CodeStyle, UiLanguage::EnUs) => "Editor  ›  Code Style",
             (Self::Keymap, UiLanguage::ZhCn) => "按键映射",
             (Self::Keymap, UiLanguage::EnUs) => "Keymap",
             (Self::Plugins, UiLanguage::ZhCn) => "插件",
             (Self::Plugins, UiLanguage::EnUs) => "Plugins",
-            (Self::Git, UiLanguage::ZhCn) => "版本控制  /  Git",
-            (Self::Git, UiLanguage::EnUs) => "Version Control  /  Git",
-            (Self::Debugger, UiLanguage::ZhCn) => "构建、执行、部署  /  调试器",
-            (Self::Debugger, UiLanguage::EnUs) => "Build, Execution, Deployment  /  Debugger",
-            (Self::Terminal, UiLanguage::ZhCn) => "工具  /  终端",
-            (Self::Terminal, UiLanguage::EnUs) => "Tools  /  Terminal",
-            (Self::Languages, UiLanguage::ZhCn) => "语言和框架",
-            (Self::Languages, UiLanguage::EnUs) => "Languages & Frameworks",
-            (Self::MobileSdk, UiLanguage::ZhCn) => "语言和框架  /  移动端 SDK",
-            (Self::MobileSdk, UiLanguage::EnUs) => "Languages & Frameworks  /  Mobile SDKs",
+            (Self::Git, UiLanguage::ZhCn) => "版本控制  ›  Git",
+            (Self::Git, UiLanguage::EnUs) => "Version Control  ›  Git",
+            (Self::Debugger, UiLanguage::ZhCn) => "构建、执行、部署  ›  调试器",
+            (Self::Debugger, UiLanguage::EnUs) => "Build, Execution, Deployment  ›  Debugger",
+            (Self::AiAssistant, UiLanguage::ZhCn) => "工具  ›  AI 助手与智能调度",
+            (Self::AiAssistant, UiLanguage::EnUs) => "Tools  ›  AI Assistant & Agents",
+            (Self::Terminal, UiLanguage::ZhCn) => "工具  ›  终端",
+            (Self::Terminal, UiLanguage::EnUs) => "Tools  ›  Terminal",
+            (Self::Languages, UiLanguage::ZhCn) => "语言和框架  ›  概览",
+            (Self::Languages, UiLanguage::EnUs) => "Languages & Frameworks  ›  Overview",
+            (Self::MobileSdk, UiLanguage::ZhCn) => "语言和框架  ›  移动端 SDK",
+            (Self::MobileSdk, UiLanguage::EnUs) => "Languages & Frameworks  ›  Mobile SDKs",
             (Self::Advanced, UiLanguage::ZhCn) => "高级设置",
             (Self::Advanced, UiLanguage::EnUs) => "Advanced Settings",
         }
@@ -705,21 +744,21 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
         depth: 0,
         zh: "外观与行为",
         en: "Appearance & Behavior",
-        keywords: "appearance behavior 外观 行为",
+        keywords: "appearance behavior 外观 行为 islands compact",
     },
     SettingsNavItem {
         page: Some(SettingsPage::Appearance),
         depth: 1,
         zh: "外观",
         en: "Appearance",
-        keywords: "appearance theme zoom scale language ui dpi 外观 主题 缩放 语言 字体",
+        keywords: "appearance theme zoom scale language ui dpi islands compact 外观 主题 缩放 语言 字体 紧凑",
     },
     SettingsNavItem {
         page: Some(SettingsPage::MenusAndToolbars),
         depth: 1,
         zh: "菜单和工具栏",
         en: "Menus and Toolbars",
-        keywords: "menu toolbar 菜单 工具栏",
+        keywords: "menu toolbar widget git run 菜单 工具栏 组件",
     },
     SettingsNavItem {
         page: Some(SettingsPage::SystemSettings),
@@ -740,7 +779,7 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
         depth: 1,
         zh: "常规",
         en: "General",
-        keywords: "editor general indent comment caret 常规 缩进 注释 光标",
+        keywords: "editor general indent comment caret line numbers breadcrumbs 常规 缩进 注释 光标 行号 面包屑",
     },
     SettingsNavItem {
         page: Some(SettingsPage::EditorFont),
@@ -761,7 +800,7 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
         depth: 1,
         zh: "代码样式",
         en: "Code Style",
-        keywords: "code style indent tab reformat 代码样式 缩进 制表符 格式化",
+        keywords: "code style indent tab reformat format save 代码样式 缩进 制表符 格式化 保存",
     },
     SettingsNavItem {
         page: Some(SettingsPage::Keymap),
@@ -789,7 +828,7 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
         depth: 1,
         zh: "Git",
         en: "Git",
-        keywords: "git branch commit push pull checkout 分支 提交 推送 拉取",
+        keywords: "git branch commit push pull checkout color 分支 提交 推送 拉取 颜色",
     },
     SettingsNavItem {
         page: None,
@@ -813,6 +852,13 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
         keywords: "tools 工具",
     },
     SettingsNavItem {
+        page: Some(SettingsPage::AiAssistant),
+        depth: 1,
+        zh: "AI 助手",
+        en: "AI Assistant",
+        keywords: "ai assistant agent claude codex antigravity cursor smart dispatch plan 助手 智能调度 模型",
+    },
+    SettingsNavItem {
         page: Some(SettingsPage::Terminal),
         depth: 1,
         zh: "终端",
@@ -820,15 +866,22 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
         keywords: "terminal shell console pty 终端 控制台",
     },
     SettingsNavItem {
-        page: Some(SettingsPage::Languages),
+        page: None,
         depth: 0,
         zh: "语言和框架",
         en: "Languages & Frameworks",
-        keywords: "language rust typescript javascript python java maven gradle jdtls framework 语言 框架",
+        keywords: "language framework mobile sdk 语言 框架",
+    },
+    SettingsNavItem {
+        page: Some(SettingsPage::Languages),
+        depth: 1,
+        zh: "语言服务概览",
+        en: "Language Servers",
+        keywords: "language rust typescript javascript python java vue svelte astro maven gradle jdtls framework 语言 框架",
     },
     SettingsNavItem {
         page: Some(SettingsPage::MobileSdk),
-        depth: 0,
+        depth: 1,
         zh: "移动端 SDK",
         en: "Mobile SDKs",
         keywords: "mobile sdk flutter android jdk java adb install directory path 移动端 sdk 安装目录 flutter android",
@@ -838,7 +891,7 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
         depth: 0,
         zh: "高级设置",
         en: "Advanced Settings",
-        keywords: "advanced dpi scale new ui 高级 缩放",
+        keywords: "advanced dpi scale new ui islands 高级 缩放",
     },
 ];
 
@@ -910,6 +963,9 @@ pub enum HitAction {
     ExpandAllDirs,
     CollapseAllDirs,
     RefreshProjectTree,
+    ToggleProjectScopePopup,
+    SelectProjectScope(ProjectViewScope),
+    ToggleProjectOptionsPopup,
     // 左右底部面板切换
     ToggleLeftTool(ToolWindowId),
     ToggleRightAgentHub,
@@ -1097,8 +1153,26 @@ pub enum HitAction {
     SetUiLanguage(UiLanguage),
     SetUiScale(u16),
     SelectSettingsPage(SettingsPage),
+    ToggleSettingsNavGroup(&'static str),
     FocusSettingsSearch,
     ApplySettings,
+    ResetSettingsToDefaults,
+    ToggleCompactMode,
+    ToggleAlwaysShowMainMenu,
+    ToggleToolbarGitWidget,
+    ToggleToolbarRunWidget,
+    ToggleShowLineNumbers,
+    ToggleHighlightCurrentLine,
+    ToggleShowEditorBreadcrumbs,
+    ToggleAutoIndentOnEnter,
+    SetTabSize(u8),
+    ToggleUseTabChar,
+    ToggleFormatOnSave,
+    ToggleTreeIndentGuides,
+    ToggleGitFileColors,
+    ToggleCompactMiddlePackages,
+    ToggleAlwaysSelectOpenedFile,
+    ToggleShowHiddenFiles,
     OpenFolderDialog,
     OpenFolderInNewWindowDialog,
     OpenRecentProjectsModal,
@@ -1109,8 +1183,61 @@ pub enum HitAction {
     ConfirmOpenPendingInThisWindow,
     ConfirmOpenPendingInNewWindow,
     CloseModalOrPopup,
+    // 符号导航悬浮弹窗 (Ctrl+Click / Ctrl+B Declarations & Usages)
+    SelectSymbolNavEntry(usize),
     // 右键上下文菜单动作
     TriggerContextMenuAction(ContextMenuAction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavLocation {
+    pub path: PathBuf,
+    pub line_0: usize,
+    pub col_0: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolNavPopupKind {
+    Declarations,
+    Usages,
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolNavEntry {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub line_0: usize,
+    pub col_0: usize,
+    pub kind_badge: String,
+    pub container: Option<String>,
+    pub preview: String,
+    pub language: ide_core::LanguageId,
+    pub preview_spans: Vec<HighlightSpan>,
+    pub match_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolNavPopup {
+    pub kind: SymbolNavPopupKind,
+    pub symbol: String,
+    pub engine_label: String,
+    pub entries: Vec<SymbolNavEntry>,
+    pub selected_idx: usize,
+    pub scroll: usize,
+    pub anchor_pos: (i32, i32),
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone)]
+struct PendingLspNavRequest {
+    request_id: u64,
+    origin_path: PathBuf,
+    origin_line_0: usize,
+    origin_col_0: usize,
+    symbol: String,
+    anchor_pos: (i32, i32),
+    ctx: SymbolUsageContext,
+    active_lang: ide_core::LanguageId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1205,6 +1332,27 @@ pub struct IdeApplicationState {
     pub git_reset_mode: ide_git::GitResetMode,
     pub modal_scroll: usize,
     pub settings_page: SettingsPage,
+    pub collapsed_settings_groups: std::collections::HashSet<&'static str>,
+    // 最新 IDEA Islands UI / 编辑器 / 项目视图交互偏好
+    pub compact_mode: bool,
+    pub always_show_main_menu: bool,
+    pub show_toolbar_git_widget: bool,
+    pub show_toolbar_run_widget: bool,
+    pub show_line_numbers: bool,
+    pub highlight_current_line: bool,
+    pub show_editor_breadcrumbs: bool,
+    pub auto_indent_on_enter: bool,
+    pub tab_size: u8,
+    pub use_tab_char: bool,
+    pub format_on_save: bool,
+    pub show_tree_indent_guides: bool,
+    pub show_git_file_colors: bool,
+    pub always_select_opened_file: bool,
+    pub project_view_scope: ProjectViewScope,
+    pub project_scope_popup_open: bool,
+    pub project_options_popup_open: bool,
+    pub project_scope_btn_rect: Rect,
+    pub project_options_btn_rect: Rect,
     pub mobile_sdk: MobileSdkLocations,
     loaded_mobile_sdk: MobileSdkLocations,
     mobile_sdk_edited_locally: bool,
@@ -1225,6 +1373,12 @@ pub struct IdeApplicationState {
     pub hover_pos: (i32, i32),
     pub ctrl_held: bool,
     pub ctrl_hover_symbol: Option<(usize, usize, usize, String)>,
+    pub ctrl_hover_tooltip: Option<(usize, usize, String)>,
+    pending_lsp_hover_req: Option<(u64, PathBuf, usize, usize)>,
+    pub symbol_nav_popup: Option<SymbolNavPopup>,
+    pending_lsp_nav: Option<PendingLspNavRequest>,
+    pub nav_back_stack: Vec<NavLocation>,
+    pub nav_forward_stack: Vec<NavLocation>,
     pub last_hover_hit_idx: Option<usize>,
     pub last_hover_splitter: Option<DragSplitter>,
     pub last_hover_editor_header: bool,
@@ -2064,6 +2218,26 @@ impl IdeApplicationState {
             git_reset_mode: ide_git::GitResetMode::Mixed,
             modal_scroll: 0,
             settings_page: SettingsPage::Appearance,
+            collapsed_settings_groups: std::collections::HashSet::new(),
+            compact_mode: false,
+            always_show_main_menu: false,
+            show_toolbar_git_widget: true,
+            show_toolbar_run_widget: true,
+            show_line_numbers: true,
+            highlight_current_line: true,
+            show_editor_breadcrumbs: true,
+            auto_indent_on_enter: true,
+            tab_size: 4,
+            use_tab_char: false,
+            format_on_save: false,
+            show_tree_indent_guides: true,
+            show_git_file_colors: true,
+            always_select_opened_file: false,
+            project_view_scope: ProjectViewScope::Project,
+            project_scope_popup_open: false,
+            project_options_popup_open: false,
+            project_scope_btn_rect: Rect::new(0, 0, 0, 0),
+            project_options_btn_rect: Rect::new(0, 0, 0, 0),
             settings_nav_scroll: 0,
             settings_nav_max_scroll: 0,
             settings_content_max_scroll: 0,
@@ -2083,6 +2257,12 @@ impl IdeApplicationState {
             hover_pos: (-1, -1),
             ctrl_held: false,
             ctrl_hover_symbol: None,
+            ctrl_hover_tooltip: None,
+            pending_lsp_hover_req: None,
+            symbol_nav_popup: None,
+            pending_lsp_nav: None,
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
             last_hover_hit_idx: None,
             last_hover_splitter: None,
             last_hover_editor_header: false,
@@ -2450,6 +2630,32 @@ impl IdeApplicationState {
             self.agent_hub.active_provider = gs.active_provider;
             self.agent_hub.smart_dispatch_enabled = gs.smart_dispatch_enabled;
             self.agent_mode = self.agent_hub.normalize_mode_for_active(gs.agent_mode);
+            self.compact_mode = gs.compact_mode;
+            self.always_show_main_menu = gs.always_show_main_menu;
+            if self.always_show_main_menu {
+                self.hamburger_menu_expanded = true;
+            }
+            self.show_toolbar_git_widget = gs.show_toolbar_git_widget;
+            self.show_toolbar_run_widget = gs.show_toolbar_run_widget;
+            self.show_line_numbers = gs.show_line_numbers;
+            self.highlight_current_line = gs.highlight_current_line;
+            self.show_editor_breadcrumbs = gs.show_editor_breadcrumbs;
+            self.auto_indent_on_enter = gs.auto_indent_on_enter;
+            self.tab_size = if matches!(gs.tab_size, 2 | 4 | 8) {
+                gs.tab_size
+            } else {
+                4
+            };
+            self.use_tab_char = gs.use_tab_char;
+            self.format_on_save = gs.format_on_save;
+            self.show_tree_indent_guides = gs.show_tree_indent_guides;
+            self.show_git_file_colors = gs.show_git_file_colors;
+            self.always_select_opened_file = gs.always_select_opened_file;
+            self.project_view_scope = gs.project_view_scope;
+            self.project_tree
+                .set_compact_middle_packages(gs.compact_middle_packages);
+            self.project_tree
+                .set_show_hidden_files(gs.show_hidden_files_in_tree);
         }
 
         self.mobile_missing_prompted = false;
@@ -2548,6 +2754,23 @@ impl IdeApplicationState {
             provider_prefs,
             ai_api_config: Some(self.agent_hub.api_config.clone()),
             mobile_sdk: persisted_mobile_sdk,
+            compact_mode: self.compact_mode,
+            always_show_main_menu: self.always_show_main_menu,
+            show_toolbar_git_widget: self.show_toolbar_git_widget,
+            show_toolbar_run_widget: self.show_toolbar_run_widget,
+            show_line_numbers: self.show_line_numbers,
+            highlight_current_line: self.highlight_current_line,
+            show_editor_breadcrumbs: self.show_editor_breadcrumbs,
+            auto_indent_on_enter: self.auto_indent_on_enter,
+            tab_size: self.tab_size,
+            use_tab_char: self.use_tab_char,
+            format_on_save: self.format_on_save,
+            show_tree_indent_guides: self.show_tree_indent_guides,
+            show_git_file_colors: self.show_git_file_colors,
+            compact_middle_packages: self.project_tree.compact_middle_packages,
+            always_select_opened_file: self.always_select_opened_file,
+            show_hidden_files_in_tree: self.project_tree.show_hidden_files,
+            project_view_scope: self.project_view_scope,
         };
         persistence::save_json(&settings_path, &gs);
     }
@@ -3220,6 +3443,13 @@ impl IdeApplicationState {
         self.run_configs = RunConfiguration::detect_for_workspace(&clean);
         self.active_run_config = 0;
         self.lsp_hub = LspHub::new_with_wakeup(&clean, self.wakeup.clone());
+        self.symbol_nav_popup = None;
+        self.pending_lsp_nav = None;
+        self.ctrl_hover_symbol = None;
+        self.ctrl_hover_tooltip = None;
+        self.pending_lsp_hover_req = None;
+        self.nav_back_stack.clear();
+        self.nav_forward_stack.clear();
         self.dap_engine = DapDebugEngine::new();
         self.problems_scroll = 0;
         self.editor_find_open = false;
@@ -3881,11 +4111,20 @@ impl IdeApplicationState {
         }
         match TextBuffer::open(&path) {
             Ok(buf) => {
+                let lsp_lang = buf.language;
+                let lsp_text = if self.lsp_hub.live_lsp_enabled && lsp_lang.supports_symbol_indexing() {
+                    Some(buf.text())
+                } else {
+                    None
+                };
                 self.active_loading_file_id = None;
                 self.open_buffers.push(buf);
                 self.active_tab = self.open_buffers.len() - 1;
                 self.scroll_line = 0;
                 self.editor_scroll_x = 0;
+                if let Some(txt) = lsp_text {
+                    self.lsp_hub.notify_document_open(&path, lsp_lang, &txt);
+                }
                 if line_1_based.is_none() && col_1_based.is_none() {
                     self.status_notification = format!("已打开: {}", path.display());
                 }
@@ -4247,6 +4486,7 @@ impl IdeApplicationState {
         match action {
             IdeAction::OpenFolder => self.request_open_folder_dialog(),
             IdeAction::OpenFromGitRepo => self.open_clone_git_repo_modal(),
+            IdeAction::OpenRecentProjects => self.open_recent_projects_modal(),
             IdeAction::SwitchUiLanguage => {
                 let next = self.ui_lang.toggle();
                 self.set_ui_language(next);
@@ -4257,6 +4497,18 @@ impl IdeApplicationState {
                 self.trigger_search_everywhere(14);
                 self.touch_caret_activity();
             }
+            IdeAction::FindInActiveFile => {
+                if self.abort_without_open_file() {
+                    return;
+                }
+                self.open_editor_find_bar(false);
+            }
+            IdeAction::ReplaceInActiveFile => {
+                if self.abort_without_open_file() {
+                    return;
+                }
+                self.open_editor_find_bar(true);
+            }
             IdeAction::FindInFiles => {
                 self.focus = FocusTarget::FindInFilesModal;
                 if self.search_query_input.is_empty() {
@@ -4266,11 +4518,27 @@ impl IdeApplicationState {
                 self.trigger_find_in_files(20);
                 self.touch_caret_activity();
             }
+            IdeAction::GoToLine => {
+                if self.abort_without_open_file() {
+                    return;
+                }
+                self.open_go_to_line_modal();
+            }
+            IdeAction::NavigateBack => {
+                let _ = self.navigate_back();
+            }
+            IdeAction::NavigateForward => {
+                let _ = self.navigate_forward();
+            }
             IdeAction::GoToDeclaration => {
                 if self.abort_without_open_file() {
                     return;
                 }
                 self.navigate_to_declaration_or_usages();
+            }
+            IdeAction::LocateInProjectView => {
+                self.left_tool = Some(ToolWindowId::Project);
+                let _ = self.locate_active_file_in_project_tree();
             }
             IdeAction::NewFileInProject => {
                 self.modal_text_input.set_text("new_module.rs");
@@ -4305,7 +4573,17 @@ impl IdeApplicationState {
                 if self.abort_without_open_file() {
                     return;
                 }
+                if self.format_on_save {
+                    self.active_buffer_mut().reformat_basic();
+                }
                 if self.active_buffer_mut().save().is_ok() {
+                    if self.lsp_hub.live_lsp_enabled {
+                        let (p, lang, txt) = {
+                            let b = self.active_buffer();
+                            (b.path.clone(), b.language, b.text())
+                        };
+                        self.lsp_hub.notify_document_save(&p, lang, &txt);
+                    }
                     self.refresh_active_buffer_diagnostics();
                     self.git_engine.request_refresh();
                     self.status_notification =
@@ -4450,6 +4728,25 @@ impl IdeApplicationState {
                 self.agent_hub.active_provider = AgentProviderKind::OpenAiCodexCli;
                 self.agent_mode = self.agent_hub.normalize_mode_for_active(self.agent_mode);
                 self.right_agent_open = true;
+            }
+            IdeAction::BuildProject => {
+                let build_idx = self.run_configs.iter().position(|c| {
+                    let n = c.name.to_ascii_lowercase();
+                    n.contains("check") || n.contains("build") || n.contains("compile")
+                });
+                if let Some(idx) = build_idx {
+                    self.active_run_config = idx;
+                    self.toggle_run_config_execution(idx);
+                } else {
+                    self.refresh_active_buffer_diagnostics();
+                    self.bottom_tool = Some(ToolWindowId::Problems);
+                    self.status_notification = self
+                        .tr(
+                            "已触发项目诊断检查与构建验证 (Ctrl+F9)",
+                            "Triggered project build & diagnostics check (Ctrl+F9)",
+                        )
+                        .to_string();
+                }
             }
             IdeAction::RunActiveConfig => {
                 self.toggle_run_config_execution(self.active_run_config);
@@ -4675,11 +4972,52 @@ impl IdeApplicationState {
                 };
                 self.save_global_settings();
             }
+            IdeAction::ToggleProblemsWindow => {
+                self.bottom_tool = if self.bottom_tool == Some(ToolWindowId::Problems) {
+                    None
+                } else {
+                    self.refresh_active_buffer_diagnostics();
+                    Some(ToolWindowId::Problems)
+                };
+                self.save_global_settings();
+            }
+            IdeAction::ToggleDebugWindow => {
+                self.bottom_tool = if self.bottom_tool == Some(ToolWindowId::Debug) {
+                    None
+                } else {
+                    Some(ToolWindowId::Debug)
+                };
+                self.save_global_settings();
+            }
+            IdeAction::ToggleMainMenuBar => {
+                self.always_show_main_menu = !self.always_show_main_menu;
+                self.hamburger_menu_expanded = self.always_show_main_menu;
+                if !self.always_show_main_menu {
+                    self.active_menu_category = None;
+                }
+                self.status_notification = if self.always_show_main_menu {
+                    self.tr("已开启顶部常驻主菜单栏", "Pinned main menu bar in toolbar")
+                        .to_string()
+                } else {
+                    self.tr("已恢复 Islands 折叠主菜单", "Restored Islands compact main menu")
+                        .to_string()
+                };
+                self.save_global_settings();
+            }
             IdeAction::OpenSettingsModal => {
                 self.focus = FocusTarget::SettingsModal;
                 self.settings_query_input.clear();
                 self.settings_sdk_focus = None;
                 self.sync_mobile_sdk_inputs();
+                self.settings_nav_scroll = 0;
+                self.modal_scroll = 0;
+                self.touch_caret_activity();
+            }
+            IdeAction::OpenKeymapSettings => {
+                self.settings_page = SettingsPage::Keymap;
+                self.focus = FocusTarget::SettingsModal;
+                self.settings_query_input.clear();
+                self.settings_sdk_focus = None;
                 self.settings_nav_scroll = 0;
                 self.modal_scroll = 0;
                 self.touch_caret_activity();
@@ -4732,6 +5070,21 @@ impl IdeApplicationState {
                 );
                 self.bottom_panel_height = (self.bottom_panel_height + 48).min(max);
             }
+            IdeAction::ResetDefaultLayout => {
+                self.dock_left = DockPane::Project;
+                self.dock_right = DockPane::Agent;
+                self.dock_bottom = DockPane::Tooling;
+                self.left_tool = Some(ToolWindowId::Project);
+                self.left_panel_width = 248;
+                self.right_agent_open = true;
+                self.right_panel_width = 420;
+                self.bottom_tool = None;
+                self.bottom_panel_height = 220;
+                self.status_notification = self
+                    .tr("已恢复默认 Islands 布局", "Restored default Islands layout")
+                    .to_string();
+                self.save_global_settings();
+            }
         }
     }
 
@@ -4767,6 +5120,9 @@ impl IdeApplicationState {
             let buf = self.active_buffer();
             (buf.path.clone(), buf.language, buf.text())
         };
+        if self.lsp_hub.live_lsp_enabled && lang.supports_symbol_indexing() {
+            self.lsp_hub.notify_document_change(&path, lang, &text);
+        }
         self.lsp_hub.refresh_buffer_diagnostics(&path, lang, &text);
     }
 
@@ -4778,237 +5134,1193 @@ impl IdeApplicationState {
         }
     }
 
-    /// IDEA `Ctrl+B` / `Ctrl+Click`: 转到符号的声明/定义；若已位于定义处则查找全工作区引用 (Usages)
-    pub fn navigate_to_declaration_or_usages(&mut self) {
-        let symbol = self.active_buffer().word_at_cursor();
-        self.navigate_to_symbol_declaration_or_usages(symbol, true);
+    fn push_nav_history(&mut self) {
+        if self.open_buffers.is_empty() {
+            return;
+        }
+        let (path, line_0, col_0) = {
+            let b = self.active_buffer();
+            (b.path.clone(), b.cursor_line, b.cursor_col)
+        };
+        self.push_nav_history_at(path, line_0, col_0);
     }
 
-    pub fn navigate_to_symbol_declaration_or_usages(
-        &mut self,
-        symbol: Option<String>,
-        allow_first_structure_fallback: bool,
-    ) {
-        self.ensure_workspace_index_started();
-        let symbol = symbol.or_else(|| {
-            if allow_first_structure_fallback {
-                self.ensure_structure_symbols_cached()
-                    .first()
-                    .map(|s| s.name.clone())
-            } else {
-                None
+    fn push_nav_history_at(&mut self, path: PathBuf, line_0: usize, col_0: usize) {
+        let loc = NavLocation {
+            path,
+            line_0,
+            col_0,
+        };
+        if self.nav_back_stack.last() != Some(&loc) {
+            self.nav_back_stack.push(loc);
+            if self.nav_back_stack.len() > 100 {
+                self.nav_back_stack.remove(0);
             }
-        });
-        let Some(sym) = symbol else {
-            if allow_first_structure_fallback {
+        }
+        self.nav_forward_stack.clear();
+    }
+
+    /// IDEA `Ctrl+Alt+Left` / 鼠标后退键：返回上一导航位置
+    pub fn navigate_back(&mut self) -> bool {
+        let Some(target) = self.nav_back_stack.pop() else {
+            self.status_notification = self
+                .tr("没有可返回的导航历史", "No navigation history to go back")
+                .to_string();
+            return false;
+        };
+        if !self.open_buffers.is_empty() {
+            let cur = {
+                let b = self.active_buffer();
+                NavLocation {
+                    path: b.path.clone(),
+                    line_0: b.cursor_line,
+                    col_0: b.cursor_col,
+                }
+            };
+            if self.nav_forward_stack.last() != Some(&cur) {
+                self.nav_forward_stack.push(cur);
+            }
+        }
+        self.symbol_nav_popup = None;
+        self.open_file_at_line_col(target.path, Some(target.line_0 + 1), Some(target.col_0 + 1));
+        true
+    }
+
+    /// IDEA `Ctrl+Alt+Right` / 鼠标前进键：前进至下一导航位置
+    pub fn navigate_forward(&mut self) -> bool {
+        let Some(target) = self.nav_forward_stack.pop() else {
+            self.status_notification = self
+                .tr("没有可前进的导航历史", "No navigation history to go forward")
+                .to_string();
+            return false;
+        };
+        if !self.open_buffers.is_empty() {
+            let cur = {
+                let b = self.active_buffer();
+                NavLocation {
+                    path: b.path.clone(),
+                    line_0: b.cursor_line,
+                    col_0: b.cursor_col,
+                }
+            };
+            if self.nav_back_stack.last() != Some(&cur) {
+                self.nav_back_stack.push(cur);
+            }
+        }
+        self.symbol_nav_popup = None;
+        self.open_file_at_line_col(target.path, Some(target.line_0 + 1), Some(target.col_0 + 1));
+        true
+    }
+
+    pub fn close_symbol_nav_popup(&mut self) {
+        self.symbol_nav_popup = None;
+    }
+
+    pub fn symbol_nav_popup_move(&mut self, delta: i32) {
+        let Some(popup) = self.symbol_nav_popup.as_mut() else {
+            return;
+        };
+        if popup.entries.is_empty() {
+            return;
+        }
+        let len = popup.entries.len();
+        let next = if delta < 0 {
+            popup.selected_idx.saturating_sub((-delta) as usize)
+        } else {
+            (popup.selected_idx + delta as usize).min(len - 1)
+        };
+        popup.selected_idx = next;
+        let max_vis = 9usize;
+        if popup.selected_idx < popup.scroll {
+            popup.scroll = popup.selected_idx;
+        } else if popup.selected_idx >= popup.scroll + max_vis {
+            popup.scroll = popup.selected_idx + 1 - max_vis;
+        }
+    }
+
+    pub fn confirm_symbol_nav_popup_selection(&mut self) -> bool {
+        let Some(idx) = self.symbol_nav_popup.as_ref().map(|p| p.selected_idx) else {
+            return false;
+        };
+        self.jump_to_symbol_nav_entry(idx);
+        true
+    }
+
+    pub fn jump_to_symbol_nav_entry(&mut self, idx: usize) {
+        let Some(entry) = self
+            .symbol_nav_popup
+            .as_ref()
+            .and_then(|p| p.entries.get(idx))
+            .cloned()
+        else {
+            self.symbol_nav_popup = None;
+            return;
+        };
+        let kind = self
+            .symbol_nav_popup
+            .as_ref()
+            .map(|p| p.kind)
+            .unwrap_or(SymbolNavPopupKind::Declarations);
+        let sym = self
+            .symbol_nav_popup
+            .as_ref()
+            .map(|p| p.symbol.clone())
+            .unwrap_or_default();
+        self.symbol_nav_popup = None;
+        self.push_nav_history();
+        self.jump_to_resolved_location(
+            entry.path,
+            entry.line_0,
+            entry.col_0,
+            &sym,
+            kind == SymbolNavPopupKind::Usages,
+        );
+    }
+
+    fn jump_to_resolved_location(
+        &mut self,
+        target_path: PathBuf,
+        line_0: usize,
+        col_0: usize,
+        symbol: &str,
+        is_usage: bool,
+    ) {
+        let active_path = self.active_buffer().path.clone();
+        if workspace_paths_equal(&active_path, &target_path) {
+            self.active_editor_diff = None;
+            self.active_media_tab = None;
+            let buf = self.active_buffer_mut();
+            let max_l = buf.line_count().saturating_sub(1);
+            let tl = line_0.min(max_l);
+            let tc = col_0.min(buf.line_len_chars(tl));
+            buf.set_cursor(tl, tc, false);
+            self.scroll_line = tl.saturating_sub(4);
+            self.ensure_editor_cursor_visible();
+            self.focus = FocusTarget::Editor;
+            self.touch_caret_activity();
+            self.status_notification = format!(
+                "{}: {} ({} {})",
+                if is_usage {
+                    self.tr("已跳转至符号用法", "Navigated to usage")
+                } else {
+                    self.tr("已跳转至符号定义", "Navigated to declaration")
+                },
+                symbol,
+                self.tr("第", "Line"),
+                tl + 1
+            );
+        } else {
+            let fname = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            self.open_file_at_line_col(target_path, Some(line_0 + 1), Some(col_0 + 1));
+            self.status_notification = format!(
+                "{}: {} ({}:{})",
+                if is_usage {
+                    self.tr("已跨文件跳转至符号用法", "Navigated to usage")
+                } else {
+                    self.tr("已跨文件跳转至符号定义", "Navigated to declaration")
+                },
+                symbol,
+                fname,
+                line_0 + 1
+            );
+        }
+    }
+
+    fn compute_editor_anchor_for_pos(&self, line_0: usize, col_0: usize) -> (i32, i32) {
+        let rel_row = line_0.saturating_sub(self.scroll_line) as i32;
+        let y = (self.editor_code_rect.y + (rel_row + 1) * 22 + 2)
+            .clamp(self.editor_code_rect.y + 22, (self.editor_code_rect.y + self.editor_code_rect.h).max(self.editor_code_rect.y + 22));
+        let approx_x = self.editor_code_start_x + (col_0 as i32 * 8) - self.editor_scroll_x;
+        let x = approx_x.clamp(
+            self.editor_code_rect.x + 12,
+            (self.editor_code_rect.x + self.editor_code_rect.w - 40).max(self.editor_code_rect.x + 12),
+        );
+        (x, y)
+    }
+
+    /// IDEA `Ctrl+B` / `Ctrl+Click`: 转到符号的声明/定义；若已位于定义处则通过内联弹窗展示符号引用 (Usages)
+    pub fn navigate_to_declaration_or_usages(&mut self) {
+        if self.open_buffers.is_empty() {
+            return;
+        }
+        let (line_0, col_0) = {
+            let b = self.active_buffer();
+            (b.cursor_line, b.cursor_col)
+        };
+        let anchor = self.compute_editor_anchor_for_pos(line_0, col_0);
+        self.navigate_to_declaration_or_usages_at(line_0, col_0, anchor, true);
+    }
+
+    pub fn navigate_to_declaration_or_usages_at(
+        &mut self,
+        line_0: usize,
+        col_0: usize,
+        anchor_pos: (i32, i32),
+        notify_when_non_symbol: bool,
+    ) {
+        if self.open_buffers.is_empty() {
+            return;
+        }
+        self.symbol_nav_popup = None;
+        self.pending_lsp_nav = None;
+        self.ensure_workspace_index_started();
+
+        let (active_path, active_lang, active_text) = {
+            let buf = self.active_buffer();
+            (buf.path.clone(), buf.language, buf.text())
+        };
+
+        // 0. 若光标位于 ES/Vue/Svelte/Astro 模块导入路径字符串上（如 `'./UserCard.vue'` / `'@/utils/api'`），直接跳转目标文件
+        if let Some(cur_line_str) = active_text.lines().nth(line_0) {
+            if let Some((spec, _, _)) = import_specifier_at_line_col(cur_line_str, col_0, active_lang) {
+                if let Some(target_path) =
+                    resolve_es_module_specifier(&self.workspace_root, &active_path, &spec)
+                {
+                    let target_path = clean_workspace_path(target_path);
+                    self.push_nav_history_at(active_path, line_0, col_0);
+                    self.jump_to_resolved_location(target_path, 0, 0, &spec, false);
+                    return;
+                }
+            }
+        }
+
+        let Some(ctx) = analyze_symbol_usage_context(&active_text, active_lang, line_0, col_0) else {
+            if notify_when_non_symbol {
                 self.status_notification = self
                     .tr(
-                        "未识别到光标处的符号名称 (Ctrl+B)",
-                        "No symbol found at cursor (Ctrl+B)",
+                        "光标处没有可跳转的代码符号 (Ctrl+B)",
+                        "No navigable symbol at cursor (Ctrl+B)",
                     )
                     .to_string();
             }
             return;
         };
 
-        let (active_path, active_lang, active_text, cur_line) = {
-            let buf = self.active_buffer();
-            (buf.path.clone(), buf.language, buf.text(), buf.cursor_line)
+        // 1. 若对应语言的实时 LSP 服务已就绪，优先发起语义级 `textDocument/definition` 请求
+        if self.lsp_hub.is_live_server_ready(active_lang) {
+            if let Some(req_id) =
+                self.lsp_hub
+                    .request_definition(&active_path, active_lang, line_0, col_0, &active_text)
+            {
+                let srv = self
+                    .lsp_hub
+                    .server_name_for_lang(active_lang)
+                    .unwrap_or("LSP")
+                    .to_string();
+                self.pending_lsp_nav = Some(PendingLspNavRequest {
+                    request_id: req_id,
+                    origin_path: active_path,
+                    origin_line_0: line_0,
+                    origin_col_0: col_0,
+                    symbol: ctx.symbol.clone(),
+                    anchor_pos,
+                    ctx,
+                    active_lang,
+                });
+                self.status_notification = format!(
+                    "{} ({})...",
+                    self.tr("正在索引符号声明", "Resolving declaration"),
+                    srv
+                );
+                return;
+            }
+        } else if self.lsp_hub.live_lsp_enabled && active_lang.supports_symbol_indexing() {
+            // 后台预热该语言的 LSP 服务，本次交互立即通过内建 AST/作用域索引无延迟响应
+            self.lsp_hub
+                .notify_document_open(&active_path, active_lang, &active_text);
+        }
+
+        // 2. 内建作用域 + AST 符号索引精准解析（绝不退回全文搜索对话框）
+        self.resolve_symbol_navigation_ast(
+            &active_path,
+            active_lang,
+            &active_text,
+            line_0,
+            col_0,
+            &ctx,
+            anchor_pos,
+        );
+    }
+
+    fn resolve_symbol_navigation_ast(
+        &mut self,
+        active_path: &Path,
+        active_lang: ide_core::LanguageId,
+        active_text: &str,
+        line_0: usize,
+        col_0: usize,
+        ctx: &SymbolUsageContext,
+        anchor_pos: (i32, i32),
+    ) {
+        let sym = ctx.symbol.as_str();
+        let active_rel = active_path
+            .strip_prefix(&self.workspace_root)
+            .unwrap_or(active_path)
+            .to_string_lossy()
+            .to_string();
+
+        // A. 局部作用域优先（仅针对裸标识符，避免把 `self.x` / `Type::x` 误判为局部变量）
+        if matches!(ctx.access_kind, SymbolAccessKind::Bare) && !ctx.is_macro {
+            if let Some((local_def, fn_start, fn_end, on_local_decl)) =
+                find_enclosing_local_definition(active_text, active_lang, line_0, col_0, sym)
+            {
+                if !on_local_decl {
+                    self.push_nav_history_at(active_path.to_path_buf(), line_0, col_0);
+                    self.jump_to_resolved_location(
+                        active_path.to_path_buf(),
+                        local_def.line_0,
+                        local_def.col_0,
+                        sym,
+                        false,
+                    );
+                    return;
+                }
+                // 光标正位于局部变量/参数声明处：仅在当前函数作用域内列出其用法
+                let local_refs = find_symbol_references_in_source(
+                    active_text,
+                    active_lang,
+                    sym,
+                    Some((fn_start, fn_end)),
+                    Some((local_def.line_0, local_def.col_0)),
+                    80,
+                );
+                let entries: Vec<SymbolNavEntry> = local_refs
+                    .into_iter()
+                    .map(|h| SymbolNavEntry {
+                        path: active_path.to_path_buf(),
+                        relative_path: active_rel.clone(),
+                        line_0: h.line_0,
+                        col_0: h.col_0,
+                        kind_badge: "u".to_string(),
+                        container: None,
+                        preview: h.line_preview,
+                        language: active_lang,
+                        preview_spans: h.line_spans,
+                        match_text: Some(h.match_text),
+                    })
+                    .collect();
+                self.present_symbol_usages_entries(
+                    sym,
+                    entries,
+                    self.tr("局部作用域", "Local Scope").to_string(),
+                    anchor_pos,
+                );
+                return;
+            }
+        }
+
+        // B. 检查光标是否已位于当前文件的某个符号声明处（IDEA 风格：在声明处 Ctrl+Click -> 查找符号用法）
+        let active_defs = extract_file_definitions_with_path(active_text, active_lang, Some(active_path));
+        let cursor_on_active_decl = active_defs.iter().any(|d| {
+            d.name == sym
+                && d.line_0 == line_0
+                && col_0 >= d.col_0.saturating_sub(1)
+                && col_0 <= d.col_0 + sym.chars().count()
+        });
+        if cursor_on_active_decl {
+            let entries = self.collect_ast_workspace_usages(active_path, active_lang, sym, line_0, col_0);
+            self.present_symbol_usages_entries(
+                sym,
+                entries,
+                self.tr("AST 符号索引", "AST Index").to_string(),
+                anchor_pos,
+            );
+            return;
+        }
+
+        // B2. ES / Vue / Svelte / Astro / React 精准导入解析（支持 `import UserCard from './UserCard.vue'`、`import { fn } from '@/utils/...'`）
+        if matches!(
+            active_lang,
+            ide_core::LanguageId::TypeScript
+                | ide_core::LanguageId::JavaScript
+                | ide_core::LanguageId::Vue
+                | ide_core::LanguageId::Svelte
+                | ide_core::LanguageId::Astro
+                | ide_core::LanguageId::Html
+        ) {
+            for imp in extract_es_imports(active_text, active_lang) {
+                if imp.local_name != sym {
+                    continue;
+                }
+                let Some(target_raw) =
+                    resolve_es_module_specifier(&self.workspace_root, active_path, &imp.specifier)
+                else {
+                    continue;
+                };
+                let target_path = clean_workspace_path(target_raw);
+                let target_lang = ide_core::LanguageId::from_path(&target_path);
+                let target_text = self
+                    .open_buffers
+                    .iter()
+                    .find(|b| workspace_paths_equal(&b.path, &target_path))
+                    .map(|b| b.text())
+                    .or_else(|| std::fs::read_to_string(&target_path).ok());
+
+                if imp.is_default || imp.is_namespace {
+                    let (def_line, def_col) = if let Some(ref txt) = target_text {
+                        let tdefs =
+                            extract_file_definitions_with_path(txt, target_lang, Some(&target_path));
+                        if let Some(d) = tdefs.iter().find(|d| d.name == sym) {
+                            (d.line_0, d.col_0)
+                        } else if let Some(d) = tdefs.first() {
+                            (d.line_0, d.col_0)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    self.push_nav_history_at(active_path.to_path_buf(), line_0, col_0);
+                    self.jump_to_resolved_location(target_path, def_line, def_col, sym, false);
+                    return;
+                } else if let Some(exp_name) = imp.exported_name.as_deref() {
+                    if let Some(ref txt) = target_text {
+                        let tdefs =
+                            extract_file_definitions_with_path(txt, target_lang, Some(&target_path));
+                        if let Some(d) = tdefs.iter().find(|d| d.name == exp_name) {
+                            self.push_nav_history_at(active_path.to_path_buf(), line_0, col_0);
+                            self.jump_to_resolved_location(
+                                target_path,
+                                d.line_0,
+                                d.col_0,
+                                exp_name,
+                                false,
+                            );
+                            return;
+                        }
+                        if let Some((dl, dc)) = find_symbol_definition(txt, target_lang, exp_name) {
+                            self.push_nav_history_at(active_path.to_path_buf(), line_0, col_0);
+                            self.jump_to_resolved_location(target_path, dl, dc, exp_name, false);
+                            return;
+                        }
+                    }
+                    self.push_nav_history_at(active_path.to_path_buf(), line_0, col_0);
+                    self.jump_to_resolved_location(target_path, 0, 0, exp_name, false);
+                    return;
+                }
+            }
+        }
+
+        // C. 收集当前文件 + 已打开标签页 + 工作区符号索引的全部匹配声明并按上下文精准打分
+        let import_hints = extract_import_hints(active_text, active_lang, sym);
+        let mut candidates: Vec<WorkspaceSymbolLocation> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<(String, usize)> =
+            std::collections::HashSet::new();
+
+        let mut push_candidate = |loc: WorkspaceSymbolLocation| {
+            if workspace_paths_equal(&loc.path, active_path) && loc.line_0 == line_0 {
+                return;
+            }
+            let key = (
+                loc.path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase(),
+                loc.line_0,
+            );
+            if seen_keys.insert(key) {
+                candidates.push(loc);
+            }
         };
 
-        // 1. 当前文件内查找符号定义
-        if let Some((def_line, def_col)) = find_symbol_definition(&active_text, active_lang, &sym) {
-            if def_line != cur_line {
-                self.active_editor_diff = None;
-                self.active_media_tab = None;
-                self.active_buffer_mut().set_cursor(def_line, def_col, false);
-                self.scroll_line = def_line.saturating_sub(4);
-                self.ensure_editor_cursor_visible();
-                self.focus = FocusTarget::Editor;
-                self.touch_caret_activity();
-                self.status_notification = format!(
-                    "{}: {} ({} {})",
-                    self.tr("已跳转至符号定义", "Navigated to symbol"),
-                    sym,
-                    self.tr("第", "Line"),
-                    def_line + 1
+        // 1) 当前文件定义
+        let mut found_in_active = false;
+        for def in &active_defs {
+            if def.name == sym {
+                let score = score_definition_for_context(
+                    def,
+                    ctx,
+                    &import_hints,
+                    &active_rel,
+                    true,
+                    true,
                 );
-                return;
+                found_in_active = true;
+                let preview_spans = highlight_line_in_source(active_text, active_lang, def.line_0);
+                push_candidate(WorkspaceSymbolLocation {
+                    path: active_path.to_path_buf(),
+                    relative_path: active_rel.clone(),
+                    line_0: def.line_0,
+                    col_0: def.col_0,
+                    kind: Some(def.kind),
+                    container: def.container.clone(),
+                    preview: def.signature.clone(),
+                    preview_spans,
+                    match_text: Some(sym.to_string()),
+                    score,
+                });
+            }
+        }
+        if !found_in_active {
+            if let Some((def_line, def_col)) = find_symbol_definition(active_text, active_lang, sym) {
+                if def_line != line_0 {
+                    let preview = active_text
+                        .lines()
+                        .nth(def_line)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let preview_spans = highlight_line_in_source(active_text, active_lang, def_line);
+                    push_candidate(WorkspaceSymbolLocation {
+                        path: active_path.to_path_buf(),
+                        relative_path: active_rel.clone(),
+                        line_0: def_line,
+                        col_0: def_col,
+                        kind: None,
+                        container: None,
+                        preview,
+                        preview_spans,
+                        match_text: Some(sym.to_string()),
+                        score: 120,
+                    });
+                }
             }
         }
 
-        // 2. 在已打开的其他标签页或工作区索引文件中查找符号定义
+        // 2) 其他已打开的缓冲区
         for buf in &self.open_buffers {
-            if buf.path == active_path {
+            if workspace_paths_equal(&buf.path, active_path) {
                 continue;
             }
-            if let Some((def_line, def_col)) = find_symbol_definition(&buf.text(), buf.language, &sym) {
-                let target_path = buf.path.clone();
-                self.open_file(target_path.clone());
-                self.active_buffer_mut().set_cursor(def_line, def_col, false);
-                self.scroll_line = def_line.saturating_sub(4);
-                self.ensure_editor_cursor_visible();
-                self.focus = FocusTarget::Editor;
-                self.touch_caret_activity();
-                self.status_notification = format!(
-                    "{}: {} ({}:{})",
-                    self.tr("已跨文件跳转至符号定义", "Navigated to definition"),
-                    sym,
-                    target_path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                    def_line + 1
-                );
-                return;
+            let rel = buf
+                .path
+                .strip_prefix(&self.workspace_root)
+                .unwrap_or(&buf.path)
+                .to_string_lossy()
+                .to_string();
+            let btext = buf.text();
+            let same_lang = buf.language.is_same_ecosystem(active_lang);
+            for def in extract_file_definitions_with_path(&btext, buf.language, Some(&buf.path)) {
+                if def.name == sym {
+                    let score = score_definition_for_context(
+                        &def,
+                        ctx,
+                        &import_hints,
+                        &rel,
+                        false,
+                        same_lang,
+                    );
+                    let preview_spans = highlight_line_in_source(&btext, buf.language, def.line_0);
+                    push_candidate(WorkspaceSymbolLocation {
+                        path: buf.path.clone(),
+                        relative_path: rel.clone(),
+                        line_0: def.line_0,
+                        col_0: def.col_0,
+                        kind: Some(def.kind),
+                        container: def.container,
+                        preview: def.signature,
+                        preview_spans,
+                        match_text: Some(sym.to_string()),
+                        score,
+                    });
+                }
             }
         }
 
-        let indexed_hit = if let Ok(guard) = self.workspace_files_cache.try_read() {
-            guard.as_ref().and_then(|files| {
-                find_workspace_symbol_definition(
+        // 3) 工作区内存符号索引（若尚未就绪则用全词边界快速过滤扫描）
+        let indexed_hits = if let Ok(guard) = self.workspace_files_cache.try_read() {
+            guard.as_ref().map(|files| {
+                find_workspace_symbol_definitions(
                     files,
-                    &sym,
-                    Some(&active_path),
+                    ctx,
+                    &import_hints,
+                    Some(active_path),
                     Some(active_lang),
                 )
             })
         } else {
             None
         };
-        if let Some((target_path, def_line, def_col)) = indexed_hit {
-            self.open_file(target_path.clone());
-            self.active_buffer_mut().set_cursor(def_line, def_col, false);
-            self.scroll_line = def_line.saturating_sub(4);
-            self.ensure_editor_cursor_visible();
-            self.focus = FocusTarget::Editor;
-            self.touch_caret_activity();
+        let ws_hits = indexed_hits.unwrap_or_else(|| {
+            find_workspace_symbol_definitions_uncached(
+                &self.workspace_root,
+                ctx,
+                &import_hints,
+                Some(active_path),
+                Some(active_lang),
+            )
+        });
+        for hit in ws_hits {
+            push_candidate(hit);
+        }
+
+        candidates.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.relative_path.cmp(&b.relative_path))
+                .then_with(|| a.line_0.cmp(&b.line_0))
+        });
+
+        if candidates.is_empty() {
             self.status_notification = format!(
-                "{}: {} ({}:{})",
-                self.tr("已跨文件跳转至符号定义", "Navigated to definition"),
-                sym,
-                target_path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                def_line + 1
+                "{}: '{}'",
+                self.tr("无法找到符号声明", "Cannot find declaration to go to"),
+                sym
             );
             return;
         }
 
-        let has_workspace_index = self
-            .workspace_files_cache
-            .try_read()
-            .map(|g| g.is_some())
-            .unwrap_or(false);
-        let mut candidate_files: Vec<PathBuf> = if let Ok(guard) = self.workspace_files_cache.try_read() {
-            guard
-                .as_ref()
-                .map(|list| list.iter().map(|f| f.full_path.clone()).collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if candidate_files.is_empty() {
-            candidate_files = self
-                .project_tree
-                .visible_entries
-                .iter()
-                .filter(|e| !e.is_dir)
-                .map(|e| e.path.clone())
-                .collect();
-        }
-        let mut checked_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        for path in candidate_files.into_iter().take(240) {
-            if path == active_path || !checked_paths.insert(path.clone()) {
-                continue;
-            }
-            let lang = ide_core::LanguageId::from_path(&path);
-            if !lang.supports_symbol_indexing() {
-                continue;
-            }
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if !content.contains(&sym) {
-                    continue;
-                }
-                if let Some((def_line, def_col)) = find_symbol_definition(&content, lang, &sym) {
-                    self.open_file(path.clone());
-                    self.active_buffer_mut().set_cursor(def_line, def_col, false);
-                    self.scroll_line = def_line.saturating_sub(4);
-                    self.ensure_editor_cursor_visible();
-                    self.focus = FocusTarget::Editor;
-                    self.touch_caret_activity();
-                    self.status_notification = format!(
-                        "{}: {} ({}:{})",
-                        self.tr("已跨文件跳转至符号定义", "Navigated to definition"),
-                        sym,
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                        def_line + 1
-                    );
-                    return;
-                }
-            }
+        // 若唯一候选或第一候选明显胜出（例如精确匹配容器类型 `Beta::run` / 当前文件 / 已导入路径），直接跳转
+        let clear_winner = candidates.len() == 1
+            || candidates[0].score >= candidates[1].score + 25;
+        if clear_winner {
+            let best = &candidates[0];
+            self.push_nav_history_at(active_path.to_path_buf(), line_0, col_0);
+            self.jump_to_resolved_location(best.path.clone(), best.line_0, best.col_0, sym, false);
+            return;
         }
 
-        // 若工作区索引尚未就绪（懒加载状态），使用 ripgrep 快速穿透折叠目录检索符号定义
-        if !has_workspace_index {
-            if let Ok(hits) = find_in_files(&self.workspace_root, &sym, 48) {
-                for hit in hits {
-                    let path = hit.path;
-                    if path == active_path || !checked_paths.insert(path.clone()) {
+        // 多个同等候选声明 -> 弹出 IDEA 风格内联声明选择器（带语法高亮，而非全文搜索！）
+        let top_score = candidates[0].score;
+        let entries: Vec<SymbolNavEntry> = candidates
+            .into_iter()
+            .filter(|c| c.score >= top_score - 60)
+            .take(40)
+            .map(|c| {
+                let lang = ide_core::LanguageId::from_path(&c.path);
+                let spans = if !c.preview_spans.is_empty() {
+                    c.preview_spans
+                } else {
+                    highlight_code_snippet_for_lang(&c.preview, lang)
+                };
+                SymbolNavEntry {
+                    path: c.path,
+                    relative_path: c.relative_path,
+                    line_0: c.line_0,
+                    col_0: c.col_0,
+                    kind_badge: c
+                        .kind
+                        .map(|k| k.icon_badge().to_string())
+                        .unwrap_or_else(|| "S".to_string()),
+                    container: c.container,
+                    preview: c.preview,
+                    language: lang,
+                    preview_spans: spans,
+                    match_text: c.match_text.or_else(|| Some(sym.to_string())),
+                }
+            })
+            .collect();
+        self.open_symbol_nav_popup(
+            SymbolNavPopupKind::Declarations,
+            sym.to_string(),
+            self.tr("AST 符号索引", "AST Index").to_string(),
+            entries,
+            anchor_pos,
+        );
+    }
+
+    fn collect_ast_workspace_usages(
+        &self,
+        active_path: &Path,
+        active_lang: ide_core::LanguageId,
+        sym: &str,
+        decl_line_0: usize,
+        decl_col_0: usize,
+    ) -> Vec<SymbolNavEntry> {
+        let open_snapshots: Vec<(PathBuf, ide_core::LanguageId, String)> = self
+            .open_buffers
+            .iter()
+            .map(|b| (b.path.clone(), b.language, b.text()))
+            .collect();
+        let indexed_guard = self.workspace_files_cache.try_read().ok();
+        let indexed_slice = indexed_guard
+            .as_ref()
+            .and_then(|g| g.as_deref());
+        let hits = find_workspace_symbol_references(
+            &self.workspace_root,
+            indexed_slice,
+            sym,
+            Some(active_path),
+            Some(active_lang),
+            &open_snapshots,
+            Some((active_path, decl_line_0, decl_col_0)),
+            120,
+        );
+        hits.into_iter()
+            .map(|h| {
+                let lang = ide_core::LanguageId::from_path(&h.path);
+                let spans = if !h.preview_spans.is_empty() {
+                    h.preview_spans
+                } else {
+                    highlight_code_snippet_for_lang(&h.preview, lang)
+                };
+                SymbolNavEntry {
+                    path: h.path,
+                    relative_path: h.relative_path,
+                    line_0: h.line_0,
+                    col_0: h.col_0,
+                    kind_badge: "u".to_string(),
+                    container: None,
+                    preview: h.preview,
+                    language: lang,
+                    preview_spans: spans,
+                    match_text: h.match_text.or_else(|| Some(sym.to_string())),
+                }
+            })
+            .collect()
+    }
+
+    fn present_symbol_usages_entries(
+        &mut self,
+        sym: &str,
+        entries: Vec<SymbolNavEntry>,
+        engine_label: String,
+        anchor_pos: (i32, i32),
+    ) {
+        if entries.is_empty() {
+            self.status_notification = format!(
+                "{}: '{}'",
+                self.tr("未找到符号的其他用法", "No usages found for"),
+                sym
+            );
+            return;
+        }
+        if entries.len() == 1 {
+            let only = &entries[0];
+            self.push_nav_history();
+            self.jump_to_resolved_location(only.path.clone(), only.line_0, only.col_0, sym, true);
+            return;
+        }
+        self.open_symbol_nav_popup(
+            SymbolNavPopupKind::Usages,
+            sym.to_string(),
+            engine_label,
+            entries,
+            anchor_pos,
+        );
+    }
+
+    fn open_symbol_nav_popup(
+        &mut self,
+        kind: SymbolNavPopupKind,
+        symbol: String,
+        engine_label: String,
+        entries: Vec<SymbolNavEntry>,
+        anchor_pos: (i32, i32),
+    ) {
+        let count = entries.len();
+        self.symbol_nav_popup = Some(SymbolNavPopup {
+            kind,
+            symbol: symbol.clone(),
+            engine_label,
+            entries,
+            selected_idx: 0,
+            scroll: 0,
+            anchor_pos,
+            rect: Rect::new(0, 0, 0, 0),
+        });
+        self.focus = FocusTarget::Editor;
+        self.status_notification = match kind {
+            SymbolNavPopupKind::Declarations => format!(
+                "{} '{}' ({} {})",
+                self.tr("请选择声明目标", "Choose declaration for"),
+                symbol,
+                count,
+                self.tr("处", "matches")
+            ),
+            SymbolNavPopupKind::Usages => format!(
+                "'{}' {} ({} {})",
+                symbol,
+                self.tr("的符号用法", "usages"),
+                count,
+                self.tr("处", "usages")
+            ),
+        };
+    }
+
+    fn lsp_locations_to_nav_entries(
+        &self,
+        locs: Vec<LspLocation>,
+        badge: &str,
+        symbol: &str,
+    ) -> Vec<SymbolNavEntry> {
+        let mut source_cache: HashMap<PathBuf, String> = HashMap::new();
+        let mut out = Vec::with_capacity(locs.len());
+        for loc in locs {
+            let path = clean_workspace_path(loc.path);
+            let lang = ide_core::LanguageId::from_path(&path);
+            let rel = path
+                .strip_prefix(&self.workspace_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            let (raw_line, preview_spans) = if let Some(open_buf) = self
+                .open_buffers
+                .iter()
+                .find(|b| workspace_paths_equal(&b.path, &path))
+            {
+                let full_text = open_buf.text();
+                let rl = open_buf.line_text(loc.line_0);
+                let spans = highlight_line_in_source(&full_text, open_buf.language, loc.line_0);
+                (rl, spans)
+            } else {
+                let text = source_cache.entry(path.clone()).or_insert_with(|| {
+                    std::fs::read_to_string(&path).unwrap_or_default()
+                });
+                let rl = text.lines().nth(loc.line_0).unwrap_or("").to_string();
+                let spans = highlight_line_in_source(text, lang, loc.line_0);
+                (rl, spans)
+            };
+            let preview = raw_line.trim().to_string();
+            let char_col = if !raw_line.is_empty() {
+                ide_lsp::utf16_col_to_char(&raw_line, loc.col_0)
+            } else {
+                loc.col_0
+            };
+            let spans = if !preview_spans.is_empty() {
+                preview_spans
+            } else {
+                highlight_code_snippet_for_lang(&preview, lang)
+            };
+            out.push(SymbolNavEntry {
+                path,
+                relative_path: rel,
+                line_0: loc.line_0,
+                col_0: char_col,
+                kind_badge: badge.to_string(),
+                container: None,
+                preview,
+                language: lang,
+                preview_spans: spans,
+                match_text: if symbol.is_empty() {
+                    None
+                } else {
+                    Some(symbol.to_string())
+                },
+            });
+        }
+        out
+    }
+
+    fn handle_lsp_nav_events(&mut self, events: Vec<LspNavEvent>) -> bool {
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                LspNavEvent::ServerReady { server_name, .. } => {
+                    self.status_notification = format!(
+                        "LSP {} {}",
+                        server_name,
+                        self.tr("语义索引已就绪", "semantic index ready")
+                    );
+                    changed = true;
+                }
+                LspNavEvent::Hover {
+                    request_id,
+                    info,
+                    ..
+                } => {
+                    if let Some((pending_id, pending_path, line_0, start_col)) =
+                        self.pending_lsp_hover_req.as_ref()
+                    {
+                        if *pending_id == request_id {
+                            let still_same_hover = self.ctrl_held
+                                && !self.open_buffers.is_empty()
+                                && workspace_paths_equal(&self.active_buffer().path, pending_path)
+                                && self
+                                    .ctrl_hover_symbol
+                                    .as_ref()
+                                    .is_some_and(|(hl, hsc, _, _)| *hl == *line_0 && *hsc == *start_col);
+                            if still_same_hover {
+                                if let Some(hinfo) = info {
+                                    self.ctrl_hover_tooltip =
+                                        Some((*line_0, *start_col, hinfo.summary));
+                                    changed = true;
+                                }
+                            }
+                            self.pending_lsp_hover_req = None;
+                        }
+                    }
+                }
+                LspNavEvent::Locations {
+                    request_id,
+                    kind,
+                    locations,
+                    server_name,
+                } => {
+                    let matches_pending = self
+                        .pending_lsp_nav
+                        .as_ref()
+                        .is_some_and(|p| p.request_id == request_id);
+                    if !matches_pending {
                         continue;
                     }
-                    let lang = ide_core::LanguageId::from_path(&path);
-                    if !lang.supports_symbol_indexing() {
-                        continue;
-                    }
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        if let Some((def_line, def_col)) = find_symbol_definition(&content, lang, &sym) {
-                            self.open_file(path.clone());
-                            self.active_buffer_mut().set_cursor(def_line, def_col, false);
-                            self.scroll_line = def_line.saturating_sub(4);
-                            self.ensure_editor_cursor_visible();
-                            self.focus = FocusTarget::Editor;
-                            self.touch_caret_activity();
-                            self.status_notification = format!(
-                                "{}: {} ({}:{})",
-                                self.tr("已跨文件跳转至符号定义", "Navigated to definition"),
-                                sym,
-                                path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                                def_line + 1
-                            );
-                            return;
+                    let req = self.pending_lsp_nav.take().unwrap();
+                    changed = true;
+
+                    match kind {
+                        LspNavRequestKind::Definition => {
+                            let mut same_site = false;
+                            let mut other_locs = Vec::new();
+                            for loc in locations {
+                                let clean_loc_path = clean_workspace_path(loc.path.clone());
+                                if workspace_paths_equal(&clean_loc_path, &req.origin_path)
+                                    && loc.line_0 == req.origin_line_0
+                                {
+                                    same_site = true;
+                                } else {
+                                    other_locs.push(loc);
+                                }
+                            }
+
+                            if other_locs.len() == 1 {
+                                let entries =
+                                    self.lsp_locations_to_nav_entries(other_locs, "L", &req.symbol);
+                                let only = &entries[0];
+                                self.push_nav_history_at(
+                                    req.origin_path,
+                                    req.origin_line_0,
+                                    req.origin_col_0,
+                                );
+                                self.jump_to_resolved_location(
+                                    only.path.clone(),
+                                    only.line_0,
+                                    only.col_0,
+                                    &req.symbol,
+                                    false,
+                                );
+                            } else if other_locs.len() > 1 {
+                                let entries =
+                                    self.lsp_locations_to_nav_entries(other_locs, "L", &req.symbol);
+                                self.open_symbol_nav_popup(
+                                    SymbolNavPopupKind::Declarations,
+                                    req.symbol,
+                                    format!("LSP ({server_name})"),
+                                    entries,
+                                    req.anchor_pos,
+                                );
+                            } else if same_site {
+                                // 光标正位于符号声明处：继续发起 LSP `textDocument/references` 查找语义级用法
+                                let cur_text = self
+                                    .open_buffers
+                                    .iter()
+                                    .find(|b| workspace_paths_equal(&b.path, &req.origin_path))
+                                    .map(|b| b.text())
+                                    .unwrap_or_default();
+                                if let Some(ref_req_id) = self.lsp_hub.request_references(
+                                    &req.origin_path,
+                                    req.active_lang,
+                                    req.origin_line_0,
+                                    req.origin_col_0,
+                                    &cur_text,
+                                    false,
+                                ) {
+                                    self.pending_lsp_nav = Some(PendingLspNavRequest {
+                                        request_id: ref_req_id,
+                                        ..req
+                                    });
+                                } else {
+                                    let entries = self.collect_ast_workspace_usages(
+                                        &req.origin_path,
+                                        req.active_lang,
+                                        &req.symbol,
+                                        req.origin_line_0,
+                                        req.origin_col_0,
+                                    );
+                                    self.present_symbol_usages_entries(
+                                        &req.symbol,
+                                        entries,
+                                        self.tr("AST 符号索引", "AST Index").to_string(),
+                                        req.anchor_pos,
+                                    );
+                                }
+                            } else {
+                                // LSP 未返回位置（例如正在初始加载或宏展开）-> 平滑回退到 AST/作用域符号索引
+                                let cur_text = self
+                                    .open_buffers
+                                    .iter()
+                                    .find(|b| workspace_paths_equal(&b.path, &req.origin_path))
+                                    .map(|b| b.text())
+                                    .unwrap_or_default();
+                                self.resolve_symbol_navigation_ast(
+                                    &req.origin_path,
+                                    req.active_lang,
+                                    &cur_text,
+                                    req.origin_line_0,
+                                    req.origin_col_0,
+                                    &req.ctx,
+                                    req.anchor_pos,
+                                );
+                            }
+                        }
+                        LspNavRequestKind::References => {
+                            let filtered: Vec<LspLocation> = locations
+                                .into_iter()
+                                .filter(|loc| {
+                                    let cp = clean_workspace_path(loc.path.clone());
+                                    !(workspace_paths_equal(&cp, &req.origin_path)
+                                        && loc.line_0 == req.origin_line_0
+                                        && loc.col_0.abs_diff(req.origin_col_0)
+                                            <= req.symbol.chars().count())
+                                })
+                                .collect();
+                            let entries =
+                                self.lsp_locations_to_nav_entries(filtered, "u", &req.symbol);
+                            if entries.is_empty() {
+                                // 若 LSP 尚在冷启动导致引用为空，再用 AST 词法引用补充检查
+                                let ast_entries = self.collect_ast_workspace_usages(
+                                    &req.origin_path,
+                                    req.active_lang,
+                                    &req.symbol,
+                                    req.origin_line_0,
+                                    req.origin_col_0,
+                                );
+                                self.present_symbol_usages_entries(
+                                    &req.symbol,
+                                    ast_entries,
+                                    self.tr("AST 符号索引", "AST Index").to_string(),
+                                    req.anchor_pos,
+                                );
+                            } else {
+                                self.present_symbol_usages_entries(
+                                    &req.symbol,
+                                    entries,
+                                    format!("LSP ({server_name})"),
+                                    req.anchor_pos,
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+        changed
+    }
 
-        // 3. 若光标已在定义处，或未找到单独声明，则自动查找全工作区用法 (Usages)
-        if allow_first_structure_fallback {
-            if let Some(first_sym) = self
-                .ensure_structure_symbols_cached()
-                .first()
-                .map(|s| (s.name.clone(), s.line))
-            {
-                if first_sym.1 != cur_line && self.active_buffer().word_at_cursor().is_none() {
-                    self.active_buffer_mut().set_cursor(first_sym.1, 0, false);
-                    self.scroll_line = first_sym.1.saturating_sub(3);
-                    self.status_notification = format!(
-                        "{}: {} ({} {})",
-                        self.tr("已跳转至符号定义", "Navigated to symbol"),
-                        first_sym.0,
-                        self.tr("第", "Line"),
-                        first_sym.1 + 1
-                    );
-                    return;
+    fn compute_quick_symbol_preview(
+        &self,
+        active_path: &Path,
+        active_lang: ide_core::LanguageId,
+        active_text: &str,
+        line_0: usize,
+        col_0: usize,
+    ) -> Option<String> {
+        if let Some(cur_line) = active_text.lines().nth(line_0) {
+            if let Some((spec, _, _)) = import_specifier_at_line_col(cur_line, col_0, active_lang) {
+                if let Some(target_path) =
+                    resolve_es_module_specifier(&self.workspace_root, active_path, &spec)
+                {
+                    let rel = clean_workspace_path(target_path)
+                        .strip_prefix(&self.workspace_root)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or(spec);
+                    return Some(format!(
+                        "{}  ·  {}",
+                        rel,
+                        self.tr("Ctrl+点击打开模块文件", "Ctrl+Click to open module")
+                    ));
                 }
             }
         }
-        self.search_query_input.set_text(&sym);
-        self.search_query_input.select_all();
-        self.focus = FocusTarget::FindInFilesModal;
-        self.trigger_find_in_files(25);
-        self.touch_caret_activity();
-        self.status_notification = format!(
-            "{}: {}",
-            self.tr("正在检索符号在工作区中的全部用法", "Searching workspace usages for"),
-            sym
-        );
+        let ctx = analyze_symbol_usage_context(active_text, active_lang, line_0, col_0)?;
+        let sym = ctx.symbol.as_str();
+        // 1. Local variable / parameter
+        if matches!(ctx.access_kind, SymbolAccessKind::Bare) && !ctx.is_macro {
+            if let Some((local_def, _, _, on_decl)) =
+                find_enclosing_local_definition(active_text, active_lang, line_0, col_0, sym)
+            {
+                if on_decl {
+                    return Some(format!(
+                        "{}  ·  {}",
+                        local_def.signature,
+                        self.tr("Ctrl+点击查看局部用法", "Ctrl+Click for local usages")
+                    ));
+                }
+                return Some(format!(
+                    "{}  ·  {}:{}",
+                    local_def.signature,
+                    self.tr("第", "Line"),
+                    local_def.line_0 + 1
+                ));
+            }
+        }
+        // 2. Active file declarations
+        let active_defs =
+            extract_file_definitions_with_path(active_text, active_lang, Some(active_path));
+        if let Some(d) = active_defs
+            .iter()
+            .find(|d| d.name == sym && d.line_0 == line_0)
+        {
+            return Some(format!(
+                "{}  ·  {}",
+                d.signature,
+                self.tr("Ctrl+点击查看用法", "Ctrl+Click for usages")
+            ));
+        }
+        // 2b. Direct ES/Vue/Svelte/Astro import target preview
+        if matches!(
+            active_lang,
+            ide_core::LanguageId::TypeScript
+                | ide_core::LanguageId::JavaScript
+                | ide_core::LanguageId::Vue
+                | ide_core::LanguageId::Svelte
+                | ide_core::LanguageId::Astro
+                | ide_core::LanguageId::Html
+        ) {
+            for imp in extract_es_imports(active_text, active_lang) {
+                if imp.local_name == sym {
+                    if let Some(tp) =
+                        resolve_es_module_specifier(&self.workspace_root, active_path, &imp.specifier)
+                    {
+                        let tp = clean_workspace_path(tp);
+                        let rel = tp
+                            .strip_prefix(&self.workspace_root)
+                            .unwrap_or(&tp)
+                            .to_string_lossy()
+                            .to_string();
+                        return Some(format!("import {sym}  ·  {rel}"));
+                    }
+                }
+            }
+        }
+        let active_rel = active_path
+            .strip_prefix(&self.workspace_root)
+            .unwrap_or(active_path)
+            .to_string_lossy()
+            .to_string();
+        let hints = extract_import_hints(active_text, active_lang, sym);
+        let mut best: Option<(i32, String, String, usize)> = None;
+        for def in &active_defs {
+            if def.name == sym && def.line_0 != line_0 {
+                let s = score_definition_for_context(def, &ctx, &hints, &active_rel, true, true);
+                if best.as_ref().is_none_or(|(bs, ..)| s > *bs) {
+                    let fname = active_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    best = Some((s, def.signature.clone(), fname, def.line_0 + 1));
+                }
+            }
+        }
+        if let Ok(guard) = self.workspace_files_cache.try_read() {
+            if let Some(files) = guard.as_ref() {
+                if let Some(top) = find_workspace_symbol_definitions(
+                    files,
+                    &ctx,
+                    &hints,
+                    Some(active_path),
+                    Some(active_lang),
+                )
+                .into_iter()
+                .next()
+                {
+                    if best.as_ref().is_none_or(|(bs, ..)| top.score > *bs) {
+                        let fname = top
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&top.relative_path)
+                            .to_string();
+                        best = Some((top.score, top.preview, fname, top.line_0 + 1));
+                    }
+                }
+            }
+        }
+        best.map(|(_, sig, fname, l1)| format!("{sig}  ·  {fname}:{l1}"))
     }
 
     /// IDEA `Alt+Enter`: 在当前光标位置弹出上下文意图与快速修复菜单
@@ -7434,12 +8746,15 @@ impl IdeApplicationState {
         !self.hit_regions.iter().any(|(r, _)| r.contains(x, y))
     }
 
-    /// 收起顶部主菜单并恢复项目名称与分支显示
+    /// 收起顶部主菜单并恢复项目名称与分支显示（若开启了常驻主菜单栏，则仅收起下拉子菜单）
     pub fn close_top_menu(&mut self) -> bool {
-        let was_open = self.hamburger_menu_expanded || self.active_menu_category.is_some();
-        self.hamburger_menu_expanded = false;
+        let was_open = (!self.always_show_main_menu && self.hamburger_menu_expanded)
+            || self.active_menu_category.is_some();
+        if !self.always_show_main_menu {
+            self.hamburger_menu_expanded = false;
+            self.menu_trigger_and_bar_rect = Rect::new(0, 0, 0, 0);
+        }
         self.active_menu_category = None;
-        self.menu_trigger_and_bar_rect = Rect::new(0, 0, 0, 0);
         self.menu_dropdown_rect = Rect::new(0, 0, 0, 0);
         was_open
     }
@@ -7535,6 +8850,8 @@ impl IdeApplicationState {
         self.ctrl_held = held;
         if !held {
             self.ctrl_hover_symbol = None;
+            self.ctrl_hover_tooltip = None;
+            self.pending_lsp_hover_req = None;
         } else if self.editor_code_rect.contains(self.hover_pos.0, self.hover_pos.1) {
             self.ensure_workspace_index_started();
         }
@@ -7547,20 +8864,71 @@ impl IdeApplicationState {
             || self.active_editor_diff.is_some()
             || self.active_media_tab.is_some()
             || self.context_menu.is_some()
+            || self.symbol_nav_popup.is_some()
             || self.active_overlay_rects.iter().any(|r| r.contains(x, y))
             || !self.editor_code_rect.contains(x, y)
         {
             self.ctrl_hover_symbol = None;
+            self.ctrl_hover_tooltip = None;
+            self.pending_lsp_hover_req = None;
             return;
         }
         let found = self
             .hit_test_editor(x, y, canvas)
             .and_then(|(line, col)| {
-                self.active_buffer()
-                    .word_at_pos(line, col)
-                    .map(|(word, sc, ec)| (line, sc, ec, word))
+                let buf = self.active_buffer();
+                let lang = buf.language;
+                let line_str = buf.line_text(line);
+                if let Some((spec, sc, ec)) = import_specifier_at_line_col(&line_str, col, lang) {
+                    return Some((line, sc, ec, spec));
+                }
+                let state = self.highlight_state_before_line(line);
+                navigable_symbol_at_line_col(&line_str, col, lang, state)
+                    .map(|(word, sc, ec, _)| (line, sc, ec, word))
             });
-        self.ctrl_hover_symbol = found;
+        if found == self.ctrl_hover_symbol {
+            return;
+        }
+        self.ctrl_hover_symbol = found.clone();
+        self.ctrl_hover_tooltip = None;
+        self.pending_lsp_hover_req = None;
+
+        if let Some((line, sc, _ec, _)) = found {
+            let (path, lang, text) = {
+                let b = self.active_buffer();
+                (b.path.clone(), b.language, b.text())
+            };
+            if let Some(quick) =
+                self.compute_quick_symbol_preview(&path, lang, &text, line, sc)
+            {
+                self.ctrl_hover_tooltip = Some((line, sc, quick));
+            }
+            if self.lsp_hub.is_live_server_ready(lang) {
+                if let Some(req_id) = self.lsp_hub.request_hover(&path, lang, line, sc, &text) {
+                    self.pending_lsp_hover_req = Some((req_id, path, line, sc));
+                }
+            }
+        }
+    }
+
+    fn highlight_state_before_line(&self, target_line: usize) -> HighlightState {
+        if self.open_buffers.is_empty() {
+            return HighlightState::default();
+        }
+        let buf = self.active_buffer();
+        let lang = buf.language;
+        let mut state = HighlightState::default();
+        // SFC/HTML 文件必须从文件开头扫描 `<template>`/`<script>`/`<style>` 分区状态，避免大文件丢失 `<script>` 状态
+        let start = if lang.is_sfc_or_html() {
+            target_line.saturating_sub(8000)
+        } else {
+            target_line.saturating_sub(512)
+        };
+        for l in start..target_line.min(buf.line_count()) {
+            let txt = buf.line_text(l);
+            advance_highlight_state(&txt, lang, &mut state);
+        }
+        state
     }
 
     /// 命中左/右/底三处面板分割线（与 `render()` 坐标完全对齐）
@@ -7855,6 +9223,9 @@ impl IdeApplicationState {
             IdeAction::ToggleStructureWindow => self.left_tool == Some(ToolWindowId::Structure),
             IdeAction::ToggleAgentHubWindow => self.right_agent_open,
             IdeAction::ToggleTerminalWindow => self.bottom_tool == Some(ToolWindowId::Terminal),
+            IdeAction::ToggleProblemsWindow => self.bottom_tool == Some(ToolWindowId::Problems),
+            IdeAction::ToggleDebugWindow => self.bottom_tool == Some(ToolWindowId::Debug),
+            IdeAction::ToggleMainMenuBar => self.always_show_main_menu,
             IdeAction::SwitchToAntigravity => {
                 self.agent_hub.active_provider == AgentProviderKind::GoogleAntigravityAcp
             }
@@ -8072,16 +9443,27 @@ impl IdeApplicationState {
             self.refresh_workspace_file_index_async();
         }
         if self.lsp_hub.poll_updates() {
-            let (err_cnt, warn_cnt, _) = self.lsp_hub.diagnostic_counts();
-            self.status_notification = format!(
-                "{}: {} {}, {} {}",
-                self.tr("LSP 工作区检查完成", "LSP workspace check finished"),
-                err_cnt,
-                self.tr("个错误", "errors"),
-                warn_cnt,
-                self.tr("个警告", "warnings")
-            );
+            let nav_events = self.lsp_hub.take_navigation_events();
+            let had_nav = !nav_events.is_empty();
+            if had_nav {
+                self.handle_lsp_nav_events(nav_events);
+            } else {
+                let (err_cnt, warn_cnt, _) = self.lsp_hub.diagnostic_counts();
+                self.status_notification = format!(
+                    "{}: {} {}, {} {}",
+                    self.tr("LSP 工作区检查完成", "LSP workspace check finished"),
+                    err_cnt,
+                    self.tr("个错误", "errors"),
+                    warn_cnt,
+                    self.tr("个警告", "warnings")
+                );
+            }
             changed = true;
+        } else {
+            let nav_events = self.lsp_hub.take_navigation_events();
+            if !nav_events.is_empty() && self.handle_lsp_nav_events(nav_events) {
+                changed = true;
+            }
         }
         if git_outcome.clear_commit_input {
             self.git_commit_input.clear();
@@ -9358,6 +10740,11 @@ impl IdeApplicationState {
 
     /// 返回当前鼠标坐标 `(x, y)` 所在可滚动视图的「一屏可见行数/条目数」（用于系统「每次滚动一屏 / WHEEL_PAGESCROLL」设置）。
     pub fn wheel_page_lines_at(&self, x: i32, y: i32) -> usize {
+        if let Some(popup) = self.symbol_nav_popup.as_ref() {
+            if popup.rect.w > 0 && popup.rect.contains(x, y) {
+                return 9;
+            }
+        }
         if self.agent_model_popup_open && self.agent_model_popup_rect.contains(x, y) {
             return self.agent_model_max_visible.max(1);
         }
@@ -9434,6 +10821,13 @@ impl IdeApplicationState {
             }
         };
 
+        if let Some(popup) = self.symbol_nav_popup.as_mut() {
+            if popup.rect.w > 0 && popup.rect.contains(x, y) {
+                let max_scroll = popup.entries.len().saturating_sub(9);
+                popup.scroll = apply_delta(popup.scroll, lines_delta, max_scroll);
+                return;
+            }
+        }
         if self.agent_model_popup_open && self.agent_model_popup_rect.contains(x, y) {
             let total = self.agent_model_popup_items().len();
             let vis = self.agent_model_max_visible.max(1);
@@ -10390,6 +11784,7 @@ impl IdeApplicationState {
             self.mobile_popup_open = false;
             self.project_popup_open = false;
             self.more_menu_popup_open = false;
+            self.symbol_nav_popup = None;
             self.context_menu = None;
             if self.focus == FocusTarget::ImagePreviewModal {
                 self.close_image_preview();
@@ -10461,6 +11856,23 @@ impl IdeApplicationState {
         match &act {
             HitAction::ToggleMoreMenuPopup => {}
             _ => self.more_menu_popup_open = false,
+        }
+        match &act {
+            HitAction::ToggleProjectScopePopup | HitAction::SelectProjectScope(_) => {}
+            _ => self.project_scope_popup_open = false,
+        }
+        match &act {
+            HitAction::ToggleProjectOptionsPopup
+            | HitAction::ToggleCompactMiddlePackages
+            | HitAction::ToggleAlwaysSelectOpenedFile
+            | HitAction::ToggleTreeIndentGuides
+            | HitAction::ToggleGitFileColors
+            | HitAction::ToggleShowHiddenFiles => {}
+            _ => self.project_options_popup_open = false,
+        }
+        match &act {
+            HitAction::SelectSymbolNavEntry(_) => {}
+            _ => self.symbol_nav_popup = None,
         }
 
         match act {
@@ -10644,6 +12056,9 @@ impl IdeApplicationState {
                 self.focus = FocusTarget::Editor;
                 self.touch_caret_activity();
                 self.ensure_active_blame_loaded();
+                if self.always_select_opened_file {
+                    let _ = self.locate_active_file_in_project_tree();
+                }
             }
             HitAction::CloseTab(idx) => self.close_tab(idx),
             HitAction::SelectLoadingTab(id) => {
@@ -10666,12 +12081,18 @@ impl IdeApplicationState {
                 self.open_file(p);
                 self.focus = FocusTarget::Editor;
                 self.touch_caret_activity();
+                if self.always_select_opened_file {
+                    let _ = self.locate_active_file_in_project_tree();
+                }
             }
             HitAction::JumpToLine(line) => {
                 self.active_buffer_mut().set_cursor(line, 0, false);
                 self.ensure_editor_cursor_visible();
                 self.focus = FocusTarget::Editor;
                 self.touch_caret_activity();
+            }
+            HitAction::SelectSymbolNavEntry(idx) => {
+                self.jump_to_symbol_nav_entry(idx);
             }
             HitAction::ClickEditorLine | HitAction::FocusEditorBody => {
                 if let Some((line, col)) = self.hit_test_editor(x, y, canvas) {
@@ -10681,13 +12102,7 @@ impl IdeApplicationState {
                         self.mouse_drag_target = None;
                         self.focus = FocusTarget::Editor;
                         self.touch_caret_activity();
-                        let sym = self
-                            .active_buffer()
-                            .word_at_pos(line, col)
-                            .map(|(w, _, _)| w);
-                        if sym.is_some() {
-                            self.navigate_to_symbol_declaration_or_usages(sym, false);
-                        }
+                        self.navigate_to_declaration_or_usages_at(line, col, (x, y + 14), false);
                     } else {
                         self.active_buffer_mut().set_cursor(line, col, shift);
                         self.ensure_editor_cursor_visible();
@@ -10722,6 +12137,29 @@ impl IdeApplicationState {
             }
             HitAction::RefreshProjectTree => {
                 self.refresh_project_tree();
+            }
+            HitAction::ToggleProjectScopePopup => {
+                self.project_scope_popup_open = !self.project_scope_popup_open;
+                if self.project_scope_popup_open {
+                    self.project_options_popup_open = false;
+                }
+            }
+            HitAction::SelectProjectScope(scope) => {
+                self.project_view_scope = scope;
+                self.project_scope_popup_open = false;
+                self.tree_scroll = 0;
+                self.status_notification = format!(
+                    "{}: {}",
+                    self.tr("项目视图已切换为", "Project view scope"),
+                    scope.label_i18n(self.ui_lang)
+                );
+                self.save_global_settings();
+            }
+            HitAction::ToggleProjectOptionsPopup => {
+                self.project_options_popup_open = !self.project_options_popup_open;
+                if self.project_options_popup_open {
+                    self.project_scope_popup_open = false;
+                }
             }
             HitAction::ToggleLeftTool(tool) => {
                 if self.left_tool == Some(tool) {
@@ -12112,6 +13550,11 @@ impl IdeApplicationState {
                     self.save_global_settings();
                 }
             }
+            HitAction::ToggleSettingsNavGroup(group_key) => {
+                if !self.collapsed_settings_groups.remove(group_key) {
+                    self.collapsed_settings_groups.insert(group_key);
+                }
+            }
             HitAction::FocusSettingsSearch => {
                 self.commit_mobile_sdk_locations_from_inputs();
                 self.settings_sdk_focus = None;
@@ -12137,6 +13580,106 @@ impl IdeApplicationState {
                 } else {
                     self.tr("设置已应用", "Settings applied").to_string()
                 };
+            }
+            HitAction::ResetSettingsToDefaults => {
+                self.theme = IdeaTheme::from_kind(ThemeKind::IslandsDark);
+                self.keymap_scheme = KeymapScheme::IntelliJIdea;
+                self.set_ui_scale(1.0);
+                self.compact_mode = false;
+                self.always_show_main_menu = false;
+                self.hamburger_menu_expanded = false;
+                self.show_toolbar_git_widget = true;
+                self.show_toolbar_run_widget = true;
+                self.show_line_numbers = true;
+                self.highlight_current_line = true;
+                self.show_editor_breadcrumbs = true;
+                self.auto_indent_on_enter = true;
+                self.tab_size = 4;
+                self.use_tab_char = false;
+                self.format_on_save = false;
+                self.show_tree_indent_guides = true;
+                self.show_git_file_colors = true;
+                self.always_select_opened_file = false;
+                self.project_view_scope = ProjectViewScope::Project;
+                self.project_tree.set_compact_middle_packages(false);
+                self.project_tree.set_show_hidden_files(true);
+                self.status_notification = self
+                    .tr("已恢复默认 IntelliJ Islands 设置", "Restored default IntelliJ Islands settings")
+                    .to_string();
+                self.save_global_settings();
+            }
+            HitAction::ToggleCompactMode => {
+                self.compact_mode = !self.compact_mode;
+                self.save_global_settings();
+            }
+            HitAction::ToggleAlwaysShowMainMenu => {
+                self.always_show_main_menu = !self.always_show_main_menu;
+                self.hamburger_menu_expanded = self.always_show_main_menu;
+                if !self.always_show_main_menu {
+                    self.active_menu_category = None;
+                }
+                self.save_global_settings();
+            }
+            HitAction::ToggleToolbarGitWidget => {
+                self.show_toolbar_git_widget = !self.show_toolbar_git_widget;
+                self.save_global_settings();
+            }
+            HitAction::ToggleToolbarRunWidget => {
+                self.show_toolbar_run_widget = !self.show_toolbar_run_widget;
+                self.save_global_settings();
+            }
+            HitAction::ToggleShowLineNumbers => {
+                self.show_line_numbers = !self.show_line_numbers;
+                self.save_global_settings();
+            }
+            HitAction::ToggleHighlightCurrentLine => {
+                self.highlight_current_line = !self.highlight_current_line;
+                self.save_global_settings();
+            }
+            HitAction::ToggleShowEditorBreadcrumbs => {
+                self.show_editor_breadcrumbs = !self.show_editor_breadcrumbs;
+                self.save_global_settings();
+            }
+            HitAction::ToggleAutoIndentOnEnter => {
+                self.auto_indent_on_enter = !self.auto_indent_on_enter;
+                self.save_global_settings();
+            }
+            HitAction::SetTabSize(sz) => {
+                self.tab_size = if matches!(sz, 2 | 4 | 8) { sz } else { 4 };
+                self.save_global_settings();
+            }
+            HitAction::ToggleUseTabChar => {
+                self.use_tab_char = !self.use_tab_char;
+                self.save_global_settings();
+            }
+            HitAction::ToggleFormatOnSave => {
+                self.format_on_save = !self.format_on_save;
+                self.save_global_settings();
+            }
+            HitAction::ToggleTreeIndentGuides => {
+                self.show_tree_indent_guides = !self.show_tree_indent_guides;
+                self.save_global_settings();
+            }
+            HitAction::ToggleGitFileColors => {
+                self.show_git_file_colors = !self.show_git_file_colors;
+                self.save_global_settings();
+            }
+            HitAction::ToggleCompactMiddlePackages => {
+                let next = !self.project_tree.compact_middle_packages;
+                self.project_tree.set_compact_middle_packages(next);
+                self.save_global_settings();
+            }
+            HitAction::ToggleAlwaysSelectOpenedFile => {
+                self.always_select_opened_file = !self.always_select_opened_file;
+                if self.always_select_opened_file {
+                    let _ = self.locate_active_file_in_project_tree();
+                }
+                self.save_global_settings();
+            }
+            HitAction::ToggleShowHiddenFiles => {
+                let next = !self.project_tree.show_hidden_files;
+                self.project_tree.set_show_hidden_files(next);
+                self.save_global_settings();
             }
             HitAction::OpenFolderDialog => {
                 self.request_open_folder_dialog_with_mode(FolderPickMode::AskUser);
@@ -12219,6 +13762,8 @@ impl IdeApplicationState {
                 self.run_config_popup_open = false;
                 self.run_config_popup_scroll = 0;
                 self.project_popup_open = false;
+                self.project_scope_popup_open = false;
+                self.project_options_popup_open = false;
                 self.more_menu_popup_open = false;
                 self.context_menu = None;
             }
@@ -13802,42 +15347,44 @@ impl IdeApplicationState {
             self.terminal_scroll_info = ScrollTrackInfo::default();
         }
 
+        let is_islands = self.theme.kind != ThemeKind::DarculaClassic;
+        let island_inset = if is_islands { 3 } else { 2 };
         let left_island = if left_w > 8 {
             Rect::new(
-                left_stripe_w + 2,
-                body_y + 2,
-                (left_w - 4).max(8),
-                (upper_h - 4).max(8),
+                left_stripe_w + island_inset,
+                body_y + island_inset,
+                (left_w - island_inset * 2).max(8),
+                (upper_h - island_inset * 2).max(8),
             )
         } else {
             Rect::new(0, 0, 0, 0)
         };
         let right_island = if right_w > 8 {
             Rect::new(
-                w - right_stripe_w - history_w - right_w + 2,
-                body_y + 2,
-                (right_w - 4).max(8),
-                (upper_h - 4).max(8),
+                w - right_stripe_w - history_w - right_w + island_inset,
+                body_y + island_inset,
+                (right_w - island_inset * 2).max(8),
+                (upper_h - island_inset * 2).max(8),
             )
         } else {
             Rect::new(0, 0, 0, 0)
         };
         let history_island = if history_w > 8 {
             Rect::new(
-                w - right_stripe_w - history_w + 2,
-                body_y + 2,
-                (history_w - 4).max(8),
-                (body_h - 4).max(8),
+                w - right_stripe_w - history_w + island_inset,
+                body_y + island_inset,
+                (history_w - island_inset * 2).max(8),
+                (body_h - island_inset * 2).max(8),
             )
         } else {
             Rect::new(0, 0, 0, 0)
         };
         let bottom_island = if bottom_h > 8 {
             Rect::new(
-                left_stripe_w + 2,
-                body_y + upper_h + 2,
-                (w - left_stripe_w - right_stripe_w - history_w - 4).max(8),
-                (bottom_h - 4).max(8),
+                left_stripe_w + island_inset,
+                body_y + upper_h + island_inset,
+                (w - left_stripe_w - right_stripe_w - history_w - island_inset * 2).max(8),
+                (bottom_h - island_inset * 2).max(8),
             )
         } else {
             Rect::new(0, 0, 0, 0)
@@ -13852,10 +15399,17 @@ impl IdeApplicationState {
             self.agent_sessions_list_scroll_info = ScrollTrackInfo::default();
         }
 
-        // 7. 中央代码编辑器区域
-        let editor_x = left_stripe_w + left_w + 2;
-        let editor_w = (w - left_stripe_w - right_stripe_w - left_w - right_w - history_w - 4).max(64);
-        let editor_rect = Rect::new(editor_x, body_y + 2, editor_w, (upper_h - 4).max(48));
+        // 7. 中央代码编辑器区域（Islands 悬浮圆角卡片）
+        let editor_x = left_stripe_w + left_w + island_inset;
+        let editor_w =
+            (w - left_stripe_w - right_stripe_w - left_w - right_w - history_w - island_inset * 2)
+                .max(64);
+        let editor_rect = Rect::new(
+            editor_x,
+            body_y + island_inset,
+            editor_w,
+            (upper_h - island_inset * 2).max(48),
+        );
         self.editor_pane_rect = editor_rect;
         self.render_center_editor(canvas, editor_rect);
 
@@ -13978,6 +15532,12 @@ impl IdeApplicationState {
         if self.more_menu_popup_open {
             self.render_more_menu_popup(canvas, w);
         }
+        if self.project_scope_popup_open {
+            self.render_project_scope_popup(canvas, w, h);
+        }
+        if self.project_options_popup_open {
+            self.render_project_options_popup(canvas, w, h);
+        }
         if self.agent_provider_popup_open && self.right_agent_open {
             self.render_agent_provider_popup(canvas);
         }
@@ -13986,6 +15546,9 @@ impl IdeApplicationState {
         }
         if self.agent_mode_popup_open && self.right_agent_open {
             self.render_agent_mode_popup(canvas);
+        }
+        if self.symbol_nav_popup.is_some() {
+            self.render_symbol_nav_popup(canvas, w, h);
         }
         match self.focus {
             FocusTarget::SearchEverywhereModal => {
@@ -14177,10 +15740,12 @@ impl IdeApplicationState {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
         canvas.fill_rect(rect, t.main_toolbar_bg);
-        canvas.fill_rect(
-            Rect::new(rect.x, rect.y + rect.h - 1, rect.w, 1),
-            t.border_color,
-        );
+        if t.kind == ThemeKind::DarculaClassic {
+            canvas.fill_rect(
+                Rect::new(rect.x, rect.y + rect.h - 1, rect.w, 1),
+                t.border_color,
+            );
+        }
 
         // 1. 左侧：RI 品牌徽标 + ≡ 主菜单图标（悬停展示菜单内容，点击直接打开文件菜单）
         self.hamburger_trigger_rect = Rect::new(10, 6, 54, 26);
@@ -14189,28 +15754,29 @@ impl IdeApplicationState {
         self.hit_regions
             .push((logo_rect, HitAction::OpenHamburgerFileMenu));
 
+        let menu_expanded = self.hamburger_menu_expanded || self.always_show_main_menu;
         let ham_btn = Rect::new(38, 6, 26, 26);
-        if self.hamburger_menu_expanded {
-            canvas.fill_rounded_rect(ham_btn, 5, t.popup_hover_bg);
+        if menu_expanded {
+            canvas.fill_rounded_rect(ham_btn, 6, t.popup_hover_bg);
         } else if ham_btn.contains(hx, hy) {
-            canvas.fill_rounded_rect(ham_btn, 5, t.panel_bg);
+            canvas.fill_rounded_rect(ham_btn, 6, t.panel_bg);
         }
-        canvas.draw_hamburger_icon(44, 13, t.text_secondary);
+        canvas.draw_hamburger_icon(44, 13, if menu_expanded { 0xFFFFFF } else { t.text_secondary });
         self.hit_regions
             .push((ham_btn, HitAction::OpenHamburgerFileMenu));
 
         // 2. 顶部主工具栏左侧内容：
-        // 展开主菜单时隐藏项目名称和 Git 分支，直接在顶部工具栏原位展示主菜单栏
+        // 展开主菜单时隐藏项目名称和 Git 分支，直接在顶部工具栏原位展示最新 IDEA 主菜单栏
         self.menu_category_rects.clear();
         let right_controls_total = 148 + 148; // 5 个动作图标 + 窗口控制区
-        let left_content_end_x = if self.hamburger_menu_expanded {
+        let left_content_end_x = if menu_expanded {
             let lang = self.ui_lang;
             let menu_right_limit = (rect.w - right_controls_total - 8).max(68);
             let mut mx = 68;
             for &cat in MainMenuCategory::all() {
                 let label = cat.label_i18n(lang);
                 let (tw, _) = canvas.measure_text(label, FontStyle::UiRegular);
-                let item_w = tw + 18;
+                let item_w = tw + 16;
                 if mx + item_w > menu_right_limit && mx > 68 {
                     break;
                 }
@@ -14220,7 +15786,7 @@ impl IdeApplicationState {
                 if active || hovered {
                     canvas.fill_rounded_rect(
                         item_rect,
-                        5,
+                        6,
                         if active { t.popup_hover_bg } else { t.panel_bg },
                     );
                 }
@@ -14243,21 +15809,21 @@ impl IdeApplicationState {
             mx
         } else {
             self.menu_trigger_and_bar_rect = Rect::new(0, 0, 0, 0);
-            // [WS] 动态工作区徽标 + 项目名 ▾
+            // [WS] 动态工作区徽标 + 项目名 ▾（对齐 IntelliJ IDEA Project Widget）
             let ws_badge = self.workspace_badge();
             let ws_name = self.workspace_name();
             let (ws_tw, _) = canvas.measure_text(&ws_name, FontStyle::UiBold);
-            let proj_w = (ws_tw + 52).clamp(118, 220);
+            let proj_w = (ws_tw + 54).clamp(120, 224);
             let mut cur_x = 68;
             let proj_box = Rect::new(cur_x, 5, proj_w, 28);
             if self.project_popup_open || proj_box.contains(hx, hy) {
-                canvas.fill_rounded_rect(proj_box, 6, t.panel_bg);
+                canvas.fill_rounded_rect(proj_box, 7, t.panel_header_bg);
             }
-            let badge_rect = Rect::new(cur_x + 4, 9, 20, 20);
-            canvas.fill_rounded_rect(badge_rect, 4, 0xCF6A33);
+            let badge_rect = Rect::new(cur_x + 5, 9, 20, 20);
+            canvas.fill_rounded_rect(badge_rect, 5, 0xCF6A33);
             canvas.draw_text_centered(badge_rect, &ws_badge, 0xFFFFFF, FontStyle::UiSmall);
             canvas.draw_text_styled(
-                cur_x + 30,
+                cur_x + 31,
                 10,
                 &ws_name,
                 t.text_primary,
@@ -14269,46 +15835,59 @@ impl IdeApplicationState {
                 .push((proj_box, HitAction::ToggleProjectPopup));
             cur_x += proj_w + 6;
 
-            // 3. Git 分支 Widget: ⎇ master ▾ (+ 柔和加载旋转弧 / 未初始化提示)
-            let git_uninit = self.git_engine.has_loaded_snapshot
-                && self.git_engine.git_installed
-                && !self.git_engine.is_git_repo;
-            let branch_name = if git_uninit {
-                self.tr("未初始化 Git", "Init Git").to_string()
-            } else {
-                self.git_engine.current_branch.clone()
-            };
-            let (btw, _) = canvas.measure_text(&branch_name, FontStyle::UiRegular);
-            let git_extra = if self.git_load_alpha > 0.02 { 16 } else { 0 };
-            let git_w = (btw + 44 + git_extra).clamp(84, 170);
-            let git_box = Rect::new(cur_x, 5, git_w, 28);
-            if self.git_branch_popup_open || git_box.contains(hx, hy) {
-                canvas.fill_rounded_rect(git_box, 6, t.panel_bg);
-            }
-            canvas.draw_git_branch_icon(cur_x + 8, 12, t.text_secondary);
-            canvas.draw_text_styled(
-                cur_x + 24,
-                10,
-                &branch_name,
-                t.text_primary,
-                git_w - 40 - git_extra,
-                FontStyle::UiRegular,
-            );
-            if self.git_load_alpha > 0.02 {
-                canvas.draw_subtle_spinner(
-                    cur_x + git_w - 25,
-                    19,
-                    4.5,
-                    self.spinner_phase(),
-                    t.accent_blue,
-                    t.border_color,
-                    self.git_load_alpha,
+            // 3. Git 分支 Widget: ⎇ main ↑1 ↓2 ▾（对齐最新 IDEA VCS Branch Widget）
+            if self.show_toolbar_git_widget {
+                let git_uninit = self.git_engine.has_loaded_snapshot
+                    && self.git_engine.git_installed
+                    && !self.git_engine.is_git_repo;
+                let (ahead, behind) = self.git_engine.ahead_behind;
+                let branch_name = if git_uninit {
+                    self.tr("未初始化 Git", "Init Git").to_string()
+                } else if ahead > 0 || behind > 0 {
+                    let mut s = self.git_engine.current_branch.clone();
+                    if ahead > 0 {
+                        s.push_str(&format!(" ↑{ahead}"));
+                    }
+                    if behind > 0 {
+                        s.push_str(&format!(" ↓{behind}"));
+                    }
+                    s
+                } else {
+                    self.git_engine.current_branch.clone()
+                };
+                let (btw, _) = canvas.measure_text(&branch_name, FontStyle::UiRegular);
+                let git_extra = if self.git_load_alpha > 0.02 { 16 } else { 0 };
+                let git_w = (btw + 46 + git_extra).clamp(84, 198);
+                let git_box = Rect::new(cur_x, 5, git_w, 28);
+                if self.git_branch_popup_open || git_box.contains(hx, hy) {
+                    canvas.fill_rounded_rect(git_box, 7, t.panel_header_bg);
+                }
+                canvas.draw_git_branch_icon(cur_x + 8, 12, t.text_secondary);
+                canvas.draw_text_styled(
+                    cur_x + 24,
+                    10,
+                    &branch_name,
+                    t.text_primary,
+                    git_w - 40 - git_extra,
+                    FontStyle::UiRegular,
                 );
+                if self.git_load_alpha > 0.02 {
+                    canvas.draw_subtle_spinner(
+                        cur_x + git_w - 25,
+                        19,
+                        4.5,
+                        self.spinner_phase(),
+                        t.accent_blue,
+                        t.border_color,
+                        self.git_load_alpha,
+                    );
+                }
+                canvas.draw_chevron_down(cur_x + git_w - 15, 17, t.text_muted);
+                self.hit_regions
+                    .push((git_box, HitAction::ToggleGitBranchPopup));
+                cur_x += git_w;
             }
-            canvas.draw_chevron_down(cur_x + git_w - 15, 17, t.text_muted);
-            self.hit_regions
-                .push((git_box, HitAction::ToggleGitBranchPopup));
-            cur_x + git_w
+            cur_x
         };
 
         // 4. 最右侧：自定义无边框窗口控制按钮 [—] [□/❐] [×] (预留 138px)
@@ -14455,11 +16034,11 @@ impl IdeApplicationState {
         }
 
         let active_running = self.active_run_config_is_running();
-        if cfg_x + cfg_w + 8 <= right_actions_start_x {
+        if self.show_toolbar_run_widget && cfg_x + cfg_w + 8 <= right_actions_start_x {
             let cfg_box = Rect::new(cfg_x, 5, cfg_w, 28);
             canvas.fill_rounded_rect(
                 cfg_box,
-                6,
+                7,
                 if self.run_config_popup_open || cfg_box.contains(hx, hy) {
                     t.popup_hover_bg
                 } else {
@@ -14490,28 +16069,32 @@ impl IdeApplicationState {
 
         let mut ix = right_actions_start_x;
 
-        // 绑定当前选中配置：空闲显示绿色运行三角 ▷，当前配置运行中变为暂停/停止 ❚❚ (Shift+F10)
-        let run_btn = Rect::new(ix, 6, 26, 26);
-        if run_btn.contains(hx, hy) {
-            canvas.fill_rounded_rect(run_btn, 5, t.panel_bg);
-        }
-        if active_running {
-            canvas.draw_pause_icon(ix + 7, 13, 12, t.breakpoint_red);
-        } else {
-            canvas.stroke_play_triangle(ix + 7, 13, 12, t.run_green);
-        }
-        self.hit_regions.push((run_btn, HitAction::RunActiveConfig));
-        ix += 28;
+        if self.show_toolbar_run_widget {
+            // 绑定当前选中配置：空闲显示绿色运行三角 ▷，当前配置运行中变为暂停/停止 ❚❚ (Shift+F10)
+            let run_btn = Rect::new(ix, 6, 26, 26);
+            if run_btn.contains(hx, hy) {
+                canvas.fill_rounded_rect(run_btn, 6, t.panel_header_bg);
+            }
+            if active_running {
+                canvas.draw_pause_icon(ix + 7, 13, 12, t.breakpoint_red);
+            } else {
+                canvas.stroke_play_triangle(ix + 7, 13, 12, t.run_green);
+            }
+            self.hit_regions.push((run_btn, HitAction::RunActiveConfig));
+            ix += 28;
 
-        // 空心绿色 Debug 虫子图标 (Shift+F9)
-        let dbg_btn = Rect::new(ix, 6, 26, 26);
-        if dbg_btn.contains(hx, hy) {
-            canvas.fill_rounded_rect(dbg_btn, 5, t.panel_bg);
+            // 空心绿色 Debug 虫子图标 (Shift+F9)
+            let dbg_btn = Rect::new(ix, 6, 26, 26);
+            if dbg_btn.contains(hx, hy) {
+                canvas.fill_rounded_rect(dbg_btn, 6, t.panel_header_bg);
+            }
+            canvas.draw_debug_bug_outline_icon(ix + 6, 11, t.run_green);
+            self.hit_regions
+                .push((dbg_btn, HitAction::DebugActiveConfig));
+            ix += 28;
+        } else {
+            ix += 56;
         }
-        canvas.draw_debug_bug_outline_icon(ix + 6, 11, t.run_green);
-        self.hit_regions
-            .push((dbg_btn, HitAction::DebugActiveConfig));
-        ix += 28;
 
         // 更多操作 ⋮
         let more_btn = Rect::new(ix, 6, 24, 26);
@@ -14757,25 +16340,47 @@ impl IdeApplicationState {
     ) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        canvas.stroke_rounded_rect(rect, 8, t.border_color, t.panel_bg);
+        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
+        canvas.stroke_rounded_rect(rect, island_r, t.border_color, t.panel_bg);
         self.arm_pane_header_drag(canvas, rect, DockPane::Project);
 
         let title = match tool {
-            ToolWindowId::Project => self.tr("项目", "Project"),
+            ToolWindowId::Project => self.project_view_scope.label_i18n(self.ui_lang),
             ToolWindowId::Commit => self.tr("Git 提交", "Commit"),
             ToolWindowId::Structure => self.tr("结构", "Structure"),
             _ => self.tr("工具", "Tool"),
         };
         let (title_w, _) = canvas.measure_text(title, FontStyle::UiBold);
-        canvas.draw_text_styled(
-            rect.x + 22,
-            rect.y + 8,
-            title,
-            t.text_primary,
-            106,
-            FontStyle::UiBold,
-        );
-        canvas.draw_chevron_down(rect.x + 22 + title_w + 6, rect.y + 14, t.text_muted);
+        if tool == ToolWindowId::Project {
+            let scope_w = (title_w + 26).min((rect.w - 150).max(66));
+            let scope_btn = Rect::new(rect.x + 16, rect.y + 4, scope_w, 24);
+            self.project_scope_btn_rect = scope_btn;
+            if self.project_scope_popup_open || scope_btn.contains(hx, hy) {
+                canvas.fill_rounded_rect(scope_btn, 6, t.panel_header_bg);
+            }
+            canvas.draw_text_ellipsis(
+                scope_btn.x + 6,
+                rect.y + 8,
+                title,
+                t.text_primary,
+                (scope_w - 22).max(24),
+                FontStyle::UiBold,
+            );
+            canvas.draw_chevron_down(scope_btn.x + scope_w - 13, rect.y + 14, t.text_muted);
+            self.hit_regions
+                .push((scope_btn, HitAction::ToggleProjectScopePopup));
+        } else {
+            self.project_scope_btn_rect = Rect::new(0, 0, 0, 0);
+            canvas.draw_text_styled(
+                rect.x + 22,
+                rect.y + 8,
+                title,
+                t.text_primary,
+                106,
+                FontStyle::UiBold,
+            );
+            canvas.draw_chevron_down(rect.x + 22 + title_w + 6, rect.y + 14, t.text_muted);
+        }
 
         if tool == ToolWindowId::Project && self.tree_load_alpha > 0.02 {
             canvas.draw_subtle_spinner(
@@ -14801,112 +16406,187 @@ impl IdeApplicationState {
 
         match tool {
             ToolWindowId::Project => {
-                // 顶部矢量图标工具栏：[打开文件夹] [新建文件] [新建文件夹] [↻ 刷新] [展开全部] [折叠全部]
+                // 最新 IDEA Islands Project 工具栏（扁平悬浮按钮）：
+                // [打开文件夹(宽屏)] [◎定位当前文件] [新建文件] [新建文件夹] [↻刷新] [展开] [折叠] [⋮选项]
                 let btn_y = rect.y + 5;
-                let title_end = rect.x + 22 + title_w + 18;
-                let show_open_folder = rect.w >= (title_end - rect.x) + 172;
-                let needed_w = if show_open_folder { 172 } else { 144 };
+                let title_end = (self.project_scope_btn_rect.x + self.project_scope_btn_rect.w + 4)
+                    .max(rect.x + 84);
+                let avail_w = (rect.x + rect.w - 6 - title_end).max(0);
+                let show_open_folder = avail_w >= 204;
+                let show_locate = avail_w >= 178;
+                let show_expand_btn = avail_w >= 154;
+                let mut btn_count = 5; // new_file, new_folder, refresh, collapse, options
+                if show_open_folder {
+                    btn_count += 1;
+                }
+                if show_locate {
+                    btn_count += 1;
+                }
+                if show_expand_btn {
+                    btn_count += 1;
+                }
+                let needed_w = btn_count * 25 + 6;
                 let mut bx = (rect.x + rect.w - needed_w).max(title_end);
 
+                let draw_flat_hdr_btn = |canvas: &mut SurfaceCanvas, r: Rect, active: bool| {
+                    if active || r.contains(hx, hy) {
+                        canvas.fill_rounded_rect(
+                            r,
+                            5,
+                            if active { t.popup_hover_bg } else { t.panel_header_bg },
+                        );
+                    }
+                };
+
                 if show_open_folder {
-                    let of_btn = Rect::new(bx, btn_y, 24, 22);
-                    canvas.fill_rounded_rect(
-                        of_btn,
-                        4,
-                        if of_btn.contains(hx, hy) {
-                            t.popup_hover_bg
-                        } else {
-                            t.window_bg
-                        },
-                    );
-                    canvas.draw_folder_outline_icon(bx + 4, btn_y + 4, t.accent_blue);
+                    let of_btn = Rect::new(bx, btn_y, 23, 22);
+                    draw_flat_hdr_btn(canvas, of_btn, false);
+                    canvas.draw_folder_outline_icon(bx + 3, btn_y + 4, t.accent_blue);
                     self.hit_regions.push((of_btn, HitAction::OpenFolderDialog));
-                    bx += 28;
+                    bx += 25;
                 }
 
-                let nf_btn = Rect::new(bx, btn_y, 24, 22);
-                canvas.fill_rounded_rect(
-                    nf_btn,
-                    4,
-                    if nf_btn.contains(hx, hy) {
-                        t.popup_hover_bg
-                    } else {
-                        t.window_bg
-                    },
-                );
-                canvas.draw_new_file_icon(bx + 5, btn_y + 4, t.syn_function);
+                if show_locate {
+                    let loc_btn = Rect::new(bx, btn_y, 23, 22);
+                    draw_flat_hdr_btn(canvas, loc_btn, false);
+                    canvas.draw_locate_file_icon(bx + 4, btn_y + 4, t.text_secondary);
+                    self.hit_regions
+                        .push((loc_btn, HitAction::LocateActiveFileInTree));
+                    bx += 25;
+                }
+
+                let nf_btn = Rect::new(bx, btn_y, 23, 22);
+                draw_flat_hdr_btn(canvas, nf_btn, false);
+                canvas.draw_new_file_icon(bx + 4, btn_y + 4, t.syn_function);
                 self.hit_regions.push((nf_btn, HitAction::PromptNewFile));
-                bx += 28;
+                bx += 25;
 
-                let nd_btn = Rect::new(bx, btn_y, 24, 22);
-                canvas.fill_rounded_rect(
-                    nd_btn,
-                    4,
-                    if nd_btn.contains(hx, hy) {
-                        t.popup_hover_bg
-                    } else {
-                        t.window_bg
-                    },
-                );
-                canvas.draw_new_folder_icon(bx + 4, btn_y + 3, 0xD9A343);
+                let nd_btn = Rect::new(bx, btn_y, 23, 22);
+                draw_flat_hdr_btn(canvas, nd_btn, false);
+                canvas.draw_new_folder_icon(bx + 3, btn_y + 3, 0xD9A343);
                 self.hit_regions.push((nd_btn, HitAction::PromptNewFolder));
-                bx += 28;
+                bx += 25;
 
-                let ref_btn = Rect::new(bx, btn_y, 24, 22);
-                canvas.fill_rounded_rect(
-                    ref_btn,
-                    4,
-                    if ref_btn.contains(hx, hy) {
-                        t.popup_hover_bg
-                    } else {
-                        t.window_bg
-                    },
-                );
-                canvas.draw_refresh_icon(bx + 5, btn_y + 4, t.text_secondary);
+                let ref_btn = Rect::new(bx, btn_y, 23, 22);
+                draw_flat_hdr_btn(canvas, ref_btn, false);
+                canvas.draw_refresh_icon(bx + 4, btn_y + 4, t.text_secondary);
                 self.hit_regions
                     .push((ref_btn, HitAction::RefreshProjectTree));
-                bx += 28;
+                bx += 25;
 
-                let exp_btn = Rect::new(bx, btn_y, 24, 22);
-                canvas.fill_rounded_rect(
-                    exp_btn,
-                    4,
-                    if exp_btn.contains(hx, hy) {
-                        t.popup_hover_bg
-                    } else {
-                        t.window_bg
-                    },
-                );
-                canvas.draw_expand_all_icon(bx + 5, btn_y + 4, t.text_secondary);
-                self.hit_regions.push((exp_btn, HitAction::ExpandAllDirs));
-                bx += 28;
+                if show_expand_btn {
+                    let exp_btn = Rect::new(bx, btn_y, 23, 22);
+                    draw_flat_hdr_btn(canvas, exp_btn, false);
+                    canvas.draw_expand_all_icon(bx + 4, btn_y + 4, t.text_secondary);
+                    self.hit_regions.push((exp_btn, HitAction::ExpandAllDirs));
+                    bx += 25;
+                }
 
-                let col_btn = Rect::new(bx, btn_y, 24, 22);
-                canvas.fill_rounded_rect(
-                    col_btn,
-                    4,
-                    if col_btn.contains(hx, hy) {
-                        t.popup_hover_bg
-                    } else {
-                        t.window_bg
-                    },
-                );
-                canvas.draw_collapse_all_icon(bx + 5, btn_y + 4, t.text_secondary);
+                let col_btn = Rect::new(bx, btn_y, 23, 22);
+                draw_flat_hdr_btn(canvas, col_btn, false);
+                canvas.draw_collapse_all_icon(bx + 4, btn_y + 4, t.text_secondary);
                 self.hit_regions.push((col_btn, HitAction::CollapseAllDirs));
+                bx += 25;
+
+                let opt_btn = Rect::new(bx, btn_y, 23, 22);
+                self.project_options_btn_rect = opt_btn;
+                draw_flat_hdr_btn(canvas, opt_btn, self.project_options_popup_open);
+                canvas.draw_more_dots_icon(bx + 6, btn_y + 4, t.text_secondary);
+                self.hit_regions
+                    .push((opt_btn, HitAction::ToggleProjectOptionsPopup));
 
                 canvas.fill_rect(
                     Rect::new(rect.x + 1, rect.y + 32, rect.w - 2, 1),
                     t.border_color,
                 );
 
-                let list_top = rect.y + 38;
-                let list_h = (rect.h - 42).max(22);
-                let visible_rows = (list_h / 22).max(1) as usize;
-                let total_rows = self.project_tree.visible_entries.len();
+                // IDEA 风格项目根节点摘要栏（Project 视图下展示工作区根名称与路径）
+                let row_h = if self.compact_mode { 20 } else { 22 };
+                let mut list_top = rect.y + 36;
+                if self.project_view_scope == ProjectViewScope::Project && rect.h >= 120 {
+                    let root_row = Rect::new(rect.x + 6, list_top, (rect.w - 18).max(20), row_h);
+                    let root_name = self.workspace_name();
+                    canvas.draw_folder_icon(root_row.x + 6, root_row.y + 3, t.accent_blue);
+                    let (rw, _) = canvas.measure_text(&root_name, FontStyle::UiBold);
+                    canvas.draw_text_ellipsis(
+                        root_row.x + 24,
+                        root_row.y + 2,
+                        &root_name,
+                        t.text_primary,
+                        (root_row.w - 28).max(20),
+                        FontStyle::UiBold,
+                    );
+                    let root_path_x = root_row.x + 24 + rw + 6;
+                    let root_path_avail = root_row.x + root_row.w - root_path_x - 4;
+                    if root_path_avail >= 48 {
+                        let short_path = self.workspace_root.display().to_string();
+                        canvas.draw_text_ellipsis(
+                            root_path_x,
+                            root_row.y + 3,
+                            &short_path,
+                            t.text_muted,
+                            root_path_avail,
+                            FontStyle::UiSmall,
+                        );
+                    }
+                    list_top += row_h + 2;
+                }
+
+                let list_h = (rect.y + rect.h - list_top - 4).max(row_h);
+                let visible_rows = (list_h / row_h).max(1) as usize;
+
+                // 根据视图范围收集展示条目（Project / Open Files / Changed Files）
+                let scope_entries: Vec<ide_vfs::FileTreeEntry> = match self.project_view_scope {
+                    ProjectViewScope::Project => self.project_tree.visible_entries.clone(),
+                    ProjectViewScope::OpenFiles => self
+                        .open_buffers
+                        .iter()
+                        .map(|b| {
+                            let rel = b
+                                .path
+                                .strip_prefix(&self.workspace_root)
+                                .unwrap_or(&b.path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            ide_vfs::FileTreeEntry {
+                                name: rel,
+                                path: b.path.clone(),
+                                is_dir: false,
+                                depth: 0,
+                                expanded: false,
+                                language: b.language,
+                            }
+                        })
+                        .collect(),
+                    ProjectViewScope::ChangedFiles => self
+                        .git_engine
+                        .changed_files
+                        .iter()
+                        .map(|ch| {
+                            let rel = ch
+                                .path
+                                .strip_prefix(&self.workspace_root)
+                                .unwrap_or(&ch.path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            ide_vfs::FileTreeEntry {
+                                name: rel,
+                                path: ch.path.clone(),
+                                is_dir: false,
+                                depth: 0,
+                                expanded: false,
+                                language: ide_core::LanguageId::from_path(&ch.path),
+                            }
+                        })
+                        .collect(),
+                };
+
+                let total_rows = scope_entries.len();
                 let max_scroll = total_rows.saturating_sub(visible_rows);
                 if let Some(reveal_idx) = self.pending_tree_reveal_idx.take() {
-                    if reveal_idx < self.tree_scroll
-                        || reveal_idx >= self.tree_scroll + visible_rows
+                    if self.project_view_scope == ProjectViewScope::Project
+                        && (reveal_idx < self.tree_scroll
+                            || reveal_idx >= self.tree_scroll + visible_rows)
                     {
                         self.tree_scroll = reveal_idx.saturating_sub(visible_rows / 2);
                     }
@@ -14915,45 +16595,118 @@ impl IdeApplicationState {
                     self.tree_scroll = max_scroll;
                 }
 
+                // 预先索引 Git 变更状态以支持 IDEA 风格文件树色彩标识
+                let git_status_map: HashMap<PathBuf, ide_git::GitFileStatusKind> =
+                    if self.show_git_file_colors {
+                        self.git_engine
+                            .changed_files
+                            .iter()
+                            .map(|f| (f.path.clone(), f.status))
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
+
+                if total_rows == 0 {
+                    let empty_msg = match self.project_view_scope {
+                        ProjectViewScope::OpenFiles => {
+                            self.tr("当前没有打开的文件", "No open files")
+                        }
+                        ProjectViewScope::ChangedFiles => {
+                            self.tr("工作区没有未提交更改", "No changed files")
+                        }
+                        ProjectViewScope::Project => {
+                            self.tr("目录为空", "Workspace is empty")
+                        }
+                    };
+                    canvas.draw_text_styled(
+                        rect.x + 14,
+                        list_top + 8,
+                        empty_msg,
+                        t.text_muted,
+                        (rect.w - 28).max(40),
+                        FontStyle::UiSmall,
+                    );
+                }
+
                 let mut y = list_top;
-                let entries: Vec<_> = self
-                    .project_tree
-                    .visible_entries
-                    .iter()
+                for entry in scope_entries
+                    .into_iter()
                     .skip(self.tree_scroll)
                     .take(visible_rows)
-                    .cloned()
-                    .collect();
-
-                for entry in entries {
-                    let row_rect = Rect::new(rect.x + 6, y, rect.w - 18, 22);
+                {
+                    let row_rect = Rect::new(rect.x + 6, y, (rect.w - 18).max(20), row_h);
                     let is_active = (!self.open_buffers.is_empty()
                         && !entry.is_dir
                         && self.active_buffer().path == entry.path)
                         || (self.project_tree.selected_path.as_ref() == Some(&entry.path));
                     let row_hovered = !is_active && row_rect.contains(hx, hy);
                     if is_active {
-                        canvas.fill_rounded_rect(row_rect, 5, t.editor_selection_bg);
+                        canvas.fill_rounded_rect(row_rect, 6, t.editor_selection_bg);
                     } else if row_hovered {
-                        canvas.fill_rounded_rect(row_rect, 5, t.panel_header_bg);
+                        canvas.fill_rounded_rect(row_rect, 6, t.panel_header_bg);
                     }
+
+                    // IDEA 风格树形缩进引导线
+                    if self.show_tree_indent_guides
+                        && self.project_view_scope == ProjectViewScope::Project
+                        && entry.depth > 0
+                    {
+                        let guide_col = blend_rgb(t.panel_bg, t.border_color, 0.72);
+                        for d in 0..entry.depth {
+                            let gx = rect.x + 15 + (d as i32) * 14;
+                            if gx < rect.x + rect.w - 20 {
+                                canvas.fill_rect(Rect::new(gx, y, 1, row_h), guide_col);
+                            }
+                        }
+                    }
+
                     let indent = (entry.depth as i32) * 14;
                     let base_x = rect.x + 10 + indent;
                     let text_x = if entry.is_dir {
                         if entry.expanded {
-                            canvas.draw_chevron_down(base_x, y + 9, t.text_secondary);
+                            canvas.draw_chevron_down(base_x, y + row_h / 2 - 2, t.text_secondary);
                         } else {
-                            canvas.draw_chevron_right(base_x + 2, y + 7, t.text_secondary);
+                            canvas.draw_chevron_right(
+                                base_x + 2,
+                                y + row_h / 2 - 4,
+                                t.text_secondary,
+                            );
                         }
-                        canvas.draw_folder_icon(base_x + 12, y + 4, 0xD9A343);
+                        canvas.draw_folder_icon(base_x + 12, y + (row_h - 14) / 2, 0xD9A343);
                         base_x + 30
                     } else {
-                        canvas.draw_path_file_icon(base_x + 10, y + 4, &entry.path);
+                        canvas.draw_path_file_icon(base_x + 10, y + (row_h - 14) / 2, &entry.path);
                         base_x + 28
                     };
 
-                    let color = if is_active || row_hovered {
+                    let git_color = if !entry.is_dir && self.show_git_file_colors {
+                        git_status_map.get(&entry.path).map(|st| match st {
+                            ide_git::GitFileStatusKind::Modified => t.syn_function,
+                            ide_git::GitFileStatusKind::Added => t.run_green,
+                            ide_git::GitFileStatusKind::Untracked => {
+                                if t.kind == ThemeKind::IslandsLight {
+                                    0xB54738
+                                } else {
+                                    0xD97B6C
+                                }
+                            }
+                            ide_git::GitFileStatusKind::Deleted => t.text_muted,
+                        })
+                    } else {
+                        None
+                    };
+
+                    let color = if is_active && t.kind != ThemeKind::IslandsLight {
                         0xFFFFFF
+                    } else if let Some(gc) = git_color {
+                        gc
+                    } else if is_active || row_hovered {
+                        if t.kind == ThemeKind::IslandsLight {
+                            t.text_primary
+                        } else {
+                            0xFFFFFF
+                        }
                     } else if entry.is_dir {
                         t.text_primary
                     } else {
@@ -14965,10 +16718,11 @@ impl IdeApplicationState {
                         FontStyle::UiRegular
                     };
                     let max_name_w = (rect.x + rect.w - text_x - 14).max(20);
+                    let text_y = y + ((row_h - 18) / 2).max(1);
                     if entry.is_dir {
                         canvas.draw_text_ellipsis(
                             text_x,
-                            y + 2,
+                            text_y,
                             &entry.name,
                             color,
                             max_name_w,
@@ -14979,7 +16733,7 @@ impl IdeApplicationState {
                             canvas.ellipsize_filename(&entry.name, max_name_w, entry_style);
                         canvas.draw_text_styled(
                             text_x,
-                            y + 2,
+                            text_y,
                             &shown_name,
                             color,
                             max_name_w,
@@ -14995,7 +16749,7 @@ impl IdeApplicationState {
                         self.hit_regions
                             .push((row_rect, HitAction::OpenFile(entry.path)));
                     }
-                    y += 22;
+                    y += row_h;
                 }
 
                 let track = Rect::new(rect.x + rect.w - 9, list_top, 6, list_h);
@@ -16099,7 +17853,8 @@ impl IdeApplicationState {
         self.editor_locate_btn_rect = Rect::new(0, 0, 0, 0);
         self.md_preview_rect = Rect::new(0, 0, 0, 0);
         self.md_preview_scroll_info = ScrollTrackInfo::default();
-        canvas.stroke_rounded_rect(rect, 8, t.border_color, t.editor_bg);
+        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
+        canvas.stroke_rounded_rect(rect, island_r, t.border_color, t.editor_bg);
 
         if self.open_buffers.is_empty()
             && self.media_tabs.is_empty()
@@ -16456,13 +18211,21 @@ impl IdeApplicationState {
                 .push((close_diff_r, HitAction::CloseEditorDiff));
         }
 
-        // 2. 面包屑栏
-        let crumb_bar = Rect::new(rect.x + 1, rect.y + 35, rect.w - 2, 24);
-        canvas.fill_rect(crumb_bar, t.editor_bg);
-        canvas.fill_rect(
-            Rect::new(rect.x + 1, rect.y + 58, rect.w - 2, 1),
-            t.border_color,
-        );
+        // 2. 面包屑栏（可根据设置显示/隐藏；Markdown 模式始终保留视图切换条）
+        let show_crumb_bar = self.show_editor_breadcrumbs
+            || self.active_editor_diff.is_some()
+            || active_media_idx.is_some()
+            || active_loading_id.is_some()
+            || (!self.open_buffers.is_empty()
+                && self.active_buffer().language == ide_core::LanguageId::Markdown);
+        if show_crumb_bar {
+            let crumb_bar = Rect::new(rect.x + 1, rect.y + 35, rect.w - 2, 24);
+            canvas.fill_rect(crumb_bar, t.editor_bg);
+            canvas.fill_rect(
+                Rect::new(rect.x + 1, rect.y + 58, rect.w - 2, 1),
+                t.border_color,
+            );
+        }
 
         if self.active_editor_diff.is_some() {
             self.render_active_editor_diff(canvas, rect, rect.y + 60);
@@ -16590,17 +18353,23 @@ impl IdeApplicationState {
             .unwrap_or(&active_path_buf)
             .to_string_lossy()
             .replace('\\', "  ›  ");
-        canvas.draw_text_ellipsis(
-            rect.x + 14,
-            rect.y + 39,
-            &active_path_str,
-            t.text_muted,
-            (crumb_right_limit - (rect.x + 14)).max(36),
-            FontStyle::UiSmall,
-        );
+        if show_crumb_bar {
+            canvas.draw_text_ellipsis(
+                rect.x + 14,
+                rect.y + 39,
+                &active_path_str,
+                t.text_muted,
+                (crumb_right_limit - (rect.x + 14)).max(36),
+                FontStyle::UiSmall,
+            );
+        }
 
         // 3. Cursor `Ctrl+K` 行内编辑悬浮审批窗（支持直接点击输入指令 + Tab 接受 + Esc 拒绝）
-        let mut code_top_y = rect.y + 60;
+        let mut code_top_y = if show_crumb_bar {
+            rect.y + 60
+        } else {
+            rect.y + 36
+        };
         if let Some(inline_session) = self.agent_hub.inline_edit.clone() {
             if inline_session.active {
                 let banner_h = if inline_session.loading || inline_session.error.is_some() {
@@ -17021,11 +18790,19 @@ impl IdeApplicationState {
         let pad_digits = line_digits.max(4);
         let sample_lineno = "8".repeat(pad_digits);
         let (sample_w, _) = canvas.measure_text(&sample_lineno, FontStyle::CodeMono);
-        let lineno_col_w = (sample_w + 10)
-            .max(char_w * (pad_digits as i32) + 8)
-            .max(46);
+        let lineno_col_w = if self.show_line_numbers {
+            (sample_w + 10)
+                .max(char_w * (pad_digits as i32) + 8)
+                .max(46)
+        } else {
+            0
+        };
         let blame_col_w = if self.git_blame_visible { 172 } else { 0 };
-        let gutter_w = (8 + lineno_col_w + blame_col_w + 26).max(76);
+        let gutter_w = if self.show_line_numbers {
+            (8 + lineno_col_w + blame_col_w + 26).max(76)
+        } else {
+            (28 + blame_col_w).max(28)
+        };
 
         let code_start_x = rect.x + gutter_w + 14;
         self.editor_code_start_x = code_start_x;
@@ -17047,6 +18824,8 @@ impl IdeApplicationState {
             (editor_pane_w - gutter_w - 12).max(24),
             code_area_h,
         );
+        // 窗口缩窄或开启 Git Blame 时 editor_pane_w 可能小于 gutter_w + 15，确保 clamp 上界不小于下界
+        let clamp_right = right_limit.max(code_body_rect.x);
         self.editor_code_rect = code_body_rect;
         self.hit_regions
             .push((code_body_rect, HitAction::FocusEditorBody));
@@ -17169,7 +18948,7 @@ impl IdeApplicationState {
                     Rect::new(rect.x + gutter_w + 1, row_y, code_body_rect.w, line_h),
                     blend_rgb(t.editor_bg, t.debug_orange, 0.24),
                 );
-            } else if line_idx == cursor_line {
+            } else if self.highlight_current_line && line_idx == cursor_line {
                 canvas.fill_rect(
                     Rect::new(rect.x + gutter_w + 1, row_y, code_body_rect.w, line_h),
                     t.editor_current_line_bg,
@@ -17180,21 +18959,23 @@ impl IdeApplicationState {
             self.hit_regions
                 .push((gutter_row, HitAction::ToggleBreakpointAtLine(line_idx)));
 
-            let lineno_str = format!("{:>width$}", line_idx + 1, width = pad_digits);
-            canvas.draw_text_styled(
-                rect.x + 8,
-                row_y + 2,
-                &lineno_str,
-                if is_dap_paused_line {
-                    t.debug_orange
-                } else if line_idx == cursor_line {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                },
-                lineno_col_w,
-                FontStyle::CodeMono,
-            );
+            if self.show_line_numbers {
+                let lineno_str = format!("{:>width$}", line_idx + 1, width = pad_digits);
+                canvas.draw_text_styled(
+                    rect.x + 8,
+                    row_y + 2,
+                    &lineno_str,
+                    if is_dap_paused_line {
+                        t.debug_orange
+                    } else if line_idx == cursor_line {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    },
+                    lineno_col_w,
+                    FontStyle::CodeMono,
+                );
+            }
 
             let bp_cx = rect.x + 8 + lineno_col_w + 5;
             if self.dap_engine.has_breakpoint(&buf_path, line_idx) {
@@ -17294,8 +19075,8 @@ impl IdeApplicationState {
             // Ctrl+F 查找匹配高亮与配对括号高亮
             for &(m_line, m_sc, m_ec) in &active_find_matches {
                 if m_line == line_idx && m_ec > m_sc {
-                    let cx0 = col_to_screen_x(canvas, m_sc).clamp(code_body_rect.x, right_limit);
-                    let cx1 = col_to_screen_x(canvas, m_ec).clamp(code_body_rect.x, right_limit);
+                    let cx0 = col_to_screen_x(canvas, m_sc).clamp(code_body_rect.x, clamp_right);
+                    let cx1 = col_to_screen_x(canvas, m_ec).clamp(code_body_rect.x, clamp_right);
                     if cx1 > cx0 {
                         canvas.fill_rounded_rect(
                             Rect::new(cx0, row_y + 2, cx1 - cx0, line_h - 4),
@@ -17308,8 +19089,8 @@ impl IdeApplicationState {
             if let Some((b_open, b_close)) = matching_brackets {
                 for (bl, bc) in [b_open, b_close] {
                     if bl == line_idx {
-                        let cx0 = col_to_screen_x(canvas, bc).clamp(code_body_rect.x, right_limit);
-                        let cx1 = col_to_screen_x(canvas, bc + 1).clamp(code_body_rect.x, right_limit);
+                        let cx0 = col_to_screen_x(canvas, bc).clamp(code_body_rect.x, clamp_right);
+                        let cx1 = col_to_screen_x(canvas, bc + 1).clamp(code_body_rect.x, clamp_right);
                         if cx1 > cx0 {
                             canvas.stroke_rounded_rect(
                                 Rect::new(cx0, row_y + 2, (cx1 - cx0).max(6), line_h - 4),
@@ -17339,8 +19120,8 @@ impl IdeApplicationState {
                     let extra_w = if line_idx < el { 8 } else { 0 };
                     let raw_x0 = col_to_screen_x(canvas, col_start);
                     let raw_x1 = col_to_screen_x(canvas, col_end) + extra_w;
-                    let cx0 = raw_x0.clamp(code_body_rect.x, right_limit);
-                    let cx1 = raw_x1.clamp(code_body_rect.x, right_limit);
+                    let cx0 = raw_x0.clamp(code_body_rect.x, clamp_right);
+                    let cx1 = raw_x1.clamp(code_body_rect.x, clamp_right);
                     if cx1 > cx0 {
                         canvas.fill_rect(
                             Rect::new(cx0, row_y + 1, cx1 - cx0, line_h - 2),
@@ -17408,8 +19189,8 @@ impl IdeApplicationState {
                 }
                 if let Some((hl, hsc, hec, _)) = ctrl_hover_target.as_ref() {
                     if *hl == line_idx && *hec > *hsc {
-                        let ux0 = col_to_screen_x(canvas, *hsc).clamp(code_body_rect.x, right_limit);
-                        let ux1 = col_to_screen_x(canvas, *hec).clamp(code_body_rect.x, right_limit);
+                        let ux0 = col_to_screen_x(canvas, *hsc).clamp(code_body_rect.x, clamp_right);
+                        let ux1 = col_to_screen_x(canvas, *hec).clamp(code_body_rect.x, clamp_right);
                         if ux1 > ux0 {
                             canvas.fill_rect(
                                 Rect::new(ux0, row_y + line_h - 3, ux1 - ux0, 1),
@@ -17449,6 +19230,45 @@ impl IdeApplicationState {
                     caret_x.clamp(code_body_rect.x, max_ime_x),
                     row_y + line_h,
                 );
+            }
+        }
+
+        // IDEA 风格 Ctrl+悬停符号声明/类型悬浮提示条（仅悬停在可跳转符号上时展示）
+        if self.ctrl_held && self.symbol_nav_popup.is_none() {
+            if let (Some((hl, hsc, _, _)), Some((tl, tsc, tip_text))) = (
+                ctrl_hover_target.as_ref(),
+                self.ctrl_hover_tooltip.as_ref(),
+            ) {
+                if *hl == *tl && *hsc == *tsc && !tip_text.is_empty() && code_body_rect.w >= 96 {
+                    let row_offset = hl.saturating_sub(self.scroll_line) as i32;
+                    if *hl >= self.scroll_line && row_offset < max_visible_lines as i32 {
+                        let anchor_y = code_top_y + row_offset * line_h;
+                        let anchor_x = self.hover_pos.0;
+                        let max_tip_w = (code_body_rect.w - 16).clamp(96, 540);
+                        let (tw, _) = canvas.measure_text(tip_text, FontStyle::UiSmall);
+                        let tip_w = (tw + 20).clamp(110, max_tip_w);
+                        let tip_h = 24;
+                        let min_tx = code_body_rect.x + 4;
+                        let max_tx = (code_body_rect.x + code_body_rect.w - tip_w - 4).max(min_tx);
+                        let tx = anchor_x.clamp(min_tx, max_tx);
+                        let ty = if anchor_y - tip_h - 4 >= code_top_y {
+                            anchor_y - tip_h - 4
+                        } else {
+                            (anchor_y + line_h + 3).min(code_top_y + code_area_h - tip_h - 2)
+                        };
+                        let tip_rect = Rect::new(tx, ty, tip_w, tip_h);
+                        canvas.fill_rounded_rect_alpha(tip_rect, 6, t.popup_bg, 244);
+                        canvas.stroke_rounded_rect(tip_rect, 6, t.accent_blue, t.popup_bg);
+                        canvas.draw_text_styled(
+                            tx + 9,
+                            ty + 4,
+                            tip_text,
+                            t.text_primary,
+                            tip_w - 18,
+                            FontStyle::UiSmall,
+                        );
+                    }
+                }
             }
         }
 
@@ -18291,7 +20111,8 @@ impl IdeApplicationState {
     ) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        canvas.stroke_rounded_rect(rect, 8, t.border_color, t.panel_bg);
+        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
+        canvas.stroke_rounded_rect(rect, island_r, t.border_color, t.panel_bg);
         self.arm_pane_header_drag(canvas, rect, DockPane::Tooling);
 
         // 顶部标题栏：1:1 对齐截图终端头部 -> `终端`  `本地 ×`  `+`  `▾`   右侧切换其他底部面板
@@ -18483,6 +20304,7 @@ impl IdeApplicationState {
                 let term_focused = self.focus == FocusTarget::TerminalInput;
                 let text_left = content_rect.x + 12;
                 let right_limit = content_rect.x + content_rect.w - 16;
+                let term_clamp_right = right_limit.max(text_left);
                 let link_root = self.workspace_root.clone();
                 let link_cwd = self.terminal.cwd.clone();
 
@@ -18513,10 +20335,10 @@ impl IdeApplicationState {
                             let p0: String = raw.chars().take(c0).collect();
                             let p1: String = raw.chars().take(c1).collect();
                             let x0 = (text_left + canvas.measure_text(&p0, FontStyle::CodeMono).0)
-                                .clamp(text_left, right_limit);
+                                .clamp(text_left, term_clamp_right);
                             let mut x1 = (text_left
                                 + canvas.measure_text(&p1, FontStyle::CodeMono).0)
-                                .clamp(text_left, right_limit);
+                                .clamp(text_left, term_clamp_right);
                             if idx < el && x1 < right_limit && c1 == char_len {
                                 x1 = (x1 + char_w).min(right_limit);
                             }
@@ -18594,7 +20416,8 @@ impl IdeApplicationState {
                             let full_w = canvas.measure_text(&raw, FontStyle::CodeMono).0;
                             full_w + (snap.cursor_col - raw_chars) as i32 * char_w
                         };
-                        let caret_x = (text_left + px_off).clamp(text_left, right_limit - 3);
+                        let caret_x = (text_left + px_off)
+                            .clamp(text_left, (right_limit - 3).max(text_left));
                         if snap.cursor_visible && self.caret_visible {
                             canvas.fill_rect(
                                 Rect::new(caret_x, y + 1, 2, line_h - 3),
@@ -20043,7 +21866,9 @@ impl IdeApplicationState {
     fn render_status_bar(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         canvas.fill_rect(rect, t.status_bar_bg);
-        canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w, 1), t.border_color);
+        if t.kind == ThemeKind::DarculaClassic {
+            canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w, 1), t.border_color);
+        }
 
         let buf = self.active_buffer();
         let editor_open = !self.open_buffers.is_empty();
@@ -20228,8 +22053,8 @@ impl IdeApplicationState {
         self.menu_dropdown_rect = box_rect;
         self.active_overlay_rects.push(box_rect);
 
-        canvas.fill_rounded_shadow(box_rect, 8);
-        canvas.stroke_rounded_rect(box_rect, 8, t.border_color, t.popup_bg);
+        canvas.fill_rounded_shadow(box_rect, 10);
+        canvas.stroke_rounded_rect(box_rect, 10, t.border_color, t.popup_bg);
 
         let mut iy = menu_y + 7;
         for entry in entries {
@@ -20851,7 +22676,8 @@ impl IdeApplicationState {
         let footer_h = divider_h + footer_rows * 28 + 6;
         let popup_w = 378;
         let popup_h = header_h + list_h + footer_h;
-        let popup_x = (win_w - 490).clamp(180, win_w - popup_w - 8);
+        let max_px = (win_w - popup_w - 8).max(8);
+        let popup_x = (win_w - 490).clamp(180.min(max_px), max_px);
         let popup_y = 40;
         let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
         self.run_config_popup_rect = popup_rect;
@@ -21156,7 +22982,8 @@ impl IdeApplicationState {
         let sdk_section_h = 28 + (tool_rows as i32) * 44;
         let quick_h = 38;
         let popup_h = (header_h + warn_h + dev_section_h + sdk_section_h + quick_h).min(640);
-        let popup_x = (win_w - 640).clamp(140, win_w - popup_w - 8);
+        let max_px = (win_w - popup_w - 8).max(8);
+        let popup_x = (win_w - 640).clamp(140.min(max_px), max_px);
         let popup_y = 40;
         let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
         self.mobile_popup_rect = popup_rect;
@@ -21611,7 +23438,8 @@ impl IdeApplicationState {
 
         let popup_w = 338;
         let popup_h = 8 + (items.len() as i32) * 28 + 6;
-        let popup_x = (win_w - 376).clamp(180, win_w - popup_w - 8);
+        let max_px = (win_w - popup_w - 8).max(8);
+        let popup_x = (win_w - 376).clamp(180.min(max_px), max_px);
         let popup_y = 40;
         let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
         self.active_overlay_rects.push(popup_rect);
@@ -21639,6 +23467,140 @@ impl IdeApplicationState {
                 label,
                 if hovered { 0xFFFFFF } else { t.text_primary },
                 popup_w - 36,
+                FontStyle::UiRegular,
+            );
+            self.hit_regions.push((row, action));
+            y += 28;
+        }
+    }
+
+    /// Project 工具窗口顶部视图范围切换下拉弹窗（Project / Open Files / Changed Files）
+    fn render_project_scope_popup(&mut self, canvas: &mut SurfaceCanvas, win_w: i32, win_h: i32) {
+        let t = self.theme;
+        let (hx, hy) = self.hover_pos;
+        let scopes = ProjectViewScope::all();
+        let popup_w = 218;
+        let popup_h = 12 + (scopes.len() as i32) * 28;
+        let anchor = self.project_scope_btn_rect;
+        let popup_x = anchor.x.clamp(8, (win_w - popup_w - 8).max(8));
+        let popup_y = (anchor.y + anchor.h + 4).clamp(40, (win_h - popup_h - 8).max(40));
+        let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
+        self.active_overlay_rects.push(popup_rect);
+
+        canvas.fill_rounded_shadow(popup_rect, 10);
+        canvas.stroke_rounded_rect(popup_rect, 10, t.border_color, t.popup_bg);
+
+        let mut y = popup_y + 6;
+        for &scope in scopes {
+            let row = Rect::new(popup_x + 6, y, popup_w - 12, 26);
+            let active = self.project_view_scope == scope;
+            let hovered = row.contains(hx, hy);
+            if hovered {
+                canvas.fill_rounded_rect(row, 6, t.popup_hover_bg);
+            } else if active {
+                canvas.fill_rounded_rect(row, 6, t.panel_header_bg);
+            }
+            if active {
+                canvas.draw_check_icon(
+                    row.x + 8,
+                    y + 7,
+                    if hovered { 0xFFFFFF } else { t.accent_blue },
+                );
+            }
+            let count_hint = match scope {
+                ProjectViewScope::Project => String::new(),
+                ProjectViewScope::OpenFiles => format!(" ({})", self.open_buffers.len()),
+                ProjectViewScope::ChangedFiles => {
+                    format!(" ({})", self.git_engine.changed_files.len())
+                }
+            };
+            let label = format!("{}{}", scope.label_i18n(self.ui_lang), count_hint);
+            canvas.draw_text_ellipsis(
+                row.x + 26,
+                y + 4,
+                &label,
+                if hovered { 0xFFFFFF } else { t.text_primary },
+                row.w - 34,
+                if active {
+                    FontStyle::UiBold
+                } else {
+                    FontStyle::UiRegular
+                },
+            );
+            self.hit_regions
+                .push((row, HitAction::SelectProjectScope(scope)));
+            y += 28;
+        }
+    }
+
+    /// Project 工具窗口 `⋮` 选项菜单（对齐 IntelliJ IDEA Project View Options）
+    fn render_project_options_popup(&mut self, canvas: &mut SurfaceCanvas, win_w: i32, win_h: i32) {
+        let t = self.theme;
+        let (hx, hy) = self.hover_pos;
+        let items: Vec<(&str, bool, HitAction)> = vec![
+            (
+                self.tr("压缩空中间包 (Compact Middle Packages)", "Compact Middle Packages"),
+                self.project_tree.compact_middle_packages,
+                HitAction::ToggleCompactMiddlePackages,
+            ),
+            (
+                self.tr("始终定位当前打开文件", "Always Select Opened File"),
+                self.always_select_opened_file,
+                HitAction::ToggleAlwaysSelectOpenedFile,
+            ),
+            (
+                self.tr("显示树形缩进引导线", "Show Tree Indent Guides"),
+                self.show_tree_indent_guides,
+                HitAction::ToggleTreeIndentGuides,
+            ),
+            (
+                self.tr("显示 Git 文件状态配色", "Show Git File Status Colors"),
+                self.show_git_file_colors,
+                HitAction::ToggleGitFileColors,
+            ),
+            (
+                self.tr("显示隐藏文件 (.dotfile)", "Show Hidden Files (.dotfile)"),
+                self.project_tree.show_hidden_files,
+                HitAction::ToggleShowHiddenFiles,
+            ),
+            (
+                self.tr("打开文件夹...", "Open Folder..."),
+                false,
+                HitAction::OpenFolderDialog,
+            ),
+        ];
+
+        let popup_w = 296;
+        let popup_h = 12 + (items.len() as i32) * 28;
+        let anchor = self.project_options_btn_rect;
+        let popup_x = (anchor.x + anchor.w - popup_w).clamp(8, (win_w - popup_w - 8).max(8));
+        let popup_y = (anchor.y + anchor.h + 4).clamp(40, (win_h - popup_h - 8).max(40));
+        let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
+        self.active_overlay_rects.push(popup_rect);
+
+        canvas.fill_rounded_shadow(popup_rect, 10);
+        canvas.stroke_rounded_rect(popup_rect, 10, t.border_color, t.popup_bg);
+
+        let mut y = popup_y + 6;
+        for (label, checked, action) in items {
+            let row = Rect::new(popup_x + 6, y, popup_w - 12, 26);
+            let hovered = row.contains(hx, hy);
+            if hovered {
+                canvas.fill_rounded_rect(row, 6, t.popup_hover_bg);
+            }
+            if checked {
+                canvas.draw_check_icon(
+                    row.x + 8,
+                    y + 7,
+                    if hovered { 0xFFFFFF } else { t.accent_blue },
+                );
+            }
+            canvas.draw_text_ellipsis(
+                row.x + 26,
+                y + 4,
+                label,
+                if hovered { 0xFFFFFF } else { t.text_primary },
+                row.w - 34,
                 FontStyle::UiRegular,
             );
             self.hit_regions.push((row, action));
@@ -21851,6 +23813,337 @@ impl IdeApplicationState {
             max_rows,
             total,
             t.border_color,
+        );
+    }
+
+    /// IDEA 风格内联符号导航悬浮弹窗（多声明选择 / 符号用法列表，支持语法高亮、命中词强调、键盘上下/Enter/Esc、鼠标点击与滚轮）
+    fn render_symbol_nav_popup(&mut self, canvas: &mut SurfaceCanvas, win_w: i32, win_h: i32) {
+        let Some(popup_snapshot) = self.symbol_nav_popup.clone() else {
+            return;
+        };
+        let t = self.theme;
+        let max_vis = 9usize;
+        let row_h = 28;
+        let header_h = 30;
+        let footer_h = 24;
+        let vis_count = popup_snapshot.entries.len().clamp(1, max_vis);
+        let pop_w = (win_w - 28).clamp(240, 760);
+        let pop_h = (header_h + vis_count as i32 * row_h + footer_h + 6).min((win_h - 28).max(96));
+
+        let min_x = 12;
+        let max_x = (win_w - pop_w - 12).max(min_x);
+        let px = popup_snapshot.anchor_pos.0.clamp(min_x, max_x);
+
+        let min_y = 42;
+        let max_y = (win_h - pop_h - 30).max(min_y);
+        let py = if popup_snapshot.anchor_pos.1 + pop_h <= win_h - 30 {
+            popup_snapshot.anchor_pos.1.clamp(min_y, max_y)
+        } else {
+            (popup_snapshot.anchor_pos.1 - pop_h - 26).clamp(min_y, max_y)
+        };
+
+        let box_rect = Rect::new(px, py, pop_w, pop_h);
+        if let Some(p) = self.symbol_nav_popup.as_mut() {
+            p.rect = box_rect;
+        }
+        self.active_overlay_rects.push(box_rect);
+
+        // 阴影 + Islands Dark 卡片容器
+        canvas.fill_rounded_rect_alpha(
+            Rect::new(px + 3, py + 4, pop_w, pop_h),
+            9,
+            0x000000,
+            110,
+        );
+        canvas.fill_rounded_rect(box_rect, 8, t.popup_bg);
+        canvas.stroke_rounded_rect(box_rect, 8, t.border_color, t.popup_bg);
+
+        // 顶部标题栏 + 索引引擎徽章
+        let title_text = match popup_snapshot.kind {
+            SymbolNavPopupKind::Declarations => format!(
+                "{} '{}' ({})",
+                self.tr("选择声明", "Declarations of"),
+                popup_snapshot.symbol,
+                popup_snapshot.entries.len()
+            ),
+            SymbolNavPopupKind::Usages => format!(
+                "{} '{}' ({})",
+                self.tr("符号用法", "Usages of"),
+                popup_snapshot.symbol,
+                popup_snapshot.entries.len()
+            ),
+        };
+        let badge_w = (canvas.measure_text(&popup_snapshot.engine_label, FontStyle::UiSmall).0 + 14)
+            .clamp(56, 160);
+        canvas.draw_text_styled(
+            px + 12,
+            py + 7,
+            &title_text,
+            t.text_primary,
+            (pop_w - badge_w - 28).max(40),
+            FontStyle::UiBold,
+        );
+        let badge_rect = Rect::new(px + pop_w - badge_w - 10, py + 5, badge_w, 20);
+        canvas.fill_rounded_rect(badge_rect, 4, blend_rgb(t.popup_bg, t.accent_blue, 0.22));
+        canvas.draw_text_centered(
+            badge_rect,
+            &popup_snapshot.engine_label,
+            t.accent_blue,
+            FontStyle::UiSmall,
+        );
+        canvas.fill_rect(
+            Rect::new(px + 1, py + header_h, pop_w - 2, 1),
+            t.border_color,
+        );
+
+        // 列表行（带完整代码语法高亮 + 命中符号强调底色）
+        let list_y = py + header_h + 3;
+        let has_scrollbar = popup_snapshot.entries.len() > max_vis;
+        let right_pad = if has_scrollbar { 14 } else { 5 };
+        let (hx, hy) = self.hover_pos;
+        let start = popup_snapshot
+            .scroll
+            .min(popup_snapshot.entries.len().saturating_sub(1));
+        for (vi, entry) in popup_snapshot
+            .entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_vis)
+        {
+            let ry = list_y + (vi - start) as i32 * row_h;
+            let row_rect = Rect::new(px + 5, ry, pop_w - 5 - right_pad, row_h - 2);
+            let is_selected = vi == popup_snapshot.selected_idx;
+            let is_hovered = row_rect.contains(hx, hy);
+            let row_bg = if is_selected {
+                t.editor_selection_bg
+            } else if is_hovered {
+                t.popup_hover_bg
+            } else {
+                t.popup_bg
+            };
+            if is_selected || is_hovered {
+                canvas.fill_rounded_rect(row_rect, 5, row_bg);
+            }
+
+            // 图标徽章
+            let icon_rect = Rect::new(row_rect.x + 6, ry + 4, 18, 18);
+            let badge_col = if popup_snapshot.kind == SymbolNavPopupKind::Usages {
+                t.accent_blue
+            } else {
+                t.syn_function
+            };
+            canvas.fill_rounded_rect(icon_rect, 4, blend_rgb(row_bg, badge_col, 0.24));
+            canvas.draw_text_centered(icon_rect, &entry.kind_badge, badge_col, FontStyle::UiSmall);
+
+            // 右侧文件:行号标签
+            let file_loc = format!("{}:{}", entry.relative_path, entry.line_0 + 1);
+            let loc_w =
+                (canvas.measure_text(&file_loc, FontStyle::UiSmall).0 + 8).min(pop_w / 2 - 20);
+            let preview_x = row_rect.x + 30;
+            let preview_max_w = (row_rect.w - 38 - loc_w).max(60);
+            let preview_clip = Rect::new(preview_x, ry, preview_max_w, row_h - 2);
+
+            let mut cur_x = preview_x;
+            // 若存在所属容器（如结构体/类/props）且未出现在预览中，先渲染容器标签
+            if let Some(ref c) = entry.container {
+                if !entry.preview.contains(c) {
+                    cur_x = canvas.draw_text_clipped(
+                        cur_x,
+                        ry + 4,
+                        c,
+                        t.syn_type,
+                        preview_clip,
+                        FontStyle::CodeMono,
+                    );
+                    cur_x = canvas.draw_text_clipped(
+                        cur_x,
+                        ry + 4,
+                        " · ",
+                        t.text_muted,
+                        preview_clip,
+                        FontStyle::CodeMono,
+                    );
+                }
+            }
+
+            // 按语法高亮 spans 逐段绘制，并对命中目标符号添加 IDEA 风格柔和底色与加粗强调
+            let fallback_spans;
+            let spans: &[HighlightSpan] = if !entry.preview_spans.is_empty() {
+                &entry.preview_spans
+            } else {
+                fallback_spans = highlight_code_snippet_for_lang(&entry.preview, entry.language);
+                &fallback_spans
+            };
+            let needle = entry
+                .match_text
+                .as_deref()
+                .unwrap_or(popup_snapshot.symbol.as_str());
+            let match_pill_bg = blend_rgb(
+                row_bg,
+                t.warning_yellow,
+                if t.kind == ThemeKind::IslandsLight {
+                    0.42
+                } else {
+                    0.26
+                },
+            );
+            let right_clip = preview_clip.x + preview_clip.w;
+            for sp in spans {
+                if cur_x >= right_clip {
+                    break;
+                }
+                let base_color = sp.kind.color(&t);
+                let base_font = if sp.kind == TokenKind::Keyword {
+                    FontStyle::CodeMonoBold
+                } else {
+                    FontStyle::CodeMono
+                };
+                let allow_match_hl = !needle.is_empty()
+                    && !matches!(
+                        sp.kind,
+                        TokenKind::Comment | TokenKind::Number | TokenKind::Keyword
+                    )
+                    && sp.text.contains(needle);
+
+                if !allow_match_hl {
+                    cur_x = canvas.draw_text_clipped(
+                        cur_x,
+                        ry + 4,
+                        &sp.text,
+                        base_color,
+                        preview_clip,
+                        base_font,
+                    );
+                    continue;
+                }
+
+                // 在 span 内按整词边界拆分目标命中词与普通子串
+                let mut offset = 0usize;
+                let text = sp.text.as_str();
+                while offset < text.len() && cur_x < right_clip {
+                    if let Some(rel_pos) = text[offset..].find(needle) {
+                        let m_start = offset + rel_pos;
+                        let m_end = m_start + needle.len();
+                        let left_ok = m_start == 0
+                            || !text[..m_start]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                        let right_ok = m_end == text.len()
+                            || !text[m_end..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                        if left_ok && right_ok {
+                            if m_start > offset {
+                                cur_x = canvas.draw_text_clipped(
+                                    cur_x,
+                                    ry + 4,
+                                    &text[offset..m_start],
+                                    base_color,
+                                    preview_clip,
+                                    base_font,
+                                );
+                            }
+                            let matched_slice = &text[m_start..m_end];
+                            let (mw, _) =
+                                canvas.measure_text(matched_slice, FontStyle::CodeMonoBold);
+                            let pill_x0 = (cur_x - 1).max(preview_clip.x);
+                            let pill_x1 = (cur_x + mw + 1).min(right_clip);
+                            if pill_x1 > pill_x0 {
+                                canvas.fill_rounded_rect(
+                                    Rect::new(pill_x0, ry + 3, pill_x1 - pill_x0, row_h - 8),
+                                    3,
+                                    match_pill_bg,
+                                );
+                            }
+                            cur_x = canvas.draw_text_clipped(
+                                cur_x,
+                                ry + 4,
+                                matched_slice,
+                                if is_selected { t.text_primary } else { base_color },
+                                preview_clip,
+                                FontStyle::CodeMonoBold,
+                            );
+                            offset = m_end;
+                            continue;
+                        }
+                        // 非整词边界，推进一个字符避免死循环
+                        let step = text[m_start..]
+                            .chars()
+                            .next()
+                            .map(|c| c.len_utf8())
+                            .unwrap_or(1);
+                        let next_off = (m_start + step).min(text.len());
+                        cur_x = canvas.draw_text_clipped(
+                            cur_x,
+                            ry + 4,
+                            &text[offset..next_off],
+                            base_color,
+                            preview_clip,
+                            base_font,
+                        );
+                        offset = next_off;
+                    } else {
+                        cur_x = canvas.draw_text_clipped(
+                            cur_x,
+                            ry + 4,
+                            &text[offset..],
+                            base_color,
+                            preview_clip,
+                            base_font,
+                        );
+                        break;
+                    }
+                }
+            }
+
+            canvas.draw_text_styled(
+                row_rect.x + row_rect.w - loc_w - 4,
+                ry + 5,
+                &file_loc,
+                if is_selected { t.text_secondary } else { t.text_muted },
+                loc_w,
+                FontStyle::UiSmall,
+            );
+
+            self.hit_regions
+                .push((row_rect, HitAction::SelectSymbolNavEntry(vi)));
+        }
+
+        // 右侧细滚动条（条目超过可视行数时显示）
+        if has_scrollbar {
+            let track_h = (vis_count as i32 * row_h - 4).max(16);
+            let track = Rect::new(px + pop_w - 9, list_y + 1, 5, track_h);
+            canvas.fill_rounded_rect(track, 2, blend_rgb(t.popup_bg, t.border_color, 0.4));
+            let total = popup_snapshot.entries.len().max(1);
+            let thumb_h = ((max_vis as f32 / total as f32) * track_h as f32)
+                .clamp(18.0, track_h as f32) as i32;
+            let max_scroll = total.saturating_sub(max_vis).max(1);
+            let thumb_y = track.y
+                + ((start.min(max_scroll) as f32 / max_scroll as f32)
+                    * (track_h - thumb_h).max(0) as f32) as i32;
+            canvas.fill_rounded_rect(
+                Rect::new(track.x, thumb_y, track.w, thumb_h),
+                2,
+                t.text_muted,
+            );
+        }
+
+        // 底部快捷键提示栏
+        let foot_y = py + pop_h - footer_h;
+        canvas.fill_rect(Rect::new(px + 1, foot_y, pop_w - 2, 1), t.border_color);
+        canvas.draw_text_styled(
+            px + 12,
+            foot_y + 4,
+            self.tr(
+                "↑/↓ 选择 · Enter / 单击跳转 · Ctrl+Alt+← 返回 · Esc 关闭",
+                "↑/↓ Select · Enter / Click to jump · Ctrl+Alt+← Back · Esc Close",
+            ),
+            t.text_muted,
+            pop_w - 24,
+            FontStyle::UiSmall,
         );
     }
 
@@ -23938,7 +26231,22 @@ impl IdeApplicationState {
             .trim()
             .to_ascii_lowercase();
         if query.is_empty() {
-            return SETTINGS_NAV.to_vec();
+            let mut out = Vec::with_capacity(SETTINGS_NAV.len());
+            let mut collapsed_depth: Option<u8> = None;
+            for &item in SETTINGS_NAV {
+                if let Some(cd) = collapsed_depth {
+                    if item.depth > cd {
+                        continue;
+                    } else {
+                        collapsed_depth = None;
+                    }
+                }
+                out.push(item);
+                if item.page.is_none() && self.collapsed_settings_groups.contains(item.en) {
+                    collapsed_depth = Some(item.depth);
+                }
+            }
+            return out;
         }
         let mut out = Vec::new();
         let mut index = 0;
@@ -24038,6 +26346,49 @@ impl IdeApplicationState {
         }
     }
 
+    fn settings_checkbox(
+        &mut self,
+        canvas: &mut SurfaceCanvas,
+        flow: &mut SettingsFlow,
+        x: i32,
+        w: i32,
+        hx: i32,
+        hy: i32,
+        label: &str,
+        checked: bool,
+        action: HitAction,
+    ) {
+        if let Some(y) = flow.place(28, 3) {
+            let t = self.theme;
+            let row = Rect::new(x, y, w.min(540), 26);
+            let hot = row.contains(hx, hy);
+            if hot {
+                canvas.fill_rounded_rect(row, 6, t.panel_header_bg);
+            }
+            let cb = Rect::new(row.x + 6, y + 5, 16, 16);
+            if checked {
+                canvas.fill_rounded_rect(cb, 4, t.accent_blue);
+                canvas.draw_check_icon(cb.x + 2, cb.y + 2, 0xFFFFFF);
+            } else {
+                canvas.stroke_rounded_rect(
+                    cb,
+                    4,
+                    if hot { t.accent_blue } else { t.border_color },
+                    t.editor_bg,
+                );
+            }
+            canvas.draw_text_ellipsis(
+                cb.x + 24,
+                y + 4,
+                label,
+                t.text_primary,
+                (row.w - 38).max(40),
+                FontStyle::UiRegular,
+            );
+            self.hit_regions.push((row, action));
+        }
+    }
+
     fn settings_status(
         &mut self,
         canvas: &mut SurfaceCanvas,
@@ -24123,25 +26474,65 @@ impl IdeApplicationState {
             } else {
                 self.theme.border_color
             };
-            canvas.stroke_rounded_rect(card, 8, border, theme.editor_bg);
-            canvas.fill_rect(Rect::new(cx + 1, y + 1, card_w - 2, 16), theme.panel_bg);
-            canvas.fill_rounded_rect(Rect::new(cx + 12, y + 26, 26, 4), 2, theme.syn_keyword);
-            canvas.fill_rounded_rect(Rect::new(cx + 42, y + 26, 34, 4), 2, theme.syn_function);
-            canvas.fill_rounded_rect(Rect::new(cx + 20, y + 36, 18, 4), 2, theme.syn_keyword);
-            canvas.fill_rounded_rect(Rect::new(cx + 42, y + 36, 40, 4), 2, theme.syn_string);
-            canvas.fill_rounded_rect(Rect::new(cx + 20, y + 46, 46, 4), 2, theme.syn_comment);
+            canvas.stroke_rounded_rect(card, 10, border, theme.window_bg);
+            // Islands 迷你预览：外围画布 + 左侧悬浮岛 + 右侧代码编辑器岛
+            let side_island = Rect::new(cx + 6, y + 8, 28.min((card_w - 20).max(14)), 44);
+            let ed_island = Rect::new(
+                side_island.x + side_island.w + 4,
+                y + 8,
+                (card_w - side_island.w - 16).max(20),
+                44,
+            );
+            canvas.stroke_rounded_rect(side_island, 4, theme.border_color, theme.panel_bg);
+            canvas.stroke_rounded_rect(ed_island, 4, theme.border_color, theme.editor_bg);
+            canvas.fill_rounded_rect(
+                Rect::new(side_island.x + 4, side_island.y + 8, (side_island.w - 8).max(4), 3),
+                1,
+                theme.accent_blue,
+            );
+            canvas.fill_rounded_rect(
+                Rect::new(side_island.x + 4, side_island.y + 16, (side_island.w - 10).max(4), 3),
+                1,
+                theme.text_muted,
+            );
+            canvas.fill_rounded_rect(
+                Rect::new(ed_island.x + 7, ed_island.y + 9, 20.min((ed_island.w - 12).max(4)), 4),
+                2,
+                theme.syn_keyword,
+            );
+            if ed_island.w > 40 {
+                canvas.fill_rounded_rect(
+                    Rect::new(ed_island.x + 31, ed_island.y + 9, 26.min(ed_island.w - 36), 4),
+                    2,
+                    theme.syn_function,
+                );
+            }
+            canvas.fill_rounded_rect(
+                Rect::new(ed_island.x + 12, ed_island.y + 19, 32.min((ed_island.w - 16).max(4)), 4),
+                2,
+                theme.syn_string,
+            );
+            canvas.fill_rounded_rect(
+                Rect::new(ed_island.x + 12, ed_island.y + 29, 28.min((ed_island.w - 16).max(4)), 4),
+                2,
+                theme.syn_comment,
+            );
             let name = match kind {
                 ThemeKind::IslandsDark => "Islands Dark",
-                ThemeKind::DarculaClassic => "Darcula",
-                ThemeKind::IslandsLight => "Light",
+                ThemeKind::DarculaClassic => "Darcula Classic",
+                ThemeKind::IslandsLight => "Islands Light",
             };
             canvas.draw_text_styled(
-                cx + 12,
+                cx + 10,
                 y + 60,
                 name,
                 theme.text_primary,
-                card_w - 36,
-                FontStyle::UiSmall,
+                card_w - 32,
+                if active {
+                    FontStyle::UiBold
+                } else {
+                    FontStyle::UiSmall
+                },
             );
             if active {
                 canvas.draw_check_icon(cx + card_w - 22, y + 62, theme.accent_blue);
@@ -24351,6 +26742,53 @@ impl IdeApplicationState {
         if let Some(y) = flow.place(68, 4) {
             self.draw_settings_languages(canvas, x, y, w, hx, hy);
         }
+
+        let ui_opts = self.tr("UI 选项 (Islands New UI)", "UI Options (Islands New UI)");
+        self.settings_section(canvas, flow, x, w, ui_opts);
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("紧凑模式 (Compact Mode，更小的列表行高)", "Compact mode (denser tool windows & trees)"),
+            self.compact_mode,
+            HitAction::ToggleCompactMode,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("顶部工具栏常驻显示主菜单栏", "Always show main menu in top toolbar"),
+            self.always_show_main_menu,
+            HitAction::ToggleAlwaysShowMainMenu,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("项目视图显示树形缩进引导线", "Show tree indent guides in Project view"),
+            self.show_tree_indent_guides,
+            HitAction::ToggleTreeIndentGuides,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("项目树按 Git 状态着色文件名", "Show Git file status colors in Project tree"),
+            self.show_git_file_colors,
+            HitAction::ToggleGitFileColors,
+        );
     }
 
     fn render_settings_menus(
@@ -24363,10 +26801,45 @@ impl IdeApplicationState {
         hy: i32,
     ) {
         let intro = self.tr(
-            "主菜单与 IntelliJ IDEA 对齐。要执行命令，请打开「按键映射」。",
-            "Main menu matches IntelliJ IDEA. Run a command from Keymap.",
+            "主菜单与顶部 Islands 工具栏组件对齐最新 IntelliJ IDEA。点击下方开关可即时定制工具栏。",
+            "Main menu and top Islands toolbar match latest IntelliJ IDEA. Toggle widgets below.",
         );
         self.settings_note(canvas, flow, x, w, intro);
+        let tb_sec = self.tr("主工具栏组件", "Main Toolbar Widgets");
+        self.settings_section(canvas, flow, x, w, tb_sec);
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("顶部工具栏常驻显示完整主菜单栏", "Always show full main menu bar in toolbar"),
+            self.always_show_main_menu,
+            HitAction::ToggleAlwaysShowMainMenu,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("显示 Git 分支组件 (Branch Widget)", "Show Git branch widget"),
+            self.show_toolbar_git_widget,
+            HitAction::ToggleToolbarGitWidget,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("显示运行与调试组件 (Run / Debug Widget)", "Show Run / Debug widget"),
+            self.show_toolbar_run_widget,
+            HitAction::ToggleToolbarRunWidget,
+        );
         for cat in MainMenuCategory::all() {
             let title = cat.label_i18n(self.ui_lang).to_string();
             self.settings_section(canvas, flow, x, w, &title);
@@ -24484,17 +26957,66 @@ impl IdeApplicationState {
             }
         };
         self.settings_note(canvas, flow, x, w, intro);
-        let title = self.tr("编辑器", "Editor");
+        let title = self.tr("外观与交互", "Appearance & Behavior");
         self.settings_section(canvas, flow, x, w, title);
-        let rows = [
-            (self.tr("显示行号", "Show line numbers"), true),
-            (self.tr("高亮当前行", "Highlight current line"), true),
-            (self.tr("回车自动缩进", "Auto-indent on Enter"), true),
-            (self.tr("Tab 插入 4 个空格", "Tab inserts 4 spaces"), true),
-        ];
-        for (label, on) in rows {
-            self.settings_status(canvas, flow, x, w, label, on);
-        }
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("显示行号 (Show line numbers)", "Show line numbers"),
+            self.show_line_numbers,
+            HitAction::ToggleShowLineNumbers,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("高亮当前行 (Highlight current line)", "Highlight current line"),
+            self.highlight_current_line,
+            HitAction::ToggleHighlightCurrentLine,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("显示顶部面包屑路径栏 (Show breadcrumbs)", "Show breadcrumbs"),
+            self.show_editor_breadcrumbs,
+            HitAction::ToggleShowEditorBreadcrumbs,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("回车自动缩进 (Auto-indent on Enter)", "Auto-indent on Enter"),
+            self.auto_indent_on_enter,
+            HitAction::ToggleAutoIndentOnEnter,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr(
+                "切换标签时自动在项目树定位当前文件",
+                "Always select opened file in Project view",
+            ),
+            self.always_select_opened_file,
+            HitAction::ToggleAlwaysSelectOpenedFile,
+        );
         let keys = self.tr("快捷键", "Shortcuts");
         self.settings_section(canvas, flow, x, w, keys);
         for action in [
@@ -24652,20 +27174,72 @@ impl IdeApplicationState {
             "Rust, TypeScript, JavaScript, Python, and Java share one indent.",
         );
         self.settings_note(canvas, flow, x, w, intro);
-        let title = self.tr("缩进", "Tabs and Indents");
+        let title = self.tr("缩进与制表符", "Tabs and Indents");
         self.settings_section(canvas, flow, x, w, title);
-        let tab = self.tr("制表符宽度", "Tab size");
-        self.settings_kv(canvas, flow, x, w, tab, "4");
-        let indent = self.tr("缩进", "Indent");
-        self.settings_kv(canvas, flow, x, w, indent, "4");
-        let use_tab = self.tr("使用制表符", "Use tab character");
-        self.settings_kv(
+        if let Some(y) = flow.place(32, 8) {
+            let lbl = self.tr("制表符/缩进宽度", "Tab & indent size");
+            canvas.draw_text_styled(x, y + 6, lbl, self.theme.text_primary, 160, FontStyle::UiRegular);
+            let mut sx = x + 168;
+            for sz in [2u8, 4u8, 8u8] {
+                let btn = Rect::new(sx, y, 54, 28);
+                let active = self.tab_size == sz;
+                let hot = btn.contains(hx, hy);
+                canvas.stroke_rounded_rect(
+                    btn,
+                    6,
+                    if active || hot {
+                        self.theme.accent_blue
+                    } else {
+                        self.theme.border_color
+                    },
+                    if active {
+                        self.theme.accent_blue
+                    } else if hot {
+                        self.theme.popup_hover_bg
+                    } else {
+                        self.theme.editor_bg
+                    },
+                );
+                let txt = format!("{sz}");
+                canvas.draw_text_centered(
+                    btn,
+                    &txt,
+                    if active {
+                        0xFFFFFF
+                    } else {
+                        self.settings_row_fg(hot)
+                    },
+                    if active {
+                        FontStyle::UiBold
+                    } else {
+                        FontStyle::UiRegular
+                    },
+                );
+                self.hit_regions.push((btn, HitAction::SetTabSize(sz)));
+                sx += 62;
+            }
+        }
+        self.settings_checkbox(
             canvas,
             flow,
             x,
             w,
-            use_tab,
-            self.tr("关（空格）", "Off (spaces)"),
+            hx,
+            hy,
+            self.tr("使用制表符 (Tab character)", "Use tab character"),
+            self.use_tab_char,
+            HitAction::ToggleUseTabChar,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("保存时自动格式化代码 (Format on Save)", "Reformat code on save"),
+            self.format_on_save,
+            HitAction::ToggleFormatOnSave,
         );
         let fmt = self.tr("重新格式化代码", "Reformat Code");
         self.settings_section(canvas, flow, x, w, fmt);
@@ -24940,6 +27514,17 @@ impl IdeApplicationState {
         };
         let branch_label = self.tr("当前分支", "Current branch");
         self.settings_kv(canvas, flow, x, w, branch_label, &branch);
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr("在项目文件树中按 Git 状态着色文件", "Highlight Git file status colors in Project tree"),
+            self.show_git_file_colors,
+            HitAction::ToggleGitFileColors,
+        );
         let title = self.tr("操作", "Actions");
         self.settings_section(canvas, flow, x, w, title);
         for action in [
@@ -25125,6 +27710,132 @@ impl IdeApplicationState {
                 "Formats: -g file:line:col · --line N --column M file · +line:col · file(line,col) · rust-ai-ide:// · vscode:// · idea://",
             );
             self.settings_note(canvas, flow, x, w, formats);
+        }
+    }
+
+    fn render_settings_ai_assistant(
+        &mut self,
+        canvas: &mut SurfaceCanvas,
+        flow: &mut SettingsFlow,
+        x: i32,
+        w: i32,
+        hx: i32,
+        hy: i32,
+    ) {
+        let intro = self.tr(
+            "配置多 Agent 协作引擎（Antigravity / Claude Code / Codex / Cursor）与智能调度策略。",
+            "Configure multi-agent orchestration (Antigravity / Claude Code / Codex / Cursor) and Smart Dispatch.",
+        );
+        self.settings_note(canvas, flow, x, w, intro);
+
+        let routing_sec = self.tr("智能调度与上下文", "Smart Dispatch & Context");
+        self.settings_section(canvas, flow, x, w, routing_sec);
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr(
+                "启用 ⚡ 智能调度机器人 (Plan-First：优先快速模型只读出方案，确认后再路由执行)",
+                "Enable ⚡ Smart Dispatch (Plan-First: fast read-only plan first, then smart execution)",
+            ),
+            self.agent_hub.smart_dispatch_enabled,
+            HitAction::ToggleSmartDispatch,
+        );
+        self.settings_checkbox(
+            canvas,
+            flow,
+            x,
+            w,
+            hx,
+            hy,
+            self.tr(
+                "发送对话时自动附加当前打开文件与光标上下文",
+                "Automatically attach active editor file & caret context",
+            ),
+            self.attach_active_context,
+            HitAction::ToggleAttachActiveContext,
+        );
+
+        let prov_sec = self.tr("默认智能体引擎", "Active Agent Provider");
+        self.settings_section(canvas, flow, x, w, prov_sec);
+        let active_p = self.agent_hub.active_provider;
+        let providers: Vec<(AgentProviderKind, bool)> = self
+            .agent_hub
+            .providers
+            .iter()
+            .map(|p| (p.kind, p.available))
+            .collect();
+        if let Some(y) = flow.place(34, 8) {
+            let gap = 8;
+            let count = providers.len().max(1) as i32;
+            let btn_w = ((w - gap * (count - 1)) / count).clamp(84, 150);
+            let mut bx = x;
+            for (kind, avail) in providers {
+                let btn = Rect::new(bx, y, btn_w, 30);
+                let active = kind == active_p;
+                let hot = btn.contains(hx, hy);
+                canvas.stroke_rounded_rect(
+                    btn,
+                    6,
+                    if active || hot {
+                        self.theme.accent_blue
+                    } else {
+                        self.theme.border_color
+                    },
+                    if active {
+                        self.theme.accent_blue
+                    } else if hot {
+                        self.theme.popup_hover_bg
+                    } else {
+                        self.theme.editor_bg
+                    },
+                );
+                let label = if avail {
+                    kind.short_name().to_string()
+                } else {
+                    format!("{} ·", kind.short_name())
+                };
+                canvas.draw_text_centered(
+                    btn,
+                    &label,
+                    if active {
+                        0xFFFFFF
+                    } else {
+                        self.settings_row_fg(hot)
+                    },
+                    if active {
+                        FontStyle::UiBold
+                    } else {
+                        FontStyle::UiSmall
+                    },
+                );
+                self.hit_regions
+                    .push((btn, HitAction::SelectAgentProvider(kind)));
+                bx += btn_w + gap;
+            }
+        }
+        let active_model = self.agent_hub.active_model();
+        self.settings_kv(
+            canvas,
+            flow,
+            x,
+            w,
+            self.tr("当前模型", "Active model"),
+            &active_model,
+        );
+        if let Some(y) = flow.place(34, 8) {
+            self.draw_settings_button(
+                canvas,
+                Rect::new(x, y, 224.min(w), 30),
+                self.tr("打开本地 CLI 与 API 模型配置...", "Open Local CLI & API Config..."),
+                false,
+                hx,
+                hy,
+                HitAction::OpenAiConfigModal,
+            );
         }
     }
 
@@ -25401,7 +28112,7 @@ impl IdeApplicationState {
         }
     }
 
-    /// IntelliJ IDEA Settings (`Ctrl+Alt+S`)：左侧树、搜索、右侧页面、确定 / 应用 / 取消。
+    /// IntelliJ IDEA Islands Settings (`Ctrl+Alt+S`)：左侧搜索+可折叠树、右侧面包屑+交互页面、重置/取消/应用/确定。
     fn render_settings_modal(&mut self, canvas: &mut SurfaceCanvas, w: i32, h: i32) {
         self.mobile_sdk_field_rects = [Rect::new(0, 0, 0, 0); 3];
         if self.settings_page != SettingsPage::MobileSdk {
@@ -25409,27 +28120,44 @@ impl IdeApplicationState {
         }
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let mw = (w - 36).clamp(560, 1080).min(w - 8);
-        let mh = (h - 28).clamp(420, 760).min(h - 8);
+        let mw = (w - 36).clamp(560, 1100).min((w - 8).max(1));
+        let mh = (h - 28).clamp(420, 780).min((h - 8).max(1));
         let mx = (w - mw) / 2;
         let my = ((h - mh) / 2).max(8);
         let modal = Rect::new(mx, my, mw, mh);
 
-        canvas.fill_rect_alpha(Rect::new(0, 0, w, h), 0x000000, 88);
+        canvas.fill_rect_alpha(Rect::new(0, 0, w, h), 0x000000, 96);
         self.active_overlay_rects.push(Rect::new(0, 0, w, h));
         self.active_overlay_rects.push(modal);
-        canvas.fill_rounded_shadow(modal, 10);
-        canvas.stroke_rounded_rect(modal, 10, t.border_color, t.panel_bg);
+        canvas.fill_rounded_shadow(modal, 12);
+        canvas.stroke_rounded_rect(modal, 12, t.border_color, t.editor_bg);
+
+        let header_h = 44;
+        let footer_h = 52;
+        let nav_w = if mw >= 900 { 268 } else { 216 };
+        let body_top = my + header_h;
+        let body_h = (mh - header_h - footer_h).max(80);
+        let footer_y = my + mh - footer_h;
+
+        // 顶部标题栏 + 左侧导航 Distinct Islands Sidebar Surface
+        canvas.fill_rounded_rect(
+            Rect::new(mx + 1, my + 1, mw - 2, header_h - 1),
+            11,
+            t.panel_bg,
+        );
+        canvas.fill_rect(Rect::new(mx + 1, body_top, nav_w - 1, body_h), t.panel_bg);
+        canvas.fill_rect(Rect::new(mx + 1, body_top - 1, mw - 2, 1), t.border_color);
+        canvas.fill_rect(Rect::new(mx + nav_w, body_top, 1, body_h), t.border_color);
 
         canvas.draw_text_styled(
-            mx + 20,
-            my + 14,
+            mx + 18,
+            my + 13,
             self.tr("设置", "Settings"),
             t.text_primary,
             mw - 80,
             FontStyle::UiBold,
         );
-        let close = Rect::new(mx + mw - 42, my + 10, 26, 26);
+        let close = Rect::new(mx + mw - 38, my + 9, 26, 26);
         let close_hot = close.contains(hx, hy);
         if close_hot {
             canvas.fill_rounded_rect(close, 6, t.popup_hover_bg);
@@ -25445,12 +28173,22 @@ impl IdeApplicationState {
         );
         self.hit_regions.push((close, HitAction::CloseModalOrPopup));
 
-        let search = Rect::new(mx + 16, my + 46, mw - 32, 32);
+        // 对齐最新 IDEA：设置搜索框内嵌在左侧导航栏顶部
+        let search = Rect::new(mx + 12, body_top + 10, (nav_w - 24).max(80), 30);
         self.settings_search_rect = search;
-        canvas.stroke_rounded_rect(search, 6, t.accent_blue, t.editor_bg);
-        canvas.draw_search_icon(search.x + 10, search.y + 8, t.text_muted);
-        self.settings_search_text_x = search.x + 32;
-        let field = Rect::new(search.x + 30, search.y, (search.w - 40).max(40), search.h);
+        canvas.stroke_rounded_rect(
+            search,
+            7,
+            if self.settings_sdk_focus.is_none() {
+                t.accent_blue
+            } else {
+                t.border_color
+            },
+            t.editor_bg,
+        );
+        canvas.draw_search_icon(search.x + 9, search.y + 7, t.text_muted);
+        self.settings_search_text_x = search.x + 29;
+        let field = Rect::new(search.x + 27, search.y, (search.w - 34).max(36), search.h);
         let placeholder = match self.ui_lang {
             UiLanguage::ZhCn => "搜索设置",
             UiLanguage::EnUs => "Search settings",
@@ -25459,9 +28197,9 @@ impl IdeApplicationState {
             canvas,
             field,
             2,
-            search.y + 6,
+            search.y + 5,
             placeholder,
-            true,
+            self.settings_sdk_focus.is_none(),
             self.caret_visible,
             t.text_primary,
             t.text_muted,
@@ -25469,20 +28207,17 @@ impl IdeApplicationState {
             t.accent_blue,
             FontStyle::UiRegular,
         );
-        self.ime_spot = ime;
+        if self.settings_sdk_focus.is_none() {
+            self.ime_spot = ime;
+        }
         self.hit_regions
             .push((search, HitAction::FocusSettingsSearch));
 
-        canvas.fill_rect(Rect::new(mx + 1, my + 90, mw - 2, 1), t.border_color);
-
-        let nav_w = if mw >= 900 { 252 } else { 200 };
-        let body_top = my + 91;
-        let footer_h = 52;
-        let body_h = (mh - 91 - footer_h).max(80);
-        let nav_rect = Rect::new(mx, body_top, nav_w, body_h);
+        let nav_list_top = search.y + search.h + 8;
+        let nav_list_h = (body_top + body_h - nav_list_top - 4).max(40);
+        let nav_rect = Rect::new(mx, nav_list_top, nav_w, nav_list_h);
         self.settings_nav_rect = nav_rect;
         self.settings_content_rect = Rect::new(mx + nav_w, body_top, mw - nav_w, body_h);
-        canvas.fill_rect(Rect::new(mx + nav_w, body_top, 1, body_h), t.border_color);
 
         let nav = self.visible_settings_nav();
         let query_active = !self.settings_query_input.as_str().trim().is_empty();
@@ -25506,18 +28241,18 @@ impl IdeApplicationState {
         if nav.is_empty() {
             canvas.draw_text_styled(
                 nav_rect.x + 16,
-                nav_rect.y + 16,
+                nav_rect.y + 12,
                 self.tr("没有匹配的设置", "No settings found"),
                 t.text_muted,
                 nav_rect.w - 28,
                 FontStyle::UiSmall,
             );
         } else {
-            let mut y = nav_rect.y + 8;
+            let mut y = nav_rect.y + 2;
             for item in nav.iter().skip(self.settings_nav_scroll).take(nav_visible) {
-                let row = Rect::new(nav_rect.x + 6, y, nav_rect.w - 20, 24);
+                let row = Rect::new(nav_rect.x + 8, y, nav_rect.w - 22, 25);
                 let selected = item.page == Some(page);
-                let hot = item.page.is_some() && row.contains(hx, hy);
+                let hot = row.contains(hx, hy);
                 if selected {
                     canvas.fill_rounded_rect(row, 6, t.editor_selection_bg);
                 } else if hot {
@@ -25525,23 +28260,29 @@ impl IdeApplicationState {
                 }
                 let indent = item.depth as i32 * 14;
                 if item.page.is_none() {
-                    canvas.draw_chevron_down(row.x + 6 + indent, y + 8, t.text_muted);
+                    let is_collapsed =
+                        !query_active && self.collapsed_settings_groups.contains(item.en);
+                    if is_collapsed {
+                        canvas.draw_chevron_right(row.x + 7 + indent, y + 6, t.text_muted);
+                    } else {
+                        canvas.draw_chevron_down(row.x + 6 + indent, y + 9, t.text_muted);
+                    }
                 }
                 let label = match self.ui_lang {
                     UiLanguage::ZhCn => item.zh,
                     UiLanguage::EnUs => item.en,
                 };
                 let fg = if item.page.is_none() {
-                    t.text_secondary
+                    t.text_primary
                 } else {
                     self.settings_row_fg(selected || hot)
                 };
-                canvas.draw_text_styled(
+                canvas.draw_text_ellipsis(
                     row.x + 22 + indent,
-                    y + 3,
+                    y + 4,
                     label,
                     fg,
-                    row.w - 28 - indent,
+                    (row.w - 28 - indent).max(20),
                     if item.page.is_none() || selected {
                         FontStyle::UiBold
                     } else {
@@ -25551,16 +28292,19 @@ impl IdeApplicationState {
                 if let Some(target) = item.page {
                     self.hit_regions
                         .push((row, HitAction::SelectSettingsPage(target)));
+                } else {
+                    self.hit_regions
+                        .push((row, HitAction::ToggleSettingsNavGroup(item.en)));
                 }
                 y += row_h;
             }
         }
         canvas.draw_vertical_scrollbar(
             Rect::new(
-                nav_rect.x + nav_rect.w - 10,
-                nav_rect.y + 6,
+                nav_rect.x + nav_rect.w - 9,
+                nav_rect.y + 4,
                 6,
-                nav_rect.h - 12,
+                (nav_rect.h - 8).max(20),
             ),
             self.settings_nav_scroll,
             nav_visible,
@@ -25568,8 +28312,8 @@ impl IdeApplicationState {
             t.border_color,
         );
 
-        let content_x = mx + nav_w + 20;
-        let content_w = (mw - nav_w - 40).max(120);
+        let content_x = mx + nav_w + 24;
+        let content_w = (mw - nav_w - 48).max(120);
         canvas.draw_text_styled(
             content_x,
             body_top + 12,
@@ -25580,15 +28324,19 @@ impl IdeApplicationState {
         );
         canvas.draw_text_styled(
             content_x,
-            body_top + 30,
+            body_top + 31,
             page.title(self.ui_lang),
             t.text_primary,
             content_w,
             FontStyle::UiBold,
         );
+        canvas.fill_rect(
+            Rect::new(mx + nav_w + 1, body_top + 56, (mw - nav_w - 2).max(1), 1),
+            blend_rgb(t.editor_bg, t.border_color, 0.72),
+        );
 
-        let view_y = body_top + 56;
-        let view_h = (body_h - 56).max(40);
+        let view_y = body_top + 66;
+        let view_h = (body_h - 68).max(40);
         if self.modal_scroll > self.settings_content_max_scroll {
             self.modal_scroll = self.settings_content_max_scroll;
         }
@@ -25637,6 +28385,8 @@ impl IdeApplicationState {
                 SettingsPage::Debugger => {
                     self.render_settings_debugger(canvas, &mut flow, content_x, content_w, hx, hy)
                 }
+                SettingsPage::AiAssistant => self
+                    .render_settings_ai_assistant(canvas, &mut flow, content_x, content_w, hx, hy),
                 SettingsPage::Terminal => self
                     .render_settings_terminal_page(canvas, &mut flow, content_x, content_w, hx, hy),
                 SettingsPage::Languages => {
@@ -25659,27 +28409,45 @@ impl IdeApplicationState {
             self.modal_scroll = self.settings_content_max_scroll;
         }
         canvas.draw_vertical_scrollbar(
-            Rect::new(mx + mw - 14, view_y, 6, view_h),
+            Rect::new(mx + mw - 12, view_y, 6, view_h),
             self.modal_scroll,
             visible_rows,
             total_rows.max(1),
             t.border_color,
         );
 
-        let footer_y = my + mh - footer_h;
+        // 底部页脚（左侧恢复默认 + 提示，右侧 取消 / 应用 / 确定）
+        canvas.fill_rounded_rect(
+            Rect::new(mx + 1, footer_y + 1, mw - 2, footer_h - 2),
+            11,
+            t.panel_bg,
+        );
         canvas.fill_rect(Rect::new(mx + 1, footer_y, mw - 2, 1), t.border_color);
         let ok = Rect::new(mx + mw - 92, footer_y + 11, 76, 30);
         let apply = Rect::new(ok.x - 84, footer_y + 11, 76, 30);
         let cancel = Rect::new(apply.x - 84, footer_y + 11, 76, 30);
-        let hint = self.tr("更改立即生效", "Changes apply immediately");
-        canvas.draw_text_styled(
-            mx + 16,
-            footer_y + 16,
-            hint,
-            t.text_muted,
-            (cancel.x - mx - 24).max(40),
-            FontStyle::UiSmall,
+        let reset_btn = Rect::new(mx + 14, footer_y + 11, 112, 30);
+        self.draw_settings_button(
+            canvas,
+            reset_btn,
+            self.tr("恢复默认", "Reset Defaults"),
+            false,
+            hx,
+            hy,
+            HitAction::ResetSettingsToDefaults,
         );
+        let hint_x = reset_btn.x + reset_btn.w + 14;
+        if cancel.x - hint_x > 80 {
+            let hint = self.tr("更改立即生效", "Changes apply immediately");
+            canvas.draw_text_styled(
+                hint_x,
+                footer_y + 16,
+                hint,
+                t.text_muted,
+                cancel.x - hint_x - 10,
+                FontStyle::UiSmall,
+            );
+        }
         self.draw_settings_button(
             canvas,
             cancel,
@@ -30425,5 +33193,500 @@ fn hello() {}
             "unexpected status_notification: {}",
             state.status_notification
         );
+    }
+
+    #[test]
+    fn small_and_narrow_screen_resize_renders_without_clamp_panic() {
+        let mut state = IdeApplicationState::new(PathBuf::from("."));
+        {
+            let buf = state.active_buffer_mut();
+            buf.insert_str_at_cursor("fn demo(x: i32) {\n    println!(\"{}\", x);\n}\n");
+            buf.cursor_line = 0;
+            buf.cursor_col = 16; // 紧邻 '{' 触发配对括号高亮
+            buf.selection_anchor = Some((0, 0));
+        }
+
+        state.editor_find_open = true;
+        state.editor_find_input.set_text("demo");
+        state.left_tool = Some(ToolWindowId::Project);
+        state.right_agent_open = true;
+        state.bottom_tool = Some(ToolWindowId::Terminal);
+        state.git_blame_visible = true;
+
+        let mut canvas = SurfaceCanvas::new(1400, 900);
+        for (w, h) in [(520, 400), (360, 260), (240, 180), (120, 90)] {
+            canvas.resize(w, h);
+            state.render(&mut canvas);
+
+            // 验证窄窗口下顶部工具栏弹窗与设置弹窗也不会因 clamp(min > max) 崩溃
+            state.run_config_popup_open = true;
+            state.render(&mut canvas);
+            state.run_config_popup_open = false;
+
+            state.mobile_popup_open = true;
+            state.render(&mut canvas);
+            state.mobile_popup_open = false;
+
+            state.more_menu_popup_open = true;
+            state.render(&mut canvas);
+            state.more_menu_popup_open = false;
+
+            state.focus = FocusTarget::SettingsModal;
+            state.render(&mut canvas);
+            state.focus = FocusTarget::Editor;
+        }
+    }
+
+    #[test]
+    fn idea_style_ctrl_click_symbol_navigation_never_opens_find_in_files() {
+        let unique = format!(
+            "rust_ai_ide_idea_nav_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let alpha_rs = src_dir.join("alpha.rs");
+        let beta_rs = src_dir.join("beta.rs");
+        let main_rs = src_dir.join("main.rs");
+
+        std::fs::write(
+            &alpha_rs,
+            "pub struct Alpha {\n    pub tag: usize,\n}\nimpl Alpha {\n    pub fn execute(&self) {}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &beta_rs,
+            "pub struct Beta {\n    pub tag: usize,\n}\nimpl Beta {\n    pub fn execute(&self) {}\n}\n",
+        )
+        .unwrap();
+
+        let main_src = "\
+pub enum Action {
+    Open,
+    Close(usize),
+}
+pub struct App {
+    pub count: usize,
+}
+impl App {
+    pub fn step(&mut self, delta: usize) {
+        // count in comment should never be underlined or counted as usage
+        let msg = \"count in string\";
+        let next_val = delta + 1;
+        self.count = next_val;
+        let _ = Action::Close(self.count);
+        Beta::execute(&Beta { tag: 1 });
+        let _ = unknown_external_sym(msg);
+    }
+}
+";
+        std::fs::write(&main_rs, main_src).unwrap();
+
+        let mut state = IdeApplicationState::new(root.clone());
+        // Pre-populate workspace symbol index synchronously for deterministic testing
+        if let Ok(mut guard) = state.workspace_files_cache.write() {
+            *guard = Some(index_workspace_files(&root));
+        }
+        state.open_file(main_rs.clone());
+        let mut canvas = SurfaceCanvas::new(1440, 900);
+        state.render(&mut canvas);
+
+        // 1. Ctrl+Hover on keyword (`pub`) or comment must NOT underline or switch to Pointer
+        state.set_ctrl_held(true);
+        let kw_x = state.editor_code_start_x + 4;
+        let kw_y = state.editor_code_rect.y + 10; // line 0: `pub enum Action {`
+        state.refresh_ctrl_hover_symbol(kw_x, kw_y, &canvas);
+        assert!(state.ctrl_hover_symbol.is_none());
+
+        let comment_line = main_src
+            .lines()
+            .position(|l| l.contains("count in comment"))
+            .unwrap();
+        let comment_col = main_src
+            .lines()
+            .nth(comment_line)
+            .unwrap()
+            .find("count")
+            .unwrap();
+        let comment_prefix = &main_src.lines().nth(comment_line).unwrap()[..comment_col + 2];
+        let comment_x = state.editor_code_start_x
+            + canvas.measure_text(comment_prefix, FontStyle::CodeMono).0;
+        let comment_y = state.editor_code_rect.y + comment_line as i32 * 22 + 10;
+        state.refresh_ctrl_hover_symbol(comment_x, comment_y, &canvas);
+        assert!(state.ctrl_hover_symbol.is_none());
+
+        // 2. Ctrl+Click on `self.count` jumps directly to struct field `pub count: usize` on line 5
+        let self_count_line = main_src
+            .lines()
+            .position(|l| l.contains("self.count = next_val;"))
+            .unwrap();
+        let self_count_col = main_src
+            .lines()
+            .nth(self_count_line)
+            .unwrap()
+            .find("count")
+            .unwrap();
+        state.navigate_to_declaration_or_usages_at(self_count_line, self_count_col, (400, 300), false);
+        assert_eq!(state.focus, FocusTarget::Editor);
+        assert_eq!(state.active_buffer().cursor_line, 5);
+
+        // Navigation Back returns to `self.count = next_val;`
+        assert!(state.navigate_back());
+        assert_eq!(state.active_buffer().cursor_line, self_count_line);
+        assert!(state.navigate_forward());
+        assert_eq!(state.active_buffer().cursor_line, 5);
+
+        // 3. Ctrl+Click ON the field declaration `pub count: usize` opens inline Usages popup (NOT FindInFilesModal!)
+        // and excludes the comment & string occurrences of `count`!
+        let field_decl_col = main_src.lines().nth(5).unwrap().find("count").unwrap();
+        state.navigate_to_declaration_or_usages_at(5, field_decl_col, (420, 260), false);
+        assert_eq!(state.focus, FocusTarget::Editor);
+        let popup = state
+            .symbol_nav_popup
+            .as_ref()
+            .expect("expected inline IDEA usages popup");
+        assert_eq!(popup.kind, SymbolNavPopupKind::Usages);
+        assert_eq!(popup.entries.len(), 2);
+        assert!(!popup.entries.iter().any(|e| e.preview.contains("in comment")));
+        assert!(!popup.entries.iter().any(|e| e.preview.contains("in string")));
+        // Render popup & confirm selection via keyboard helper
+        state.render(&mut canvas);
+        state.symbol_nav_popup_move(1);
+        assert!(state.confirm_symbol_nav_popup_selection());
+        assert!(state.symbol_nav_popup.is_none());
+        assert!(state.active_buffer().line_text(state.active_buffer().cursor_line).contains("Action::Close(self.count)"));
+
+        // 4. Ctrl+Click on `Action::Close` jumps to enum variant `Close(usize)` (line 2)
+        let close_line = main_src
+            .lines()
+            .position(|l| l.contains("Action::Close"))
+            .unwrap();
+        let close_col = main_src.lines().nth(close_line).unwrap().find("Close").unwrap();
+        state.navigate_to_declaration_or_usages_at(close_line, close_col, (400, 300), false);
+        assert_eq!(state.active_buffer().cursor_line, 2);
+
+        // 5. Ctrl+Click on `Beta::execute` jumps specifically to `beta.rs` (NOT `alpha.rs`!)
+        let beta_exec_line = main_src
+            .lines()
+            .position(|l| l.contains("Beta::execute"))
+            .unwrap();
+        let beta_exec_col = main_src
+            .lines()
+            .nth(beta_exec_line)
+            .unwrap()
+            .find("execute")
+            .unwrap();
+        state.navigate_to_declaration_or_usages_at(beta_exec_line, beta_exec_col, (400, 300), false);
+        assert_eq!(
+            clean_workspace_path(state.active_buffer().path.clone()),
+            clean_workspace_path(beta_rs)
+        );
+        assert_eq!(state.active_buffer().cursor_line, 4);
+
+        // 6. Ctrl+Click on local variable `next_val` jumps to `let next_val = delta + 1;`
+        assert!(state.navigate_back());
+        let next_val_col = main_src
+            .lines()
+            .nth(self_count_line)
+            .unwrap()
+            .find("next_val")
+            .unwrap();
+        state.navigate_to_declaration_or_usages_at(self_count_line, next_val_col, (400, 300), false);
+        let next_decl_line = main_src
+            .lines()
+            .position(|l| l.contains("let next_val = delta + 1;"))
+            .unwrap();
+        assert_eq!(state.active_buffer().cursor_line, next_decl_line);
+
+        // 7. Ctrl+Click on unknown symbol MUST NOT open FindInFilesModal!
+        let unk_line = main_src
+            .lines()
+            .position(|l| l.contains("unknown_external_sym"))
+            .unwrap();
+        let unk_col = main_src
+            .lines()
+            .nth(unk_line)
+            .unwrap()
+            .find("unknown_external_sym")
+            .unwrap();
+        state.navigate_to_declaration_or_usages_at(unk_line, unk_col, (400, 300), false);
+        assert_ne!(state.focus, FocusTarget::FindInFilesModal);
+        assert_eq!(state.focus, FocusTarget::Editor);
+        assert!(state.symbol_nav_popup.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vue_framework_navigation_references_and_highlighted_usages_popup() {
+        let unique = format!(
+            "rust_ai_ide_vue_nav_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let comp_dir = root.join("src").join("components");
+        let util_dir = root.join("src").join("utils");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        std::fs::create_dir_all(&util_dir).unwrap();
+
+        let format_ts = util_dir.join("format.ts");
+        let card_vue = comp_dir.join("UserCard.vue");
+        let app_vue = root.join("src").join("App.vue");
+
+        let format_src = "export function formatTitle(raw: string): string {\n  return raw.trim()\n}\n";
+        let card_src = "<template>\n  <div class=\"card\">{{ title }}</div>\n</template>\n<script setup lang=\"ts\">\ndefineOptions({ name: 'UserCard' })\ndefineProps<{\n  title: string\n}>()\n</script>\n";
+        let app_src = "\
+<template>
+  <section>
+    <UserCard :title=\"pageTitle\" />
+    <user-card :title=\"formatTitle('hi')\" />
+    <button @click=\"increment\">{{ count }}</button>
+  </section>
+</template>
+<script setup lang=\"ts\">
+import { ref } from 'vue'
+import UserCard from './components/UserCard.vue'
+import { formatTitle } from '@/utils/format'
+
+const count = ref(0)
+const pageTitle = formatTitle('hello')
+function increment() {
+  count.value++
+}
+</script>
+";
+        std::fs::write(&format_ts, format_src).unwrap();
+        std::fs::write(&card_vue, card_src).unwrap();
+        std::fs::write(&app_vue, app_src).unwrap();
+
+        let mut state = IdeApplicationState::new(root.clone());
+        if let Ok(mut guard) = state.workspace_files_cache.write() {
+            *guard = Some(index_workspace_files(&root));
+        }
+        state.open_file(app_vue.clone());
+        let mut canvas = SurfaceCanvas::new(1440, 900);
+        state.render(&mut canvas);
+
+        // 1. Ctrl+Click `<user-card ...>` in Vue template jumps directly to `UserCard.vue`
+        let kebab_line = app_src.lines().position(|l| l.contains("<user-card")).unwrap();
+        let kebab_col = app_src.lines().nth(kebab_line).unwrap().find("user-card").unwrap() + 1;
+        state.navigate_to_declaration_or_usages_at(kebab_line, kebab_col, (360, 220), false);
+        assert!(state.active_buffer().path.ends_with("UserCard.vue"));
+
+        // 2. Ctrl+Click `'UserCard'` on `defineOptions({ name: 'UserCard' })` opens syntax-highlighted Usages popup across `App.vue`
+        let name_line = card_src.lines().position(|l| l.contains("defineOptions")).unwrap();
+        let name_col = card_src.lines().nth(name_line).unwrap().find("UserCard").unwrap() + 1;
+        state.navigate_to_declaration_or_usages_at(name_line, name_col, (360, 260), false);
+        let card_popup = state
+            .symbol_nav_popup
+            .as_ref()
+            .expect("expected Usages popup for Vue component UserCard");
+        assert_eq!(card_popup.kind, SymbolNavPopupKind::Usages);
+        assert_eq!(card_popup.entries.len(), 3);
+        assert!(card_popup.entries.iter().any(|e| e.match_text.as_deref() == Some("user-card")));
+        assert!(card_popup.entries.iter().all(|e| !e.preview_spans.is_empty()));
+        // Verify highlighted popup renders cleanly on SurfaceCanvas
+        state.render(&mut canvas);
+        state.close_symbol_nav_popup();
+
+        // 3. Navigate back to `App.vue`, Ctrl+Click `formatTitle` -> jumps to `src/utils/format.ts`
+        assert!(state.navigate_back());
+        assert!(state.active_buffer().path.ends_with("App.vue"));
+        let fmt_use_line = app_src.lines().position(|l| l.contains("formatTitle('hello')")).unwrap();
+        let fmt_use_col = app_src.lines().nth(fmt_use_line).unwrap().find("formatTitle").unwrap();
+        state.navigate_to_declaration_or_usages_at(fmt_use_line, fmt_use_col, (380, 320), false);
+        assert!(state.active_buffer().path.ends_with("format.ts"));
+        assert_eq!(state.active_buffer().cursor_line, 0);
+
+        // 4. Ctrl+Click `formatTitle` ON its declaration in `format.ts` -> finds all Vue usages with syntax highlight spans!
+        let fmt_decl_col = format_src.lines().next().unwrap().find("formatTitle").unwrap();
+        state.navigate_to_declaration_or_usages_at(0, fmt_decl_col, (380, 200), false);
+        let fmt_popup = state
+            .symbol_nav_popup
+            .as_ref()
+            .expect("expected Usages popup from TS to Vue");
+        assert_eq!(fmt_popup.kind, SymbolNavPopupKind::Usages);
+        assert_eq!(fmt_popup.entries.len(), 3);
+        // Template usage has Vue highlight spans, script usage has TS highlight spans (Keyword `const` / `import`)
+        assert!(fmt_popup
+            .entries
+            .iter()
+            .any(|e| e.preview_spans.iter().any(|s| s.kind == TokenKind::Keyword && s.text == "const")));
+        assert!(fmt_popup
+            .entries
+            .iter()
+            .any(|e| e.preview_spans.iter().any(|s| s.kind == TokenKind::Type && s.text == "user-card")));
+        state.render(&mut canvas);
+        state.close_symbol_nav_popup();
+
+        // 5. Back to `App.vue`, Ctrl+Click `count` on `const count = ref(0)` -> finds both `<template>` & `<script>` usages with syntax highlights!
+        assert!(state.navigate_back());
+        let count_decl_line = app_src.lines().position(|l| l.contains("const count = ref(0)")).unwrap();
+        let count_decl_col = app_src.lines().nth(count_decl_line).unwrap().find("count").unwrap();
+        state.navigate_to_declaration_or_usages_at(count_decl_line, count_decl_col, (360, 300), false);
+        let count_popup = state
+            .symbol_nav_popup
+            .as_ref()
+            .expect("expected Usages popup for Vue ref `count`");
+        assert_eq!(count_popup.kind, SymbolNavPopupKind::Usages);
+        assert_eq!(count_popup.entries.len(), 2);
+        assert!(count_popup
+            .entries
+            .iter()
+            .any(|e| e.preview.contains("{{ count }}")
+                && e.preview_spans.iter().any(|s| s.kind == TokenKind::MacroOrDecorator && s.text == "{{")));
+        assert!(count_popup
+            .entries
+            .iter()
+            .any(|e| e.preview.contains("count.value++")
+                && e.preview_spans.iter().any(|s| s.kind == TokenKind::FieldOrProperty && s.text == "value")));
+        state.render(&mut canvas);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn latest_idea_islands_ui_menus_project_and_settings_alignment() {
+        let unique = format!(
+            "rust_ai_ide_islands_align_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let nested_pkg = root.join("src").join("main").join("java");
+        std::fs::create_dir_all(&nested_pkg).unwrap();
+        let app_java = nested_pkg.join("App.java");
+        std::fs::write(&app_java, "public class App {\n    public static void main(String[] args) {}\n}\n").unwrap();
+        let persist_dir = root.join(".persist_test");
+
+        let mut state = IdeApplicationState::new(root.clone());
+        state.restore_from_persistence_dir(persist_dir.clone());
+        let mut canvas = SurfaceCanvas::new(1500, 920);
+
+        // 1. Islands Dark palette floats islands distinctly over darker outer canvas
+        assert_ne!(state.theme.window_bg, state.theme.editor_bg);
+        assert_ne!(state.theme.window_bg, state.theme.panel_bg);
+
+        // 2. Main Menu includes Build and enriched IDEA actions
+        assert!(MainMenuCategory::all().contains(&MainMenuCategory::Build));
+        assert!(MainMenuCategory::Build.items().contains(&IdeAction::BuildProject));
+        assert!(MainMenuCategory::Edit.items().contains(&IdeAction::FindInActiveFile));
+        assert!(MainMenuCategory::Navigate.items().contains(&IdeAction::NavigateBack));
+        assert!(MainMenuCategory::Window.items().contains(&IdeAction::ResetDefaultLayout));
+
+        // 3. Project tool window exposes Scope Switcher & Options popup & Compact Middle Packages
+        state.render(&mut canvas);
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleProjectScopePopup)));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleProjectOptionsPopup)));
+
+        state.project_scope_popup_open = true;
+        state.render(&mut canvas);
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::SelectProjectScope(ProjectViewScope::OpenFiles))));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::SelectProjectScope(ProjectViewScope::ChangedFiles))));
+        state.project_scope_popup_open = false;
+
+        // Compact Middle Packages folds src -> main -> java into "src/main/java"
+        state.project_tree.set_compact_middle_packages(true);
+        assert!(state
+            .project_tree
+            .visible_entries
+            .iter()
+            .any(|e| e.is_dir && e.name == "src/main/java"));
+
+        // Switch scope to OpenFiles and render cleanly
+        state.project_view_scope = ProjectViewScope::OpenFiles;
+        state.render(&mut canvas);
+        state.project_view_scope = ProjectViewScope::Project;
+
+        // 4. Settings modal: left sidebar search, collapsible groups, interactive checkboxes & AI Assistant page
+        state.execute_ide_action(IdeAction::OpenSettingsModal);
+        state.render(&mut canvas);
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleCompactMode)));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleAlwaysShowMainMenu)));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ResetSettingsToDefaults)));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::SelectSettingsPage(SettingsPage::AiAssistant))));
+
+        // Navigate to Editor -> General & verify live toggles
+        state.settings_page = SettingsPage::EditorGeneral;
+        state.render(&mut canvas);
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleShowLineNumbers)));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleHighlightCurrentLine)));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleShowEditorBreadcrumbs)));
+
+        // Navigate to Tools -> AI Assistant
+        state.settings_page = SettingsPage::AiAssistant;
+        state.render(&mut canvas);
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::ToggleSmartDispatch)));
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::OpenAiConfigModal)));
+
+        // Toggle settings & verify persistence across restart
+        state.compact_mode = true;
+        state.show_line_numbers = false;
+        state.show_editor_breadcrumbs = false;
+        state.tab_size = 2;
+        state.format_on_save = true;
+        state.save_global_settings();
+
+        let mut restored = IdeApplicationState::new(root.clone());
+        restored.restore_from_persistence_dir(persist_dir.clone());
+        assert!(restored.compact_mode);
+        assert!(!restored.show_line_numbers);
+        assert!(!restored.show_editor_breadcrumbs);
+        assert_eq!(restored.tab_size, 2);
+        assert!(restored.format_on_save);
+        assert!(restored.project_tree.compact_middle_packages);
+        // Editor renders cleanly with line numbers & breadcrumbs hidden
+        restored.render(&mut canvas);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

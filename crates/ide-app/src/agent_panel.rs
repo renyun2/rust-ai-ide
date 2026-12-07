@@ -885,7 +885,7 @@ fn measure_user_bubble_width_from_parsed(
     if !msg.attachments.is_empty() {
         max_w = max_w.max(240.min(max_content_w));
     }
-    (max_w + 26).clamp(86, max_content_w + 26)
+    (max_w + 26).clamp(86, (max_content_w + 26).max(86))
 }
 
 impl IdeApplicationState {
@@ -1279,14 +1279,19 @@ impl IdeApplicationState {
         } else {
             blend_rgb(t.editor_bg, t.panel_bg, 0.25)
         };
-        canvas.stroke_rounded_rect(rect, 8, t.border_color, panel_surface);
+        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
+        canvas.stroke_rounded_rect(rect, island_r, t.border_color, panel_surface);
         self.arm_pane_header_drag(canvas, rect, DockPane::Agent);
         self.agent_chat_line_rects.clear();
         self.agent_session_tab_strip = Rect::new(0, 0, 0, 0);
 
         // 顶部简洁头部底带
         let top_hdr = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, 32);
-        canvas.fill_rounded_rect(top_hdr, 7, blend_rgb(panel_surface, t.panel_bg, 0.55));
+        canvas.fill_rounded_rect(
+            top_hdr,
+            island_r - 1,
+            blend_rgb(panel_surface, t.panel_bg, 0.55),
+        );
 
         let is_chat = self.right_panel_tab == RightPanelTab::Chat;
         let chg_cnt = self.git_engine.changed_files.len();
@@ -4921,7 +4926,8 @@ impl IdeApplicationState {
         let body_h = list_h;
         self.agent_sessions_list_rect = rect;
 
-        canvas.stroke_rounded_rect(rect, 8, t.border_color, panel_surface);
+        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
+        canvas.stroke_rounded_rect(rect, island_r, t.border_color, panel_surface);
         let title = if zh {
             format!("历史会话 · {total_sessions}")
         } else {

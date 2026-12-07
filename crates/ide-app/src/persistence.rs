@@ -1,4 +1,4 @@
-use crate::ide_state::{DockPane, RightPanelTab, SettingsPage};
+use crate::ide_state::{DockPane, ProjectViewScope, RightPanelTab, SettingsPage};
 use ide_agent_hub::{AgentProviderKind, AgentWorkbenchMode, AiApiConfig, ReasoningEffort};
 use ide_core::{KeymapScheme, MobileSdkLocations, ThemeKind, ToolWindowId, UiLanguage};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -124,6 +124,49 @@ pub struct PersistedGlobalSettings {
     pub provider_prefs: Vec<PersistedProviderPref>,
     pub ai_api_config: Option<AiApiConfig>,
     pub mobile_sdk: MobileSdkLocations,
+    // 最新 IntelliJ IDEA Islands UI / 编辑器 / 项目视图偏好
+    #[serde(default)]
+    pub compact_mode: bool,
+    #[serde(default)]
+    pub always_show_main_menu: bool,
+    #[serde(default = "default_true")]
+    pub show_toolbar_git_widget: bool,
+    #[serde(default = "default_true")]
+    pub show_toolbar_run_widget: bool,
+    #[serde(default = "default_true")]
+    pub show_line_numbers: bool,
+    #[serde(default = "default_true")]
+    pub highlight_current_line: bool,
+    #[serde(default = "default_true")]
+    pub show_editor_breadcrumbs: bool,
+    #[serde(default = "default_true")]
+    pub auto_indent_on_enter: bool,
+    #[serde(default = "default_tab_size")]
+    pub tab_size: u8,
+    #[serde(default)]
+    pub use_tab_char: bool,
+    #[serde(default)]
+    pub format_on_save: bool,
+    #[serde(default = "default_true")]
+    pub show_tree_indent_guides: bool,
+    #[serde(default = "default_true")]
+    pub show_git_file_colors: bool,
+    #[serde(default)]
+    pub compact_middle_packages: bool,
+    #[serde(default)]
+    pub always_select_opened_file: bool,
+    #[serde(default = "default_true")]
+    pub show_hidden_files_in_tree: bool,
+    #[serde(default)]
+    pub project_view_scope: ProjectViewScope,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tab_size() -> u8 {
+    4
 }
 
 impl Default for PersistedGlobalSettings {
@@ -157,6 +200,23 @@ impl Default for PersistedGlobalSettings {
             provider_prefs: Vec::new(),
             ai_api_config: None,
             mobile_sdk: MobileSdkLocations::default(),
+            compact_mode: false,
+            always_show_main_menu: false,
+            show_toolbar_git_widget: true,
+            show_toolbar_run_widget: true,
+            show_line_numbers: true,
+            highlight_current_line: true,
+            show_editor_breadcrumbs: true,
+            auto_indent_on_enter: true,
+            tab_size: 4,
+            use_tab_char: false,
+            format_on_save: false,
+            show_tree_indent_guides: true,
+            show_git_file_colors: true,
+            compact_middle_packages: false,
+            always_select_opened_file: false,
+            show_hidden_files_in_tree: true,
+            project_view_scope: ProjectViewScope::Project,
         }
     }
 }

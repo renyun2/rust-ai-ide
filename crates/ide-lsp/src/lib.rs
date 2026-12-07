@@ -1,20 +1,22 @@
 use anyhow::{anyhow, Result};
 use ide_core::LanguageId;
 use lsp_types::{
-    ClientCapabilities, DiagnosticSeverity, DidChangeTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, GotoDefinitionParams, HoverParams, InitializeParams,
-    PublishDiagnosticsParams, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentPositionParams, Uri, VersionedTextDocumentIdentifier,
-    WindowClientCapabilities, WorkspaceClientCapabilities,
+    ClientCapabilities, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, GotoDefinitionParams, HoverParams,
+    InitializeParams, PublishDiagnosticsParams, ReferenceContext, ReferenceParams,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentPositionParams, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
+    WorkspaceClientCapabilities,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use url::Url;
@@ -67,9 +69,478 @@ pub struct LspServerStatus {
     pub state_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspLocation {
+    pub path: PathBuf,
+    pub line_0: usize,
+    pub col_0: usize,
+    pub end_line_0: usize,
+    pub end_col_0: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspHoverInfo {
+    pub path: PathBuf,
+    pub line_0: usize,
+    pub col_0: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspNavRequestKind {
+    Definition,
+    References,
+}
+
+#[derive(Debug, Clone)]
+pub enum LspNavEvent {
+    Locations {
+        request_id: u64,
+        kind: LspNavRequestKind,
+        locations: Vec<LspLocation>,
+        server_name: String,
+    },
+    Hover {
+        request_id: u64,
+        info: Option<LspHoverInfo>,
+        server_name: String,
+    },
+    ServerReady {
+        language: LanguageId,
+        server_name: String,
+    },
+}
+
 enum LspWorkerEvent {
     ServerProbed(Vec<LspServerStatus>),
     WorkspaceDiagnosticsReady(Vec<IdeDiagnostic>),
+}
+
+enum LiveLspInternalEvent {
+    Nav(LspNavEvent),
+    Diagnostics {
+        path: PathBuf,
+        diags: Vec<IdeDiagnostic>,
+    },
+    ServerExited {
+        language: LanguageId,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum PendingRpcKind {
+    Definition {
+        app_req_id: u64,
+    },
+    References {
+        app_req_id: u64,
+    },
+    Hover {
+        app_req_id: u64,
+        path: PathBuf,
+        line_0: usize,
+        col_0: usize,
+    },
+}
+
+struct LspManagedSession {
+    writer_tx: mpsc::Sender<Value>,
+    initialized: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    pending_after_init: Arc<Mutex<Vec<Value>>>,
+    pending_rpcs: Arc<Mutex<HashMap<u64, PendingRpcKind>>>,
+    next_rpc_id: AtomicU64,
+    opened_docs: HashMap<PathBuf, i32>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl LspManagedSession {
+    fn spawn(
+        language: LanguageId,
+        binary_path: &Path,
+        binary_name: &str,
+        workspace_root: &Path,
+        event_tx: mpsc::Sender<LiveLspInternalEvent>,
+        wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self> {
+        let args = lsp_server_args(binary_name);
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let ext = binary_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "cmd" || ext == "bat" {
+                let mut c = Command::new("cmd.exe");
+                c.arg("/C").arg(binary_path).args(args);
+                c
+            } else {
+                let mut c = Command::new(binary_path);
+                c.args(args);
+                c
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = Command::new(binary_path);
+            c.args(args);
+            c
+        };
+        cmd.current_dir(workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("Failed to open LSP child stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("Failed to open LSP child stdout"))?;
+
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let initialized = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let pending_after_init: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_rpcs: Arc<Mutex<HashMap<u64, PendingRpcKind>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (writer_tx, writer_rx) = mpsc::channel::<Value>();
+
+        // Dedicated writer thread so reader can respond to server-initiated requests without deadlock.
+        let alive_w = Arc::clone(&alive);
+        let _ = thread::Builder::new()
+            .name(format!("ide-lsp-writer-{}", binary_name))
+            .spawn(move || {
+                while let Ok(msg) = writer_rx.recv() {
+                    if let Ok(frame) = encode_lsp_frame(&msg) {
+                        if stdin.write_all(&frame).is_err() || stdin.flush().is_err() {
+                            break;
+                        }
+                    }
+                }
+                alive_w.store(false, Ordering::Release);
+            });
+
+        // Dedicated reader thread parsing full-duplex JSON-RPC messages.
+        let init_r = Arc::clone(&initialized);
+        let alive_r = Arc::clone(&alive);
+        let pending_after_r = Arc::clone(&pending_after_init);
+        let pending_rpcs_r = Arc::clone(&pending_rpcs);
+        let writer_tx_r = writer_tx.clone();
+        let server_name_r = binary_name.to_string();
+        let root_uri_r = path_to_file_url(workspace_root)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("file:///{}", workspace_root.display()));
+        let root_name_r = workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+
+        let _ = thread::Builder::new()
+            .name(format!("ide-lsp-reader-{}", binary_name))
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let Ok(msg) = decode_lsp_frame(&mut reader) else {
+                        break;
+                    };
+
+                    // 1. Server-initiated request (has both `id` and `method`) -> reply immediately
+                    if let (Some(req_id), Some(method)) = (msg.get("id"), msg.get("method").and_then(|m| m.as_str())) {
+                        let reply = match method {
+                            "workspace/configuration" => {
+                                let count = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("items"))
+                                    .and_then(|i| i.as_array())
+                                    .map(|a| a.len())
+                                    .unwrap_or(0);
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": vec![Value::Null; count]
+                                })
+                            }
+                            "workspace/workspaceFolders" => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": [{ "uri": root_uri_r, "name": root_name_r }]
+                            }),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": Value::Null
+                            }),
+                        };
+                        let _ = writer_tx_r.send(reply);
+                        continue;
+                    }
+
+                    // 2. Notification (has `method`, no `id`)
+                    if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+                        if method == "textDocument/publishDiagnostics" {
+                            if let Ok(Some((path, diags))) = LspHub::parse_publish_diagnostics_message(&msg) {
+                                let _ = event_tx.send(LiveLspInternalEvent::Diagnostics { path, diags });
+                                if let Some(cb) = &wakeup {
+                                    cb();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 3. Response to one of our requests (`id` without `method`)
+                    if let Some(resp_id) = msg.get("id").and_then(|v| v.as_u64()) {
+                        if resp_id == 1 && !init_r.swap(true, Ordering::SeqCst) {
+                            let _ = writer_tx_r.send(LspHub::build_initialized_notification());
+                            let queued = {
+                                let mut q = pending_after_r.lock();
+                                std::mem::take(&mut *q)
+                            };
+                            for qmsg in queued {
+                                let _ = writer_tx_r.send(qmsg);
+                            }
+                            let _ = event_tx.send(LiveLspInternalEvent::Nav(LspNavEvent::ServerReady {
+                                language,
+                                server_name: server_name_r.clone(),
+                            }));
+                            if let Some(cb) = &wakeup {
+                                cb();
+                            }
+                            continue;
+                        }
+
+                        let pending = { pending_rpcs_r.lock().remove(&resp_id) };
+                        if let Some(kind) = pending {
+                            let result_val = msg.get("result").unwrap_or(&Value::Null);
+                            let nav_ev = match kind {
+                                PendingRpcKind::Definition { app_req_id } => LspNavEvent::Locations {
+                                    request_id: app_req_id,
+                                    kind: LspNavRequestKind::Definition,
+                                    locations: parse_locations_result(result_val),
+                                    server_name: server_name_r.clone(),
+                                },
+                                PendingRpcKind::References { app_req_id } => LspNavEvent::Locations {
+                                    request_id: app_req_id,
+                                    kind: LspNavRequestKind::References,
+                                    locations: parse_locations_result(result_val),
+                                    server_name: server_name_r.clone(),
+                                },
+                                PendingRpcKind::Hover {
+                                    app_req_id,
+                                    path,
+                                    line_0,
+                                    col_0,
+                                } => LspNavEvent::Hover {
+                                    request_id: app_req_id,
+                                    info: parse_hover_result(&path, line_0, col_0, result_val),
+                                    server_name: server_name_r.clone(),
+                                },
+                            };
+                            let _ = event_tx.send(LiveLspInternalEvent::Nav(nav_ev));
+                            if let Some(cb) = &wakeup {
+                                cb();
+                            }
+                        }
+                    }
+                }
+                alive_r.store(false, Ordering::Release);
+                let _ = event_tx.send(LiveLspInternalEvent::ServerExited { language });
+            });
+
+        // Kick off LSP initialize handshake (id = 1)
+        let root_uri = path_to_file_url(workspace_root)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("file:///{}", workspace_root.display()));
+        let mut init_req = LspHub::build_initialize_request(1, &root_uri);
+        if let Some(opts) = build_framework_lsp_init_options(language, workspace_root) {
+            init_req["params"]["initializationOptions"] = opts;
+        }
+        let _ = writer_tx.send(init_req);
+
+        Ok(Self {
+            writer_tx,
+            initialized,
+            alive,
+            pending_after_init,
+            pending_rpcs,
+            next_rpc_id: AtomicU64::new(2),
+            opened_docs: HashMap::new(),
+            child: child_arc,
+        })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
+    }
+
+    fn send_after_init(&self, msg: Value) {
+        if self.is_initialized() {
+            let _ = self.writer_tx.send(msg);
+        } else {
+            let mut q = self.pending_after_init.lock();
+            if q.len() < 128 {
+                q.push(msg);
+            }
+        }
+    }
+
+    fn ensure_doc_open(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        if self.opened_docs.contains_key(path) {
+            return;
+        }
+        if let Ok(notif) = LspHub::build_did_open_notification(path, lang, 1, text) {
+            self.opened_docs.insert(path.to_path_buf(), 1);
+            self.send_after_init(notif);
+        }
+    }
+
+    fn notify_doc_change(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        if let Some(ver) = self.opened_docs.get_mut(path) {
+            *ver += 1;
+            if let Ok(notif) = LspHub::build_did_change_notification(path, *ver, text) {
+                self.send_after_init(notif);
+            }
+        } else {
+            self.ensure_doc_open(path, lang, text);
+        }
+    }
+
+    fn notify_doc_save(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        self.ensure_doc_open(path, lang, text);
+        if let Ok(notif) = LspHub::build_did_save_notification(path, Some(text.to_string())) {
+            self.send_after_init(notif);
+        }
+    }
+
+    fn send_definition(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let utf16_col = text
+            .lines()
+            .nth(line_0)
+            .map(|l| char_col_to_utf16(l, col_0))
+            .unwrap_or(col_0 as u32);
+        if let Ok(req) = LspHub::build_goto_definition_request(rpc_id, path, line_0 as u32, utf16_col) {
+            self.pending_rpcs
+                .lock()
+                .insert(rpc_id, PendingRpcKind::Definition { app_req_id });
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_references(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+        include_declaration: bool,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let utf16_col = text
+            .lines()
+            .nth(line_0)
+            .map(|l| char_col_to_utf16(l, col_0))
+            .unwrap_or(col_0 as u32);
+        if let Ok(req) = LspHub::build_references_request(
+            rpc_id,
+            path,
+            line_0 as u32,
+            utf16_col,
+            include_declaration,
+        ) {
+            self.pending_rpcs
+                .lock()
+                .insert(rpc_id, PendingRpcKind::References { app_req_id });
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_hover(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let utf16_col = text
+            .lines()
+            .nth(line_0)
+            .map(|l| char_col_to_utf16(l, col_0))
+            .unwrap_or(col_0 as u32);
+        if let Ok(req) = LspHub::build_hover_request(rpc_id, path, line_0 as u32, utf16_col) {
+            self.pending_rpcs.lock().insert(
+                rpc_id,
+                PendingRpcKind::Hover {
+                    app_req_id,
+                    path: path.to_path_buf(),
+                    line_0,
+                    col_0,
+                },
+            );
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for LspManagedSession {
+    fn drop(&mut self) {
+        let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.writer_tx.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "shutdown",
+            "params": Value::Null
+        }));
+        let _ = self.writer_tx.send(json!({
+            "jsonrpc": "2.0",
+            "method": "exit",
+            "params": Value::Null
+        }));
+        if let Some(mut child) = self.child.lock().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 pub struct LspHub {
@@ -77,10 +548,18 @@ pub struct LspHub {
     pub servers: Vec<LspServerStatus>,
     pub diagnostics: Vec<IdeDiagnostic>,
     pub is_checking: Arc<AtomicBool>,
+    pub live_lsp_enabled: bool,
     live_buffer_diagnostics: HashMap<PathBuf, Vec<IdeDiagnostic>>,
+    live_server_diagnostics: HashMap<PathBuf, Vec<IdeDiagnostic>>,
     compiler_diagnostics: Vec<IdeDiagnostic>,
     worker_rx: Option<mpsc::Receiver<LspWorkerEvent>>,
     wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    sessions: HashMap<LanguageId, LspManagedSession>,
+    failed_session_langs: HashSet<LanguageId>,
+    live_event_tx: mpsc::Sender<LiveLspInternalEvent>,
+    live_event_rx: mpsc::Receiver<LiveLspInternalEvent>,
+    pending_nav_events: Vec<LspNavEvent>,
+    next_nav_req_id: u64,
 }
 
 impl LspHub {
@@ -105,16 +584,202 @@ impl LspHub {
             quick_fix_suggestion: Some("Ask Agent to optimize or add unit tests".to_string()),
         }];
 
+        let (live_event_tx, live_event_rx) = mpsc::channel();
+        let live_lsp_enabled = wakeup.is_some();
         Self {
             workspace_root: workspace_root.to_path_buf(),
             servers,
             diagnostics,
             is_checking: Arc::new(AtomicBool::new(false)),
+            live_lsp_enabled,
             live_buffer_diagnostics: HashMap::new(),
+            live_server_diagnostics: HashMap::new(),
             compiler_diagnostics: Vec::new(),
             worker_rx: None,
             wakeup,
+            sessions: HashMap::new(),
+            failed_session_langs: HashSet::new(),
+            live_event_tx,
+            live_event_rx,
+            pending_nav_events: Vec::new(),
+            next_nav_req_id: 1,
         }
+    }
+
+    fn canonical_lsp_language(lang: LanguageId) -> LanguageId {
+        match lang {
+            LanguageId::JavaScript => LanguageId::TypeScript,
+            LanguageId::C => LanguageId::Cpp,
+            other => other,
+        }
+    }
+
+    fn ensure_live_session(&mut self, lang: LanguageId) -> Option<&mut LspManagedSession> {
+        if !self.live_lsp_enabled {
+            return None;
+        }
+        let key = Self::canonical_lsp_language(lang);
+        if self.sessions.get(&key).is_some_and(|s| !s.is_alive()) {
+            self.sessions.remove(&key);
+        }
+        if !self.sessions.contains_key(&key) {
+            if self.failed_session_langs.contains(&key) {
+                return None;
+            }
+            let server = self.servers.iter().find(|s| s.language == key)?;
+            let bin_path = server.resolved_path.as_ref()?.clone();
+            let bin_name = server.binary_name.clone();
+            if !supports_navigation_lsp(&bin_name) {
+                return None;
+            }
+            match LspManagedSession::spawn(
+                key,
+                &bin_path,
+                &bin_name,
+                &self.workspace_root,
+                self.live_event_tx.clone(),
+                self.wakeup.clone(),
+            ) {
+                Ok(session) => {
+                    self.sessions.insert(key, session);
+                }
+                Err(_) => {
+                    self.failed_session_langs.insert(key);
+                    return None;
+                }
+            }
+        }
+        self.sessions.get_mut(&key)
+    }
+
+    pub fn is_live_server_ready(&self, lang: LanguageId) -> bool {
+        let key = Self::canonical_lsp_language(lang);
+        self.sessions
+            .get(&key)
+            .is_some_and(|s| s.is_alive() && s.is_initialized())
+    }
+
+    pub fn server_name_for_lang(&self, lang: LanguageId) -> Option<&str> {
+        let key = Self::canonical_lsp_language(lang);
+        self.servers
+            .iter()
+            .find(|s| s.language == key && s.resolved_path.is_some() && supports_navigation_lsp(&s.binary_name))
+            .map(|s| s.binary_name.as_str())
+    }
+
+    pub fn notify_document_open(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        if let Some(session) = self.ensure_live_session(lang) {
+            session.ensure_doc_open(path, lang, text);
+        }
+    }
+
+    pub fn notify_document_change(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        let key = Self::canonical_lsp_language(lang);
+        if let Some(session) = self.sessions.get_mut(&key) {
+            if session.is_alive() {
+                session.notify_doc_change(path, lang, text);
+            }
+        }
+    }
+
+    pub fn notify_document_save(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        let key = Self::canonical_lsp_language(lang);
+        if let Some(session) = self.sessions.get_mut(&key) {
+            if session.is_alive() {
+                session.notify_doc_save(path, lang, text);
+            }
+        }
+    }
+
+    pub fn request_definition(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+    ) -> Option<u64> {
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_definition(app_req_id, path, lang, line_0, col_0, text) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn request_references(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+        include_declaration: bool,
+    ) -> Option<u64> {
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_references(app_req_id, path, lang, line_0, col_0, text, include_declaration) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn request_hover(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+    ) -> Option<u64> {
+        if !self.is_live_server_ready(lang) {
+            return None;
+        }
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_hover(app_req_id, path, lang, line_0, col_0, text) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn take_navigation_events(&mut self) -> Vec<LspNavEvent> {
+        self.drain_live_events();
+        std::mem::take(&mut self.pending_nav_events)
+    }
+
+    fn drain_live_events(&mut self) -> bool {
+        let mut any = false;
+        let mut need_diag_rebuild = false;
+        while let Ok(ev) = self.live_event_rx.try_recv() {
+            any = true;
+            match ev {
+                LiveLspInternalEvent::Nav(nav) => {
+                    self.pending_nav_events.push(nav);
+                }
+                LiveLspInternalEvent::Diagnostics { path, diags } => {
+                    if diags.is_empty() {
+                        self.live_server_diagnostics.remove(&path);
+                    } else {
+                        self.live_server_diagnostics.insert(path, diags);
+                    }
+                    need_diag_rebuild = true;
+                }
+                LiveLspInternalEvent::ServerExited { language } => {
+                    self.sessions.remove(&language);
+                }
+            }
+        }
+        if need_diag_rebuild {
+            self.rebuild_merged_diagnostics();
+        }
+        any
     }
 
     pub fn status_summary(&self, active_lang: LanguageId) -> String {
@@ -202,15 +867,16 @@ impl LspHub {
 
     /// 轮询后台 LSP 工作线程返回的服务状态与工作区诊断结果
     pub fn poll_updates(&mut self) -> bool {
+        let mut changed = self.drain_live_events();
         let Some(rx) = &self.worker_rx else {
-            return false;
+            return changed;
         };
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
         }
         if events.is_empty() {
-            return false;
+            return changed;
         }
         let mut need_rebuild = false;
         for ev in events {
@@ -227,13 +893,26 @@ impl LspHub {
         if need_rebuild {
             self.rebuild_merged_diagnostics();
         }
-        true
+        changed = true;
+        changed
     }
 
     fn rebuild_merged_diagnostics(&mut self) {
         let mut merged = Vec::new();
         for diags in self.live_buffer_diagnostics.values() {
             merged.extend(diags.iter().cloned());
+        }
+        for diags in self.live_server_diagnostics.values() {
+            for d in diags {
+                let duplicate = merged.iter().any(|existing: &IdeDiagnostic| {
+                    paths_match(&existing.file_path, &d.file_path)
+                        && existing.line == d.line
+                        && existing.message == d.message
+                });
+                if !duplicate {
+                    merged.push(d.clone());
+                }
+            }
         }
         for d in &self.compiler_diagnostics {
             let duplicate = merged.iter().any(|existing: &IdeDiagnostic| {
@@ -295,6 +974,8 @@ impl LspHub {
         params_val["capabilities"]["textDocument"] = json!({
             "completion": { "completionItem": { "snippetSupport": true } },
             "hover": { "contentFormat": ["markdown", "plaintext"] },
+            "definition": { "linkSupport": true },
+            "references": { "dynamicRegistration": false },
             "inlayHint": { "dynamicRegistration": false },
             "codeAction": { "codeActionLiteralSupport": true },
             "publishDiagnostics": { "relatedInformation": true }
@@ -372,6 +1053,19 @@ impl LspHub {
         }))
     }
 
+    /// 构造标准 LSP `textDocument/didClose` 通知包
+    pub fn build_did_close_notification(path: &Path) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        let params = DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri },
+        };
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": serde_json::to_value(params)?
+        }))
+    }
+
     /// 构造标准 LSP `textDocument/definition` 跳转定义请求包
     pub fn build_goto_definition_request(
         request_id: u64,
@@ -392,6 +1086,34 @@ impl LspHub {
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "textDocument/definition",
+            "params": serde_json::to_value(params)?
+        }))
+    }
+
+    /// 构造标准 LSP `textDocument/references` 查找引用请求包
+    pub fn build_references_request(
+        request_id: u64,
+        path: &Path,
+        line_0: u32,
+        col_0: u32,
+        include_declaration: bool,
+    ) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        let params = ReferenceParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: lsp_types::Position::new(line_0, col_0),
+            },
+            context: ReferenceContext {
+                include_declaration,
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/references",
             "params": serde_json::to_value(params)?
         }))
     }
@@ -1239,6 +1961,235 @@ pub fn decode_lsp_frame<R: BufRead + Read>(reader: &mut R) -> Result<Value> {
     Ok(serde_json::from_slice(&body)?)
 }
 
+pub fn char_col_to_utf16(line: &str, col_0: usize) -> u32 {
+    line.chars()
+        .take(col_0)
+        .map(|c| c.len_utf16() as u32)
+        .sum()
+}
+
+pub fn utf16_col_to_char(line: &str, utf16_col: usize) -> usize {
+    let mut u16_acc = 0usize;
+    let mut char_idx = 0usize;
+    for ch in line.chars() {
+        if u16_acc >= utf16_col {
+            break;
+        }
+        u16_acc += ch.len_utf16();
+        char_idx += 1;
+    }
+    char_idx
+}
+
+pub fn supports_navigation_lsp(binary_name: &str) -> bool {
+    let lower = binary_name.to_ascii_lowercase();
+    !lower.starts_with("ruff")
+}
+
+pub fn lsp_server_args(binary_name: &str) -> &'static [&'static str] {
+    let lower = binary_name.to_ascii_lowercase();
+    if lower.starts_with("vtsls")
+        || lower.starts_with("typescript-language-server")
+        || lower.starts_with("pyright-langserver")
+        || lower.starts_with("vue-language-server")
+        || lower.starts_with("svelteserver")
+        || lower.starts_with("astro-ls")
+    {
+        &["--stdio"]
+    } else if lower.starts_with("dart") {
+        &["language-server", "--protocol=lsp"]
+    } else if lower.starts_with("omnisharp") {
+        &["-lsp"]
+    } else {
+        &[]
+    }
+}
+
+fn find_typescript_tsdk(workspace_root: &Path) -> Option<String> {
+    let local_tsdk = workspace_root
+        .join("node_modules")
+        .join("typescript")
+        .join("lib");
+    if local_tsdk.is_dir() {
+        return Some(local_tsdk.to_string_lossy().to_string());
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let global_tsdk = PathBuf::from(appdata)
+            .join("npm")
+            .join("node_modules")
+            .join("typescript")
+            .join("lib");
+        if global_tsdk.is_dir() {
+            return Some(global_tsdk.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn build_framework_lsp_init_options(language: LanguageId, workspace_root: &Path) -> Option<Value> {
+    match language {
+        LanguageId::Vue => {
+            let mut opts = json!({
+                "vue": { "hybridMode": false }
+            });
+            if let Some(tsdk) = find_typescript_tsdk(workspace_root) {
+                opts["typescript"] = json!({ "tsdk": tsdk });
+            }
+            Some(opts)
+        }
+        LanguageId::Astro => {
+            let tsdk = find_typescript_tsdk(workspace_root)?;
+            Some(json!({ "typescript": { "tsdk": tsdk } }))
+        }
+        _ => None,
+    }
+}
+
+fn parse_single_lsp_location(obj: &Value) -> Option<LspLocation> {
+    // LocationLink: { targetUri, targetSelectionRange, targetRange }
+    if let Some(target_uri) = obj.get("targetUri").and_then(|v| v.as_str()) {
+        let uri = Uri::from_str(target_uri).ok()?;
+        let path = file_url_to_path(&uri)?;
+        let range = obj
+            .get("targetSelectionRange")
+            .or_else(|| obj.get("targetRange"))?;
+        let start = range.get("start")?;
+        let end = range.get("end").unwrap_or(start);
+        return Some(LspLocation {
+            path,
+            line_0: start.get("line")?.as_u64()? as usize,
+            col_0: start.get("character")?.as_u64()? as usize,
+            end_line_0: end.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            end_col_0: end.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        });
+    }
+    // Location: { uri, range }
+    let uri_str = obj.get("uri").and_then(|v| v.as_str())?;
+    let uri = Uri::from_str(uri_str).ok()?;
+    let path = file_url_to_path(&uri)?;
+    let range = obj.get("range")?;
+    let start = range.get("start")?;
+    let end = range.get("end").unwrap_or(start);
+    Some(LspLocation {
+        path,
+        line_0: start.get("line")?.as_u64()? as usize,
+        col_0: start.get("character")?.as_u64()? as usize,
+        end_line_0: end.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        end_col_0: end.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+    })
+}
+
+/// 解析 LSP `textDocument/definition` / `textDocument/references` 响应（兼容 Location、Location[] 与 LocationLink[]）
+pub fn parse_locations_result(result: &Value) -> Vec<LspLocation> {
+    let mut out = Vec::new();
+    let mut push_unique = |loc: LspLocation| {
+        if !out.iter().any(|existing: &LspLocation| {
+            paths_match(&existing.path, &loc.path)
+                && existing.line_0 == loc.line_0
+                && existing.col_0 == loc.col_0
+        }) {
+            out.push(loc);
+        }
+    };
+    if let Some(arr) = result.as_array() {
+        for item in arr {
+            if let Some(loc) = parse_single_lsp_location(item) {
+                push_unique(loc);
+            }
+        }
+    } else if result.is_object() {
+        if let Some(loc) = parse_single_lsp_location(result) {
+            push_unique(loc);
+        }
+    }
+    out
+}
+
+/// 解析 LSP `textDocument/hover` 响应并提炼为适合编辑器悬浮提示的简洁签名摘要
+pub fn parse_hover_result(
+    path: &Path,
+    line_0: usize,
+    col_0: usize,
+    result: &Value,
+) -> Option<LspHoverInfo> {
+    let contents = result.get("contents")?;
+    let raw = extract_hover_contents_text(contents)?;
+    let summary = summarize_hover_markdown(&raw);
+    if summary.is_empty() {
+        return None;
+    }
+    Some(LspHoverInfo {
+        path: path.to_path_buf(),
+        line_0,
+        col_0,
+        summary,
+    })
+}
+
+fn extract_hover_contents_text(contents: &Value) -> Option<String> {
+    if let Some(s) = contents.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(obj) = contents.as_object() {
+        if let Some(val) = obj.get("value").and_then(|v| v.as_str()) {
+            return Some(val.to_string());
+        }
+    }
+    if let Some(arr) = contents.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(t) = extract_hover_contents_text(item) {
+                if !t.trim().is_empty() {
+                    parts.push(t);
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn summarize_hover_markdown(raw: &str) -> String {
+    // Prefer the first non-empty code line inside a fenced code block (typical LSP type signature),
+    // otherwise fall back to the first non-empty meaningful line.
+    let mut in_fence = false;
+    let mut code_lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_fence && !code_lines.is_empty() {
+                break;
+            }
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence && !trimmed.is_empty() {
+            code_lines.push(trimmed);
+            if code_lines.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let chosen = if !code_lines.is_empty() {
+        code_lines.join(" ")
+    } else {
+        raw.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && *l != "---")
+            .unwrap_or("")
+            .to_string()
+    };
+    let clean = chosen.replace('\t', " ");
+    let mut out: String = clean.chars().take(160).collect();
+    if clean.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
+
 pub fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
     let bin_path = Path::new(binary);
     if bin_path.is_absolute() && bin_path.is_file() {
@@ -1371,5 +2322,69 @@ mod tests {
         .unwrap();
         assert_eq!(javac_diag.line, 8);
         assert_eq!(javac_diag.severity, DiagnosticSeverityLevel::Warning);
+    }
+
+    #[test]
+    fn test_parse_lsp_locations_and_hover_and_utf16() {
+        // LocationLink[]
+        let links = json!([
+            {
+                "targetUri": "file:///D:/work/rust-ai-ide/crates/ide-app/src/main.rs",
+                "targetRange": {
+                    "start": { "line": 10, "character": 0 },
+                    "end": { "line": 20, "character": 1 }
+                },
+                "targetSelectionRange": {
+                    "start": { "line": 10, "character": 7 },
+                    "end": { "line": 10, "character": 18 }
+                }
+            },
+            {
+                "targetUri": "file:///D:/work/rust-ai-ide/crates/ide-app/src/main.rs",
+                "targetSelectionRange": {
+                    "start": { "line": 10, "character": 7 },
+                    "end": { "line": 10, "character": 18 }
+                }
+            }
+        ]);
+        let locs = parse_locations_result(&links);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].line_0, 10);
+        assert_eq!(locs[0].col_0, 7);
+
+        // Single Location
+        let single = json!({
+            "uri": "file:///D:/work/rust-ai-ide/crates/ide-lsp/src/lib.rs",
+            "range": {
+                "start": { "line": 42, "character": 4 },
+                "end": { "line": 42, "character": 10 }
+            }
+        });
+        let locs2 = parse_locations_result(&single);
+        assert_eq!(locs2.len(), 1);
+        assert_eq!(locs2[0].line_0, 42);
+        assert_eq!(locs2[0].col_0, 4);
+
+        // Hover Markdown
+        let hover = json!({
+            "contents": {
+                "kind": "markdown",
+                "value": "```rust\npub fn compute(x: i32) -> i32\n```\nComputes a value."
+            }
+        });
+        let info = parse_hover_result(Path::new("src/lib.rs"), 5, 8, &hover).unwrap();
+        assert_eq!(info.summary, "pub fn compute(x: i32) -> i32");
+
+        // References request builder
+        let req = LspHub::build_references_request(9, Path::new("D:/work/demo/src/lib.rs"), 3, 5, false).unwrap();
+        assert_eq!(req["method"], "textDocument/references");
+        assert_eq!(req["params"]["context"]["includeDeclaration"], false);
+
+        // UTF-16 conversion with surrogate pair (emoji)
+        let line = "let s = \"🚀\"; foo();";
+        let foo_char_col = line.chars().position(|c| c == 'f').unwrap();
+        let u16_col = char_col_to_utf16(line, foo_char_col);
+        assert_eq!(u16_col as usize, foo_char_col + 1);
+        assert_eq!(utf16_col_to_char(line, u16_col as usize), foo_char_col);
     }
 }

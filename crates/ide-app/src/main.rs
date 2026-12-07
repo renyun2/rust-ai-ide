@@ -3906,6 +3906,15 @@ fn dispatch_keyboard_pressed(
                             } else if app_state.focus == FocusTarget::Editor {
                                 if shift {
                                     app_state.active_buffer_mut().unindent_selection_or_line();
+                                } else if !app_state.active_buffer().has_selection()
+                                    && (app_state.use_tab_char || app_state.tab_size != 4)
+                                {
+                                    let indent_str = if app_state.use_tab_char {
+                                        "\t".to_string()
+                                    } else {
+                                        " ".repeat(app_state.tab_size.clamp(2, 8) as usize)
+                                    };
+                                    app_state.active_buffer_mut().insert_str_at_cursor(&indent_str);
                                 } else {
                                     app_state.active_buffer_mut().indent_selection_or_line();
                                 }
@@ -3924,7 +3933,8 @@ fn dispatch_keyboard_pressed(
                                 || app_state.run_config_popup_open
                                 || app_state.mobile_popup_open
                                 || app_state.project_popup_open
-                                || app_state.more_menu_popup_open;
+                                || app_state.more_menu_popup_open
+                                || app_state.symbol_nav_popup.is_some();
                             app_state.active_menu_category = None;
                             app_state.git_branch_popup_open = false;
                             app_state.agent_provider_popup_open = false;
@@ -3935,6 +3945,7 @@ fn dispatch_keyboard_pressed(
                             app_state.mobile_popup_open = false;
                             app_state.project_popup_open = false;
                             app_state.more_menu_popup_open = false;
+                            app_state.close_symbol_nav_popup();
                             if had_menu || had_popup {
                                 // 首次 Esc 优先关闭上下文菜单或弹出下拉框
                             } else if app_state.focus == FocusTarget::ImagePreviewModal {
@@ -4242,16 +4253,24 @@ fn dispatch_keyboard_pressed(
                             | FocusTarget::GitRollbackModal
                             | FocusTarget::GitRemotesModal => {}
                             FocusTarget::Editor => {
-                                if alt {
+                                if app_state.symbol_nav_popup.is_some() {
+                                    let _ = app_state.confirm_symbol_nav_popup_selection();
+                                } else if alt {
                                     app_state.execute_ide_action(IdeAction::ShowIntentionActions);
                                 } else {
-                                    app_state.active_buffer_mut().insert_newline_with_auto_indent();
+                                    if app_state.auto_indent_on_enter {
+                                        app_state.active_buffer_mut().insert_newline_with_auto_indent();
+                                    } else {
+                                        app_state.active_buffer_mut().insert_char_at_cursor('\n');
+                                    }
                                     app_state.ensure_editor_cursor_visible();
                                 }
                             }
                         },
                         Key::ArrowLeft => {
-                            if app_state.focus == FocusTarget::TerminalInput {
+                            if ctrl && alt && !shift && !block_global_shortcuts {
+                                let _ = app_state.navigate_back();
+                            } else if app_state.focus == FocusTarget::TerminalInput {
                                 let seq: &[u8] = if ctrl { b"\x1b[1;5D" } else { b"\x1b[D" };
                                 app_state.terminal.active_pty_mut().send_raw_bytes(seq);
                             } else {
@@ -4274,7 +4293,9 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::ArrowRight => {
-                            if app_state.focus == FocusTarget::TerminalInput {
+                            if ctrl && alt && !shift && !block_global_shortcuts {
+                                let _ = app_state.navigate_forward();
+                            } else if app_state.focus == FocusTarget::TerminalInput {
                                 let seq: &[u8] = if ctrl { b"\x1b[1;5C" } else { b"\x1b[C" };
                                 app_state.terminal.active_pty_mut().send_raw_bytes(seq);
                             } else {
@@ -4359,7 +4380,9 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::ArrowUp => {
-                            if app_state.agent_model_popup_open {
+                            if app_state.symbol_nav_popup.is_some() {
+                                app_state.symbol_nav_popup_move(-1);
+                            } else if app_state.agent_model_popup_open {
                                 app_state.move_agent_model_selection(-1);
                             } else if ctrl && alt && !shift && keymap == KeymapScheme::Eclipse && app_state.focus == FocusTarget::Editor {
                                 app_state.execute_ide_action(IdeAction::DuplicateLine);
@@ -4377,7 +4400,9 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::ArrowDown => {
-                            if app_state.agent_model_popup_open {
+                            if app_state.symbol_nav_popup.is_some() {
+                                app_state.symbol_nav_popup_move(1);
+                            } else if app_state.agent_model_popup_open {
                                 app_state.move_agent_model_selection(1);
                             } else if ctrl && alt && !shift && keymap == KeymapScheme::Eclipse && app_state.focus == FocusTarget::Editor {
                                 app_state.execute_ide_action(IdeAction::DuplicateLine);

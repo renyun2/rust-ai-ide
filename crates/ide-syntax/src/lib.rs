@@ -1,6 +1,17 @@
 use ide_core::{IdeaTheme, LanguageId};
 use serde::{Deserialize, Serialize};
 
+pub mod nav;
+pub use nav::{
+    analyze_symbol_usage_context, analyze_symbol_usage_context_with_state,
+    component_name_from_path, extract_es_imports, extract_file_definitions,
+    extract_file_definitions_with_path, extract_import_hints, find_enclosing_local_definition,
+    find_symbol_references_in_source, highlight_code_snippet_for_lang, highlight_line_in_source,
+    import_specifier_at_line_col, kebab_to_pascal, navigable_symbol_at_line_col, pascal_to_kebab,
+    score_definition_for_context, EsImportBinding, SymbolAccessKind, SymbolDefKind,
+    SymbolDefinition, SymbolReferenceHit, SymbolUsageContext,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TokenKind {
     Plain,
@@ -30,7 +41,7 @@ impl TokenKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HighlightSpan {
     pub text: String,
     pub kind: TokenKind,
@@ -1839,6 +1850,9 @@ fn is_framework_directive_attr(attr: &str) -> bool {
     attr.starts_with('@')
         || attr.starts_with(':')
         || attr.starts_with('#')
+        || attr.starts_with('*')
+        || (attr.starts_with('(') && attr.ends_with(')'))
+        || (attr.starts_with('[') && attr.ends_with(']'))
         || attr.starts_with("v-")
         || attr.starts_with("on:")
         || attr.starts_with("bind:")
@@ -2068,6 +2082,7 @@ fn consume_markup_tag_body(
                     LanguageId::Vue
                         | LanguageId::Svelte
                         | LanguageId::Astro
+                        | LanguageId::Html
                         | LanguageId::TypeScript
                         | LanguageId::JavaScript
                 );
@@ -2078,11 +2093,16 @@ fn consume_markup_tag_body(
             }
             continue;
         }
-        if chars[i].is_ascii_alphabetic() || matches!(chars[i], '@' | ':' | '#' | '_' | '$') {
+        if chars[i].is_ascii_alphabetic()
+            || matches!(chars[i], '@' | ':' | '#' | '_' | '$' | '*' | '(' | '[')
+        {
             let a_start = i;
             while i < chars.len()
                 && (chars[i].is_ascii_alphanumeric()
-                    || matches!(chars[i], '-' | '_' | ':' | '@' | '#' | '.' | '[' | ']'))
+                    || matches!(
+                        chars[i],
+                        '-' | '_' | ':' | '@' | '#' | '.' | '[' | ']' | '(' | ')' | '*'
+                    ))
             {
                 i += 1;
             }

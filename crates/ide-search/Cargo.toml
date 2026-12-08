@@ -11,4 +11,6 @@ ignore.workspace = true
 grep-searcher.workspace = true
 grep-regex.workspace = true
 grep-matcher.workspace = true
+globset.workspace = true
+regex.workspace = true
 serde.workspace = true

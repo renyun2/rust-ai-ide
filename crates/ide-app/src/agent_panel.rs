@@ -1274,35 +1274,49 @@ impl IdeApplicationState {
     pub(crate) fn render_right_agent_hub(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let panel_surface = if t.kind == ThemeKind::IslandsLight {
+        let is_islands = t.is_islands();
+        // 对齐官方 IntelliJ IDEA Islands Dark AI 聊天岛：主体使用深曜黑 #191A1C，内部卡片与输入框使用 #1E1F22
+        let panel_surface = if is_islands {
             t.panel_bg
         } else {
             blend_rgb(t.editor_bg, t.panel_bg, 0.25)
         };
-        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
-        canvas.stroke_rounded_rect(rect, island_r, t.border_color, panel_surface);
+        let island_r = t.island_radius();
+        canvas.stroke_rounded_rect(rect, island_r, t.island_border(), panel_surface);
         self.arm_pane_header_drag(canvas, rect, DockPane::Agent);
         self.agent_chat_line_rects.clear();
         self.agent_session_tab_strip = Rect::new(0, 0, 0, 0);
 
-        // 顶部简洁头部底带
-        let top_hdr = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, 32);
-        canvas.fill_rounded_rect(
-            top_hdr,
-            island_r - 1,
-            blend_rgb(panel_surface, t.panel_bg, 0.55),
-        );
+        // 顶部简洁头部底带（Islands 模式下与岛屿背景无缝融为一体）
+        if !is_islands {
+            let top_hdr = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, 32);
+            canvas.fill_rounded_rect(
+                top_hdr,
+                island_r - 1,
+                blend_rgb(panel_surface, t.panel_bg, 0.55),
+            );
+        }
 
         let is_chat = self.right_panel_tab == RightPanelTab::Chat;
         let chg_cnt = self.git_engine.changed_files.len();
 
         // 分段 Tab：[✦ AI 助手] [± 更改 (N)]
         let seg_bg = Rect::new(rect.x + 22, rect.y + 4, 192, 24);
-        canvas.fill_rounded_rect(seg_bg, 6, blend_rgb(t.window_bg, panel_surface, 0.45));
+        let seg_track_bg = if is_islands {
+            t.inner_card_bg()
+        } else {
+            blend_rgb(t.window_bg, panel_surface, 0.45)
+        };
+        let seg_active_bg = if is_islands {
+            t.tab_active_bg
+        } else {
+            blend_rgb(t.panel_bg, t.editor_bg, 0.35)
+        };
+        canvas.fill_rounded_rect(seg_bg, 6, seg_track_bg);
 
         let tab1 = Rect::new(seg_bg.x + 2, seg_bg.y + 2, 84, 20);
         if is_chat {
-            canvas.fill_rounded_rect(tab1, 5, blend_rgb(t.panel_bg, t.editor_bg, 0.35));
+            canvas.fill_rounded_rect(tab1, 5, seg_active_bg);
         }
         canvas.draw_ai_sparkle_icon(
             tab1.x + 6,
@@ -1330,7 +1344,7 @@ impl IdeApplicationState {
 
         let tab2 = Rect::new(seg_bg.x + 88, seg_bg.y + 2, 102, 20);
         if !is_chat {
-            canvas.fill_rounded_rect(tab2, 5, blend_rgb(t.panel_bg, t.editor_bg, 0.35));
+            canvas.fill_rounded_rect(tab2, 5, seg_active_bg);
         }
         canvas.draw_changes_diff_icon(
             tab2.x + 6,
@@ -1412,10 +1426,12 @@ impl IdeApplicationState {
         self.hit_regions
             .push((sync_btn, HitAction::RefreshLocalCliAgents));
 
-        canvas.fill_rect(
-            Rect::new(rect.x + 1, rect.y + 33, rect.w - 2, 1),
-            blend_rgb(t.border_color, panel_surface, 0.55),
-        );
+        if !is_islands {
+            canvas.fill_rect(
+                Rect::new(rect.x + 1, rect.y + 33, rect.w - 2, 1),
+                blend_rgb(t.border_color, panel_surface, 0.55),
+            );
+        }
 
         match self.right_panel_tab {
             RightPanelTab::Changes => {
@@ -1492,7 +1508,8 @@ impl IdeApplicationState {
                 ide_git::GitFileStatusKind::Added | ide_git::GitFileStatusKind::Untracked => {
                     t.run_green
                 }
-                ide_git::GitFileStatusKind::Deleted => t.breakpoint_red,
+                ide_git::GitFileStatusKind::Deleted
+                | ide_git::GitFileStatusKind::Conflicted => t.breakpoint_red,
                 ide_git::GitFileStatusKind::Modified => t.syn_function,
             };
             canvas.draw_text_ellipsis(
@@ -1524,14 +1541,14 @@ impl IdeApplicationState {
             self.agent_scroll,
             visible_rows,
             total,
-            t.border_color,
+            t.scrollbar_thumb(),
         );
     }
 
     fn render_right_chat_tab(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let panel_surface = if t.kind == ThemeKind::IslandsLight {
+        let panel_surface = if t.is_islands() {
             t.panel_bg
         } else {
             blend_rgb(t.editor_bg, t.panel_bg, 0.25)
@@ -2047,9 +2064,9 @@ impl IdeApplicationState {
 
         canvas.stroke_rounded_rect(
             card,
-            10,
-            blend_rgb(t.border_color, t.panel_bg, 0.45),
-            blend_rgb(t.editor_bg, t.panel_bg, 0.42),
+            12,
+            t.border_color,
+            t.inner_card_bg(),
         );
 
         let emblem = Rect::new(card.x + card.w / 2 - 16, card.y + 16, 32, 32);
@@ -2596,19 +2613,15 @@ impl IdeApplicationState {
         let user_bubble_bg = if t.kind == ThemeKind::IslandsLight {
             blend_rgb(t.panel_bg, t.accent_blue, 0.08)
         } else {
-            blend_rgb(t.panel_bg, t.text_primary, 0.06)
+            t.inner_card_bg()
         };
-        let user_bubble_border = blend_rgb(t.border_color, t.panel_bg, 0.40);
+        let user_bubble_border = t.border_color;
         let prose_fg = if t.kind == ThemeKind::IslandsLight {
             t.text_primary
         } else {
             blend_rgb(t.text_primary, 0xFFFFFF, 0.15)
         };
-        let code_block_bg = if t.kind == ThemeKind::IslandsLight {
-            t.editor_bg
-        } else {
-            blend_rgb(t.window_bg, t.editor_bg, 0.55)
-        };
+        let code_block_bg = t.inner_card_bg();
 
         let mut cy = chat_area.y + 4;
         let chat_bottom = chat_area.y + chat_area.h;
@@ -3959,18 +3972,14 @@ impl IdeApplicationState {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
         let is_focused = self.focus == FocusTarget::AgentChatInput;
-        let composer_bg = if t.kind == ThemeKind::IslandsLight {
-            t.editor_bg
-        } else {
-            blend_rgb(t.editor_bg, t.panel_bg, 0.14)
-        };
+        let composer_bg = t.inner_card_bg();
         let composer_border = if self.editing_sent_msg_idx.is_some() || is_focused {
-            blend_rgb(t.border_color, t.accent_blue, 0.65)
+            blend_rgb(t.border_color, t.accent_blue, 0.72)
         } else {
-            blend_rgb(t.border_color, t.panel_bg, 0.35)
+            t.border_color
         };
         let hover_pill_bg = blend_rgb(composer_bg, t.text_primary, 0.08);
-        canvas.stroke_rounded_rect(composer_rect, 10, composer_border, composer_bg);
+        canvas.stroke_rounded_rect(composer_rect, 11, composer_border, composer_bg);
 
         if let Some(edit_idx) = self.editing_sent_msg_idx {
             let banner = Rect::new(
@@ -4907,7 +4916,7 @@ impl IdeApplicationState {
         let px = rect.x;
         let py = rect.y;
         let pw = rect.w;
-        let panel_surface = if t.kind == ThemeKind::IslandsLight {
+        let panel_surface = if t.is_islands() {
             t.panel_bg
         } else {
             blend_rgb(t.editor_bg, t.panel_bg, 0.25)
@@ -4926,8 +4935,8 @@ impl IdeApplicationState {
         let body_h = list_h;
         self.agent_sessions_list_rect = rect;
 
-        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
-        canvas.stroke_rounded_rect(rect, island_r, t.border_color, panel_surface);
+        let island_r = t.island_radius();
+        canvas.stroke_rounded_rect(rect, island_r, t.island_border(), panel_surface);
         let title = if zh {
             format!("历史会话 · {total_sessions}")
         } else {

@@ -281,6 +281,38 @@ pub fn highlight_line_in_source(
     trim_highlight_spans(spans)
 }
 
+/// 单遍扫描源码并批量高亮多行目标行号（避免多引用文件 O(N*L) 重复扫描）
+pub fn highlight_lines_in_source(
+    source: &str,
+    lang: LanguageId,
+    target_lines: &[usize],
+) -> std::collections::HashMap<usize, (String, Vec<HighlightSpan>)> {
+    let mut out = std::collections::HashMap::new();
+    if target_lines.is_empty() {
+        return out;
+    }
+    let mut sorted: Vec<usize> = target_lines.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let max_line = *sorted.last().unwrap_or(&0);
+    let mut next_pos = 0usize;
+    let mut state = HighlightState::default();
+
+    for (idx, line) in source.lines().enumerate() {
+        if idx > max_line || next_pos >= sorted.len() {
+            break;
+        }
+        if idx == sorted[next_pos] {
+            let spans = highlight_line_with_state(line, lang, &mut state);
+            out.insert(idx, (line.to_string(), trim_highlight_spans(spans)));
+            next_pos += 1;
+        } else {
+            advance_highlight_state(line, lang, &mut state);
+        }
+    }
+    out
+}
+
 /// 当仅持有单行预览文本（无整文件上下文）时，智能推断有效语法高亮语言（例如 Vue/Svelte/Astro 的 `<script>` 行自动以 TypeScript 高亮）
 pub fn highlight_code_snippet_for_lang(snippet: &str, lang: LanguageId) -> Vec<HighlightSpan> {
     let trimmed = snippet.trim();
@@ -960,27 +992,36 @@ fn extract_ident_before(chars: &[char], mut idx: usize) -> Option<String> {
 }
 
 fn count_code_braces(line: &str, lang: LanguageId) -> (i32, i32) {
-    let chars: Vec<char> = line.chars().collect();
+    let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut opens = 0i32;
     let mut closes = 0i32;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' && lang != LanguageId::Python {
+    let allow_backtick = matches!(
+        lang,
+        LanguageId::TypeScript
+            | LanguageId::JavaScript
+            | LanguageId::Vue
+            | LanguageId::Svelte
+            | LanguageId::Astro
+            | LanguageId::Go
+    );
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' && lang != LanguageId::Python {
             break;
         }
-        if c == '#' && lang == LanguageId::Python {
+        if b == b'#' && lang == LanguageId::Python {
             break;
         }
-        if c == '"' || (c == '`' && matches!(lang, LanguageId::TypeScript | LanguageId::JavaScript | LanguageId::Go)) {
-            let q = c;
+        if b == b'"' || (b == b'`' && allow_backtick) {
+            let q = b;
             i += 1;
-            while i < chars.len() {
-                if q != '`' && chars[i] == '\\' {
+            while i < bytes.len() {
+                if q != b'`' && bytes[i] == b'\\' {
                     i += 2;
                     continue;
                 }
-                if chars[i] == q {
+                if bytes[i] == q {
                     break;
                 }
                 i += 1;
@@ -988,14 +1029,14 @@ fn count_code_braces(line: &str, lang: LanguageId) -> (i32, i32) {
             i += 1;
             continue;
         }
-        if c == '\'' && lang != LanguageId::Rust {
+        if b == b'\'' && lang != LanguageId::Rust {
             i += 1;
-            while i < chars.len() {
-                if chars[i] == '\\' {
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
                     i += 2;
                     continue;
                 }
-                if chars[i] == '\'' {
+                if bytes[i] == b'\'' {
                     break;
                 }
                 i += 1;
@@ -1003,9 +1044,9 @@ fn count_code_braces(line: &str, lang: LanguageId) -> (i32, i32) {
             i += 1;
             continue;
         }
-        if c == '{' {
+        if b == b'{' {
             opens += 1;
-        } else if c == '}' {
+        } else if b == b'}' {
             closes += 1;
         }
         i += 1;
@@ -1213,20 +1254,30 @@ fn parse_class_or_interface_name(trimmed: &str, lang: LanguageId) -> Option<Stri
 }
 
 fn find_ident_col(raw_line: &str, ident: &str) -> usize {
-    let chars: Vec<char> = raw_line.chars().collect();
-    let target: Vec<char> = ident.chars().collect();
-    if target.is_empty() || target.len() > chars.len() {
+    if ident.is_empty() || ident.len() > raw_line.len() {
         return 0;
     }
-    for i in 0..=chars.len() - target.len() {
-        if chars[i..i + target.len()] == target[..] {
-            let left_ok = i == 0 || !is_ident_char(chars[i - 1]);
-            let right_ok =
-                i + target.len() == chars.len() || !is_ident_char(chars[i + target.len()]);
-            if left_ok && right_ok {
-                return i;
-            }
+    let mut search_from = 0usize;
+    while let Some(rel) = raw_line[search_from..].find(ident) {
+        let start = search_from + rel;
+        let end = start + ident.len();
+        let left_ok = raw_line[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let right_ok = raw_line[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        if left_ok && right_ok {
+            return raw_line[..start].chars().count();
         }
+        let step = raw_line[start..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        search_from = start + step;
     }
     raw_line
         .find(ident)
@@ -1253,8 +1304,9 @@ enum ContainerKind {
 
 fn make_sig_preview(trimmed: &str) -> String {
     let clean = trimmed.trim_end_matches('{').trim();
-    let mut out: String = clean.chars().take(120).collect();
-    if clean.chars().count() > 120 {
+    let mut chars = clean.chars();
+    let mut out: String = chars.by_ref().take(100).collect();
+    if chars.next().is_some() {
         out.push('…');
     }
     out
@@ -1305,6 +1357,12 @@ pub fn extract_file_definitions_with_path(
     }
 
     for (line_idx, raw_line) in source.lines().enumerate() {
+        if defs.len() >= MAX_DEFS_PER_FILE {
+            break;
+        }
+        if raw_line.len() > 4096 {
+            continue;
+        }
         let trimmed = raw_line.trim();
         let (opens, closes) = count_code_braces(raw_line, lang);
 
@@ -1403,6 +1461,8 @@ pub fn extract_file_definitions_with_path(
     defs
 }
 
+const MAX_DEFS_PER_FILE: usize = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JsSectionBlock {
     ClassOrInterface,
@@ -1410,6 +1470,7 @@ enum JsSectionBlock {
     VueDataReturn,
     VueMethods,
     VueComputed,
+    VueSetup,
 }
 
 fn push_unique_def(
@@ -1421,9 +1482,14 @@ fn push_unique_def(
     col_0: usize,
     signature: String,
 ) {
-    if name.is_empty()
+    if defs.len() >= MAX_DEFS_PER_FILE
+        || name.is_empty()
         || !name.chars().next().is_some_and(is_ident_start)
-        || defs.iter().any(|d| d.line_0 == line_0 && d.name == name)
+        || defs
+            .iter()
+            .rev()
+            .take_while(|d| d.line_0 == line_0)
+            .any(|d| d.name == name)
     {
         return;
     }
@@ -1481,6 +1547,7 @@ fn extract_js_ts_sfc_definitions(
 ) {
     let mut hl_state = HighlightState::default();
     let is_sfc = lang.is_sfc_or_html();
+    let mut in_js_block_comment = false;
     let mut first_script_line: Option<usize> = None;
     let mut brace_depth = 0i32;
     let mut blocks: Vec<(JsSectionBlock, Option<String>, i32)> = Vec::new();
@@ -1491,10 +1558,16 @@ fn extract_js_ts_sfc_definitions(
     let mut in_define_props_obj_depth: Option<i32> = None;
 
     for (line_idx, raw_line) in source.lines().enumerate() {
-        let section_before = hl_state.section;
-        advance_highlight_state(raw_line, lang, &mut hl_state);
+        if defs.len() >= MAX_DEFS_PER_FILE {
+            break;
+        }
+        if raw_line.len() > 4096 {
+            continue;
+        }
 
         if is_sfc {
+            let section_before = hl_state.section;
+            advance_highlight_state(raw_line, lang, &mut hl_state);
             let in_script_now = matches!(
                 section_before,
                 MarkupSection::ScriptTs | MarkupSection::ScriptJs | MarkupSection::AstroFrontmatter
@@ -1529,6 +1602,20 @@ fn extract_js_ts_sfc_definitions(
         }
 
         let trimmed = raw_line.trim();
+        if !is_sfc {
+            if in_js_block_comment {
+                if trimmed.contains("*/") {
+                    in_js_block_comment = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("/*") {
+                if !trimmed.contains("*/") {
+                    in_js_block_comment = true;
+                }
+                continue;
+            }
+        }
         if trimmed.is_empty()
             || trimmed.starts_with("//")
             || trimmed.starts_with("/*")
@@ -1783,14 +1870,26 @@ fn extract_js_ts_sfc_definitions(
                 );
                 handled_decl = true;
             }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("export const ")
-            .or_else(|| trimmed.strip_prefix("export let "))
-            .or_else(|| trimmed.strip_prefix("export var "))
-            .or_else(|| trimmed.strip_prefix("const "))
-            .or_else(|| trimmed.strip_prefix("let "))
-            .or_else(|| trimmed.strip_prefix("var "))
+        } else if (brace_depth == 0
+            || trimmed.starts_with("export ")
+            || active_block
+                .as_ref()
+                .is_some_and(|(bk, _, bd)| *bk == JsSectionBlock::VueSetup && brace_depth == *bd))
+            && (trimmed.starts_with("export const ")
+                || trimmed.starts_with("export let ")
+                || trimmed.starts_with("export var ")
+                || trimmed.starts_with("const ")
+                || trimmed.starts_with("let ")
+                || trimmed.starts_with("var "))
         {
+            let rest = trimmed
+                .strip_prefix("export const ")
+                .or_else(|| trimmed.strip_prefix("export let "))
+                .or_else(|| trimmed.strip_prefix("export var "))
+                .or_else(|| trimmed.strip_prefix("const "))
+                .or_else(|| trimmed.strip_prefix("let "))
+                .or_else(|| trimmed.strip_prefix("var "))
+                .unwrap_or("");
             let rest_t = rest.trim_start();
             if rest_t.starts_with('{') || rest_t.starts_with('[') {
                 // Destructuring declaration: `const { a, b } = ...` or `const [x, setX] = useState(0)`
@@ -1887,6 +1986,10 @@ fn extract_js_ts_sfc_definitions(
                 && trimmed.contains('{')
             {
                 pending_block = Some((JsSectionBlock::VueComputed, None));
+            } else if (trimmed.starts_with("setup(") || trimmed.starts_with("async setup("))
+                && trimmed.contains('{')
+            {
+                pending_block = Some((JsSectionBlock::VueSetup, None));
             } else if trimmed.starts_with("data(") || trimmed.starts_with("data:") {
                 if trimmed.contains("=> ({") {
                     pending_block = Some((JsSectionBlock::VueDataReturn, Some("data".to_string())));
@@ -2000,6 +2103,7 @@ fn extract_js_ts_sfc_definitions(
                                         );
                                     }
                                 }
+                                JsSectionBlock::VueSetup => {}
                             }
                         }
                     }
@@ -2079,6 +2183,12 @@ fn extract_rust_file_definitions(source: &str, defs: &mut Vec<SymbolDefinition>)
     let mut in_block_comment = false;
 
     for (line_idx, raw_line) in source.lines().enumerate() {
+        if defs.len() >= MAX_DEFS_PER_FILE {
+            break;
+        }
+        if raw_line.len() > 4096 {
+            continue;
+        }
         let trimmed = raw_line.trim();
         if in_block_comment {
             if trimmed.contains("*/") {
@@ -2937,6 +3047,9 @@ pub fn find_symbol_references_in_source(
                 continue;
             }
         }
+        if raw_line.len() > 8192 {
+            continue;
+        }
         let state_before = state;
         let line_may_match = raw_line.contains(target)
             || kebab_target
@@ -2964,13 +3077,11 @@ pub fn find_symbol_references_in_source(
         let mut last_was_directive_attr = state_before.markup_last_attr_was_directive;
         let mut prev_was_closing_tag_open = false;
 
-        let trimmed_spans = trim_highlight_spans(spans.clone());
-        let trimmed_preview = raw_line.trim().to_string();
+        let mut cached_line_preview: Option<(String, Vec<HighlightSpan>)> = None;
 
         let mut cur_col = 0usize;
         for sp in &spans {
-            let span_chars: Vec<char> = sp.text.chars().collect();
-            let span_len = span_chars.len();
+            let span_len = sp.text.chars().count();
 
             if in_markup_line {
                 // Track markup context transitions so plain HTML text is never falsely matched
@@ -3023,12 +3134,15 @@ pub fn find_symbol_references_in_source(
                                 el == line_idx && ec.abs_diff(hit_col) <= base_len
                             });
                             if !is_excluded {
+                                let (preview, lspans) = cached_line_preview.get_or_insert_with(|| {
+                                    (raw_line.trim().to_string(), trim_highlight_spans(spans.clone()))
+                                });
                                 hits.push(SymbolReferenceHit {
                                     line_0: line_idx,
                                     col_0: hit_col,
                                     end_col_0: hit_col + base_len,
-                                    line_preview: trimmed_preview.clone(),
-                                    line_spans: trimmed_spans.clone(),
+                                    line_preview: preview.clone(),
+                                    line_spans: lspans.clone(),
                                     match_text: base.to_string(),
                                 });
                                 if hits.len() >= max_hits {
@@ -3062,12 +3176,15 @@ pub fn find_symbol_references_in_source(
                             el == line_idx && ec.abs_diff(hit_col) <= span_len
                         });
                         if !is_excluded {
+                            let (preview, lspans) = cached_line_preview.get_or_insert_with(|| {
+                                (raw_line.trim().to_string(), trim_highlight_spans(spans.clone()))
+                            });
                             hits.push(SymbolReferenceHit {
                                 line_0: line_idx,
                                 col_0: hit_col,
                                 end_col_0: hit_col + span_len,
-                                line_preview: trimmed_preview.clone(),
-                                line_spans: trimmed_spans.clone(),
+                                line_preview: preview.clone(),
+                                line_spans: lspans.clone(),
                                 match_text: sp.text.clone(),
                             });
                             if hits.len() >= max_hits {
@@ -3096,7 +3213,9 @@ pub fn find_symbol_references_in_source(
                 sp.kind,
                 TokenKind::Comment | TokenKind::String | TokenKind::Number | TokenKind::Keyword
             ) && span_len >= tlen
+                && sp.text.contains(target)
             {
+                let span_chars: Vec<char> = sp.text.chars().collect();
                 let mut i = 0usize;
                 while i + tlen <= span_len {
                     if span_chars[i..i + tlen] == target_chars[..] {
@@ -3109,12 +3228,15 @@ pub fn find_symbol_references_in_source(
                                 el == line_idx && ec.abs_diff(hit_col) <= tlen
                             });
                             if !is_excluded {
+                                let (preview, lspans) = cached_line_preview.get_or_insert_with(|| {
+                                    (raw_line.trim().to_string(), trim_highlight_spans(spans.clone()))
+                                });
                                 hits.push(SymbolReferenceHit {
                                     line_0: line_idx,
                                     col_0: hit_col,
                                     end_col_0: hit_col + tlen,
-                                    line_preview: trimmed_preview.clone(),
-                                    line_spans: trimmed_spans.clone(),
+                                    line_preview: preview.clone(),
+                                    line_spans: lspans.clone(),
                                     match_text: target.to_string(),
                                 });
                                 if hits.len() >= max_hits {

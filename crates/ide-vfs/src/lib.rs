@@ -3,14 +3,41 @@ use ide_core::LanguageId;
 use ropey::{Rope, RopeBuilder};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
+
+mod local_history;
+pub use local_history::*;
+mod watcher;
+pub use watcher::*;
 
 pub const LARGE_FILE_BYTES_THRESHOLD: usize = 2 * 1024 * 1024;
 pub const LARGE_FILE_LINES_THRESHOLD: usize = 50_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondaryCursor {
+    pub line: usize,
+    pub col: usize,
+    pub anchor: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldRegion {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickyHeaderLine {
+    pub line_0: usize,
+    pub text: String,
+    pub indent: usize,
+}
 
 #[derive(Debug, Clone)]
 struct UndoSnapshot {
@@ -18,6 +45,7 @@ struct UndoSnapshot {
     cursor_line: usize,
     cursor_col: usize,
     selection_anchor: Option<(usize, usize)>,
+    secondary_cursors: Vec<SecondaryCursor>,
     revision: usize,
 }
 
@@ -32,6 +60,10 @@ pub struct TextBuffer {
     pub cursor_col: usize,
     pub selection_anchor: Option<(usize, usize)>,
     pub selection_lines: Option<(usize, usize)>,
+    pub secondary_cursors: Vec<SecondaryCursor>,
+    pub folded_lines: BTreeSet<usize>,
+    pub external_modified_on_disk: bool,
+    pub last_disk_modified_secs: Option<u64>,
     revision: usize,
     saved_revision: usize,
     undo_stack: Vec<UndoSnapshot>,
@@ -161,6 +193,7 @@ impl TextBuffer {
 
         let language = LanguageId::from_path(&path);
         let rope = builder.finish();
+        let last_disk_modified_secs = file_mtime_secs(&path);
         Ok(Self {
             path,
             language,
@@ -170,6 +203,10 @@ impl TextBuffer {
             cursor_col: 0,
             selection_anchor: None,
             selection_lines: None,
+            secondary_cursors: Vec::new(),
+            folded_lines: BTreeSet::new(),
+            external_modified_on_disk: false,
+            last_disk_modified_secs,
             revision: 0,
             saved_revision: 0,
             undo_stack: Vec::new(),
@@ -194,6 +231,10 @@ impl TextBuffer {
             cursor_col: 0,
             selection_anchor: None,
             selection_lines: None,
+            secondary_cursors: Vec::new(),
+            folded_lines: BTreeSet::new(),
+            external_modified_on_disk: false,
+            last_disk_modified_secs: None,
             revision: 0,
             saved_revision: 0,
             undo_stack: Vec::new(),
@@ -1117,6 +1158,12 @@ impl TextBuffer {
     }
 
     pub fn insert_char_at_cursor(&mut self, ch: char) {
+        if !self.secondary_cursors.is_empty() {
+            let mut s = [0u8; 4];
+            let s = ch.encode_utf8(&mut s);
+            self.insert_str_at_cursor(s);
+            return;
+        }
         self.push_undo();
         self.delete_selection_internal();
         let (line, col) = self.clamp_pos(self.cursor_line, self.cursor_col);
@@ -1134,11 +1181,51 @@ impl TextBuffer {
     }
 
     pub fn insert_newline_with_auto_indent(&mut self) {
+        if !self.secondary_cursors.is_empty() {
+            let mut items = self.collect_multi_cursor_edit_items(MultiEditKind::Insert);
+            if items.is_empty() {
+                return;
+            }
+            self.push_undo();
+            for j in (0..items.len()).rev() {
+                let del_start = items[j].del_start;
+                let del_end = items[j].del_end;
+                let del_len = del_end.saturating_sub(del_start);
+                if del_len > 0 {
+                    self.rope.remove(del_start..del_end);
+                }
+                let (line, col) = self.char_to_pos(del_start);
+                let (ins, cursor_offset) = self.compute_auto_indent_insertion(line, col);
+                let ins_len = ins.chars().count();
+                self.rope.insert(del_start, &ins);
+                items[j].new_cursor_char = del_start + cursor_offset;
+                let delta = ins_len as isize - del_len as isize;
+                for m in (j + 1)..items.len() {
+                    items[m].new_cursor_char =
+                        (items[m].new_cursor_char as isize + delta).max(0) as usize;
+                }
+            }
+            self.apply_multi_cursor_positions(items);
+            self.mark_modified();
+            return;
+        }
         self.push_undo();
         self.delete_selection_internal();
         let (line, col) = self.clamp_pos(self.cursor_line, self.cursor_col);
+        let (ins, cursor_offset) = self.compute_auto_indent_insertion(line, col);
+        let char_idx = self.rope.line_to_char(line) + col;
+        self.rope.insert(char_idx, &ins);
+        let (nl, nc) = self.char_to_pos(char_idx + cursor_offset);
+        self.cursor_line = nl;
+        self.cursor_col = nc;
+        self.clear_selection();
+        self.mark_modified();
+    }
+
+    fn compute_auto_indent_insertion(&self, line: usize, col: usize) -> (String, usize) {
         let line_str = self.line_text(line);
         let chars: Vec<char> = line_str.chars().collect();
+        let col = col.min(chars.len());
         let indent: String = chars
             .iter()
             .take_while(|c| **c == ' ' || **c == '\t')
@@ -1155,27 +1242,51 @@ impl TextBuffer {
             || (before_trim.ends_with('(') && after_trim.starts_with(')'))
             || (before_trim.ends_with('[') && after_trim.starts_with(']'));
 
-        let char_idx = self.rope.line_to_char(line) + col;
         if closes_immediately {
             let inner_indent = format!("{indent}    ");
             let ins = format!("\n{inner_indent}\n{indent}");
-            self.rope.insert(char_idx, &ins);
-            self.cursor_line = line + 1;
-            self.cursor_col = inner_indent.chars().count();
+            let cursor_offset = 1 + inner_indent.chars().count();
+            (ins, cursor_offset)
         } else {
             let extra = if opens_block { "    " } else { "" };
             let new_indent = format!("{indent}{extra}");
             let ins = format!("\n{new_indent}");
-            self.rope.insert(char_idx, &ins);
-            self.cursor_line = line + 1;
-            self.cursor_col = new_indent.chars().count();
+            let cursor_offset = ins.chars().count();
+            (ins, cursor_offset)
         }
-        self.clear_selection();
-        self.mark_modified();
     }
 
     pub fn insert_str_at_cursor(&mut self, s: &str) {
         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        if !self.secondary_cursors.is_empty() {
+            let mut items = self.collect_multi_cursor_edit_items(MultiEditKind::Insert);
+            let any_selection = items.iter().any(|it| it.del_end > it.del_start);
+            if normalized.is_empty() && !any_selection {
+                return;
+            }
+            self.push_undo();
+            let ins_len = normalized.chars().count();
+            for j in (0..items.len()).rev() {
+                let del_start = items[j].del_start;
+                let del_end = items[j].del_end;
+                let del_len = del_end.saturating_sub(del_start);
+                if del_len > 0 {
+                    self.rope.remove(del_start..del_end);
+                }
+                if ins_len > 0 {
+                    self.rope.insert(del_start, &normalized);
+                }
+                items[j].new_cursor_char = del_start + ins_len;
+                let delta = ins_len as isize - del_len as isize;
+                for m in (j + 1)..items.len() {
+                    items[m].new_cursor_char =
+                        (items[m].new_cursor_char as isize + delta).max(0) as usize;
+                }
+            }
+            self.apply_multi_cursor_positions(items);
+            self.mark_modified();
+            return;
+        }
         if normalized.is_empty() && !self.has_selection() {
             return;
         }
@@ -1434,6 +1545,30 @@ impl TextBuffer {
     }
 
     pub fn delete_forward_at_cursor(&mut self) {
+        if !self.secondary_cursors.is_empty() {
+            let mut items = self.collect_multi_cursor_edit_items(MultiEditKind::DeleteForward);
+            if !items.iter().any(|it| it.del_end > it.del_start) {
+                return;
+            }
+            self.push_undo();
+            for j in (0..items.len()).rev() {
+                let del_start = items[j].del_start;
+                let del_end = items[j].del_end;
+                let del_len = del_end.saturating_sub(del_start);
+                if del_len > 0 {
+                    self.rope.remove(del_start..del_end);
+                }
+                items[j].new_cursor_char = del_start;
+                let delta = -(del_len as isize);
+                for m in (j + 1)..items.len() {
+                    items[m].new_cursor_char =
+                        (items[m].new_cursor_char as isize + delta).max(0) as usize;
+                }
+            }
+            self.apply_multi_cursor_positions(items);
+            self.mark_modified();
+            return;
+        }
         if self.has_selection() {
             self.delete_selection();
             return;
@@ -1448,6 +1583,30 @@ impl TextBuffer {
     }
 
     pub fn backspace_at_cursor(&mut self) {
+        if !self.secondary_cursors.is_empty() {
+            let mut items = self.collect_multi_cursor_edit_items(MultiEditKind::Backspace);
+            if !items.iter().any(|it| it.del_end > it.del_start) {
+                return;
+            }
+            self.push_undo();
+            for j in (0..items.len()).rev() {
+                let del_start = items[j].del_start;
+                let del_end = items[j].del_end;
+                let del_len = del_end.saturating_sub(del_start);
+                if del_len > 0 {
+                    self.rope.remove(del_start..del_end);
+                }
+                items[j].new_cursor_char = del_start;
+                let delta = -(del_len as isize);
+                for m in (j + 1)..items.len() {
+                    items[m].new_cursor_char =
+                        (items[m].new_cursor_char as isize + delta).max(0) as usize;
+                }
+            }
+            self.apply_multi_cursor_positions(items);
+            self.mark_modified();
+            return;
+        }
         if self.has_selection() {
             self.delete_selection();
             return;
@@ -1515,6 +1674,8 @@ impl TextBuffer {
         writer.flush()?;
         self.saved_revision = self.revision;
         self.dirty = false;
+        self.external_modified_on_disk = false;
+        self.last_disk_modified_secs = file_mtime_secs(&self.path);
         Ok(())
     }
 
@@ -1525,6 +1686,7 @@ impl TextBuffer {
                 cursor_line: self.cursor_line,
                 cursor_col: self.cursor_col,
                 selection_anchor: self.selection_anchor,
+                secondary_cursors: self.secondary_cursors.clone(),
                 revision: self.revision,
             });
             self.rope = prev.rope;
@@ -1533,6 +1695,19 @@ impl TextBuffer {
             self.selection_anchor = prev
                 .selection_anchor
                 .map(|(al, ac)| self.clamp_pos(al, ac));
+            self.secondary_cursors = prev
+                .secondary_cursors
+                .into_iter()
+                .map(|sc| {
+                    let (l, c) = self.clamp_pos(sc.line, sc.col);
+                    let anchor = sc.anchor.map(|(al, ac)| self.clamp_pos(al, ac));
+                    SecondaryCursor {
+                        line: l,
+                        col: c,
+                        anchor,
+                    }
+                })
+                .collect();
             self.revision = prev.revision;
             self.dirty = self.revision != self.saved_revision;
             self.sync_selection_lines();
@@ -1549,6 +1724,7 @@ impl TextBuffer {
                 cursor_line: self.cursor_line,
                 cursor_col: self.cursor_col,
                 selection_anchor: self.selection_anchor,
+                secondary_cursors: self.secondary_cursors.clone(),
                 revision: self.revision,
             });
             self.rope = next.rope;
@@ -1557,6 +1733,19 @@ impl TextBuffer {
             self.selection_anchor = next
                 .selection_anchor
                 .map(|(al, ac)| self.clamp_pos(al, ac));
+            self.secondary_cursors = next
+                .secondary_cursors
+                .into_iter()
+                .map(|sc| {
+                    let (l, c) = self.clamp_pos(sc.line, sc.col);
+                    let anchor = sc.anchor.map(|(al, ac)| self.clamp_pos(al, ac));
+                    SecondaryCursor {
+                        line: l,
+                        col: c,
+                        anchor,
+                    }
+                })
+                .collect();
             self.revision = next.revision;
             self.dirty = self.revision != self.saved_revision;
             self.sync_selection_lines();
@@ -1580,6 +1769,7 @@ impl TextBuffer {
             cursor_line: self.cursor_line,
             cursor_col: self.cursor_col,
             selection_anchor: self.selection_anchor,
+            secondary_cursors: self.secondary_cursors.clone(),
             revision: self.revision,
         });
         self.redo_stack.clear();
@@ -1587,6 +1777,927 @@ impl TextBuffer {
             self.redo_stack.shrink_to_fit();
         }
     }
+
+    // ── Multi-Cursor & Column Selection ──────────────────────────────────────
+
+    pub fn add_cursor_at(&mut self, line: usize, col: usize) {
+        let (l, c) = self.clamp_pos(line, col);
+        let primary = self.clamp_pos(self.cursor_line, self.cursor_col);
+        if (l, c) == primary {
+            return;
+        }
+        if self
+            .secondary_cursors
+            .iter()
+            .any(|sc| (sc.line, sc.col) == (l, c) && sc.anchor.is_none())
+        {
+            return;
+        }
+        self.secondary_cursors.push(SecondaryCursor {
+            line: l,
+            col: c,
+            anchor: None,
+        });
+    }
+
+    pub fn add_next_occurrence(&mut self) -> bool {
+        if !self.has_selection() {
+            let (l, c) = self.clamp_pos(self.cursor_line, self.cursor_col);
+            let Some((_word, sc, ec)) = self.word_at_pos(l, c) else {
+                return false;
+            };
+            self.selection_anchor = Some((l, sc));
+            self.cursor_line = l;
+            self.cursor_col = ec;
+            self.sync_selection_lines();
+            return true;
+        }
+
+        let Some(query) = self.selected_text() else {
+            return false;
+        };
+        if query.is_empty() {
+            return false;
+        }
+
+        let occurrences: Vec<((usize, usize), (usize, usize))> = if !query.contains('\n') {
+            self.find_all_matches(&query, true)
+                .into_iter()
+                .map(|(l, sc, ec)| ((l, sc), (l, ec)))
+                .collect()
+        } else {
+            let full = self.text();
+            let q_chars = query.chars().count();
+            full.match_indices(&query)
+                .map(|(byte_idx, _)| {
+                    let start_c = self.rope.byte_to_char(byte_idx);
+                    let end_c = (start_c + q_chars).min(self.rope.len_chars());
+                    (self.char_to_pos(start_c), self.char_to_pos(end_c))
+                })
+                .collect()
+        };
+
+        if occurrences.is_empty() {
+            return false;
+        }
+
+        let mut existing_ranges: Vec<((usize, usize), (usize, usize))> =
+            Vec::with_capacity(1 + self.secondary_cursors.len());
+        let primary_pos = self.clamp_pos(self.cursor_line, self.cursor_col);
+        let primary_range = self
+            .selection_range()
+            .unwrap_or((primary_pos, primary_pos));
+        existing_ranges.push(primary_range);
+
+        let mut last_end = primary_range.1;
+        for sc in &self.secondary_cursors {
+            let pos = self.clamp_pos(sc.line, sc.col);
+            let range = if let Some((al, ac)) = sc.anchor {
+                let anc = self.clamp_pos(al, ac);
+                if anc <= pos {
+                    (anc, pos)
+                } else {
+                    (pos, anc)
+                }
+            } else {
+                (pos, pos)
+            };
+            last_end = range.1;
+            existing_ranges.push(range);
+        }
+
+        let is_taken = |occ: &((usize, usize), (usize, usize))| -> bool {
+            existing_ranges.iter().any(|ex| {
+                if ex.0 == ex.1 {
+                    ex.0 == occ.0 || ex.0 == occ.1
+                } else {
+                    occ.0 < ex.1 && ex.0 < occ.1
+                }
+            })
+        };
+
+        let chosen = occurrences
+            .iter()
+            .find(|occ| occ.0 >= last_end && !is_taken(occ))
+            .or_else(|| {
+                occurrences
+                    .iter()
+                    .find(|occ| occ.0 < last_end && !is_taken(occ))
+            })
+            .copied();
+
+        if let Some(((sl, sc), (el, ec))) = chosen {
+            self.secondary_cursors.push(SecondaryCursor {
+                line: el,
+                col: ec,
+                anchor: Some((sl, sc)),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_cursors_column(&mut self, start_line: usize, end_line: usize, col: usize) {
+        let max_line = self.line_count().saturating_sub(1);
+        let s = start_line.min(max_line);
+        let e = end_line.min(max_line);
+        let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
+
+        let (pl, pc) = self.clamp_pos(s, col);
+        self.cursor_line = pl;
+        self.cursor_col = pc;
+        self.clear_selection();
+        self.secondary_cursors.clear();
+
+        for l in lo..=hi {
+            if l != self.cursor_line {
+                self.add_cursor_at(l, col);
+            }
+        }
+    }
+
+    pub fn clear_secondary_cursors(&mut self) {
+        self.secondary_cursors.clear();
+    }
+
+    pub fn has_multi_cursors(&self) -> bool {
+        !self.secondary_cursors.is_empty()
+    }
+
+    fn collect_multi_cursor_edit_items(&self, kind: MultiEditKind) -> Vec<MultiCursorEditItem> {
+        let rope_len = self.rope.len_chars();
+        let make_item = |orig_idx: usize,
+                         pos: (usize, usize),
+                         anchor: Option<(usize, usize)>|
+         -> MultiCursorEditItem {
+            let (pl, pc) = self.clamp_pos(pos.0, pos.1);
+            let cursor_char = self.pos_to_char(pl, pc);
+            let (sel_start, sel_end) = if let Some((al, ac)) = anchor {
+                let (al, ac) = self.clamp_pos(al, ac);
+                let a_char = self.pos_to_char(al, ac);
+                (a_char.min(cursor_char), a_char.max(cursor_char))
+            } else {
+                (cursor_char, cursor_char)
+            };
+            let (del_start, del_end) = match kind {
+                MultiEditKind::Insert => (sel_start, sel_end),
+                MultiEditKind::Backspace => {
+                    if sel_start < sel_end {
+                        (sel_start, sel_end)
+                    } else if cursor_char > 0 {
+                        (cursor_char - 1, cursor_char)
+                    } else {
+                        (0, 0)
+                    }
+                }
+                MultiEditKind::DeleteForward => {
+                    if sel_start < sel_end {
+                        (sel_start, sel_end)
+                    } else if cursor_char < rope_len {
+                        (cursor_char, cursor_char + 1)
+                    } else {
+                        (cursor_char, cursor_char)
+                    }
+                }
+            };
+            MultiCursorEditItem {
+                orig_idx,
+                del_start,
+                del_end,
+                new_cursor_char: cursor_char,
+            }
+        };
+
+        let mut items = Vec::with_capacity(1 + self.secondary_cursors.len());
+        items.push(make_item(
+            0,
+            (self.cursor_line, self.cursor_col),
+            self.selection_anchor,
+        ));
+        for (idx, sc) in self.secondary_cursors.iter().enumerate() {
+            items.push(make_item(idx + 1, (sc.line, sc.col), sc.anchor));
+        }
+
+        items.sort_by_key(|it| (it.del_start, it.del_end, it.orig_idx));
+
+        let mut merged: Vec<MultiCursorEditItem> = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(last) = merged.last_mut() {
+                let overlaps = if last.del_start == last.del_end && item.del_start == item.del_end {
+                    last.del_start == item.del_start
+                } else {
+                    item.del_start < last.del_end
+                };
+                if overlaps {
+                    last.del_end = last.del_end.max(item.del_end);
+                    if item.orig_idx == 0 {
+                        last.orig_idx = 0;
+                    }
+                    continue;
+                }
+            }
+            merged.push(item);
+        }
+        merged
+    }
+
+    fn apply_multi_cursor_positions(&mut self, mut items: Vec<MultiCursorEditItem>) {
+        items.sort_by_key(|it| it.orig_idx);
+        if let Some(primary) = items.iter().find(|it| it.orig_idx == 0) {
+            let (pl, pc) = self.char_to_pos(primary.new_cursor_char);
+            self.cursor_line = pl;
+            self.cursor_col = pc;
+        }
+        self.clear_selection();
+
+        let primary_pos = (self.cursor_line, self.cursor_col);
+        let mut next_secondaries = Vec::new();
+        for item in items.into_iter().filter(|it| it.orig_idx > 0) {
+            let (l, c) = self.char_to_pos(item.new_cursor_char);
+            if (l, c) == primary_pos {
+                continue;
+            }
+            if next_secondaries
+                .iter()
+                .any(|sc: &SecondaryCursor| (sc.line, sc.col) == (l, c))
+            {
+                continue;
+            }
+            next_secondaries.push(SecondaryCursor {
+                line: l,
+                col: c,
+                anchor: None,
+            });
+        }
+        self.secondary_cursors = next_secondaries;
+    }
+
+    // ── Auto-Pairing Brackets & Quotes ───────────────────────────────────────
+
+    pub fn insert_char_with_auto_pair(&mut self, ch: char, auto_pair: bool) {
+        if !auto_pair || self.has_multi_cursors() {
+            self.insert_char_at_cursor(ch);
+            return;
+        }
+
+        // 1. Wrap active selection with matching pair
+        if self.has_selection() {
+            if let Some(close) = matching_auto_pair_close(ch) {
+                if let Some(((sl, sc), (el, ec))) = self.selection_range() {
+                    let start_char = self.pos_to_char(sl, sc);
+                    let end_char = self.pos_to_char(el, ec);
+                    let selected = self.rope.slice(start_char..end_char).to_string();
+                    self.push_undo();
+                    self.rope.remove(start_char..end_char);
+                    let wrapped = format!("{ch}{selected}{close}");
+                    self.rope.insert(start_char, &wrapped);
+                    let new_anchor = self.char_to_pos(start_char + 1);
+                    let new_cursor = self.char_to_pos(start_char + 1 + selected.chars().count());
+                    self.selection_anchor = Some(new_anchor);
+                    self.cursor_line = new_cursor.0;
+                    self.cursor_col = new_cursor.1;
+                    self.sync_selection_lines();
+                    self.mark_modified();
+                    return;
+                }
+            }
+            self.insert_char_at_cursor(ch);
+            return;
+        }
+
+        let (line, col) = self.clamp_pos(self.cursor_line, self.cursor_col);
+        let char_idx = self.rope.line_to_char(line) + col;
+        let next_ch = if char_idx < self.rope.len_chars() {
+            Some(self.rope.char(char_idx))
+        } else {
+            None
+        };
+        let prev_ch = if char_idx > 0 {
+            Some(self.rope.char(char_idx - 1))
+        } else {
+            None
+        };
+
+        // 2. Skip over matching closing delimiter immediately at cursor
+        let is_quote = matches!(ch, '"' | '\'' | '`');
+        let is_closing = matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`');
+        if is_closing && next_ch == Some(ch) && (!is_quote || prev_ch != Some('\\')) {
+            self.set_cursor(line, col + 1, false);
+            return;
+        }
+
+        // 3. Auto-insert opening + closing pair when next char is whitespace / EOF / closing delimiter
+        if let Some(close) = matching_auto_pair_close(ch) {
+            let escaped_quote = is_quote && prev_ch == Some('\\');
+            let next_allows_pair = match next_ch {
+                None => true,
+                Some(nc) => {
+                    nc.is_whitespace() || matches!(nc, ')' | ']' | '}' | '"' | '\'' | '`' | ',' | ';')
+                }
+            };
+            if !escaped_quote && next_allows_pair {
+                self.push_undo();
+                let mut pair = String::with_capacity(2);
+                pair.push(ch);
+                pair.push(close);
+                self.rope.insert(char_idx, &pair);
+                self.cursor_line = line;
+                self.cursor_col = col + 1;
+                self.clear_selection();
+                self.mark_modified();
+                return;
+            }
+        }
+
+        self.insert_char_at_cursor(ch);
+    }
+
+    pub fn backspace_with_auto_pair(&mut self, auto_pair: bool) {
+        if !auto_pair || self.has_multi_cursors() || self.has_selection() {
+            self.backspace_at_cursor();
+            return;
+        }
+        let (line, col) = self.clamp_pos(self.cursor_line, self.cursor_col);
+        let char_idx = self.rope.line_to_char(line) + col;
+        if char_idx > 0 && char_idx < self.rope.len_chars() {
+            let prev = self.rope.char(char_idx - 1);
+            let next = self.rope.char(char_idx);
+            if matches!(
+                (prev, next),
+                ('(', ')')
+                    | ('[', ']')
+                    | ('{', '}')
+                    | ('"', '"')
+                    | ('\'', '\'')
+                    | ('`', '`')
+            ) {
+                self.push_undo();
+                self.rope.remove((char_idx - 1)..(char_idx + 1));
+                self.cursor_line = line;
+                self.cursor_col = col.saturating_sub(1);
+                self.clear_selection();
+                self.mark_modified();
+                return;
+            }
+        }
+        self.backspace_at_cursor();
+    }
+
+    // ── Code Folding ─────────────────────────────────────────────────────────
+
+    pub fn compute_fold_regions(&self) -> Vec<FoldRegion> {
+        let total_lines = self.line_count();
+        if total_lines < 2 {
+            return Vec::new();
+        }
+        if matches!(self.language, LanguageId::Python | LanguageId::Yaml) {
+            return self.compute_indent_fold_regions();
+        }
+        self.compute_brace_fold_regions()
+    }
+
+    fn compute_brace_fold_regions(&self) -> Vec<FoldRegion> {
+        let total_lines = self.line_count().min(100_000);
+        let mut stack: Vec<usize> = Vec::new();
+        let mut regions_by_start: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut in_block_comment = false;
+
+        for line_idx in 0..total_lines {
+            let line = self.line_text(line_idx);
+            let braces = scan_line_braces(&line, self.language, &mut in_block_comment);
+            for ch in braces {
+                if ch == '{' {
+                    stack.push(line_idx);
+                } else if ch == '}' {
+                    if let Some(start_line) = stack.pop() {
+                        if line_idx > start_line {
+                            regions_by_start
+                                .entry(start_line)
+                                .and_modify(|e| *e = (*e).max(line_idx))
+                                .or_insert(line_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        regions_by_start
+            .into_iter()
+            .map(|(start_line, end_line)| FoldRegion {
+                start_line,
+                end_line,
+                label: format!("{{ ... }} ({} lines)", end_line - start_line),
+            })
+            .collect()
+    }
+
+    fn compute_indent_fold_regions(&self) -> Vec<FoldRegion> {
+        let total_lines = self.line_count().min(100_000);
+        let mut indents: Vec<Option<usize>> = Vec::with_capacity(total_lines);
+        for line_idx in 0..total_lines {
+            let line = self.line_text(line_idx);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                indents.push(None);
+            } else {
+                indents.push(Some(line_indent_spaces(&line)));
+            }
+        }
+
+        let mut regions = Vec::new();
+        for i in 0..total_lines {
+            let Some(ind_i) = indents[i] else {
+                continue;
+            };
+            let mut next_content = None;
+            for j in (i + 1)..total_lines {
+                if let Some(ind_j) = indents[j] {
+                    next_content = Some((j, ind_j));
+                    break;
+                }
+            }
+            let Some((first_body, first_body_ind)) = next_content else {
+                continue;
+            };
+            if first_body_ind <= ind_i {
+                continue;
+            }
+            let mut last_body = first_body;
+            for k in (first_body + 1)..total_lines {
+                if let Some(ind_k) = indents[k] {
+                    if ind_k <= ind_i {
+                        break;
+                    }
+                    last_body = k;
+                }
+            }
+            if last_body > i {
+                regions.push(FoldRegion {
+                    start_line: i,
+                    end_line: last_body,
+                    label: format!("... ({} lines)", last_body - i),
+                });
+            }
+        }
+        regions
+    }
+
+    pub fn toggle_fold_at_line(&mut self, line: usize) -> bool {
+        let regions = self.compute_fold_regions();
+        let target = regions
+            .iter()
+            .find(|r| r.start_line == line)
+            .or_else(|| {
+                regions
+                    .iter()
+                    .filter(|r| r.start_line <= line && line <= r.end_line)
+                    .max_by_key(|r| r.start_line)
+            });
+        let Some(region) = target else {
+            return false;
+        };
+        if !self.folded_lines.remove(&region.start_line) {
+            self.folded_lines.insert(region.start_line);
+        }
+        true
+    }
+
+    pub fn fold_all(&mut self) {
+        for r in self.compute_fold_regions() {
+            self.folded_lines.insert(r.start_line);
+        }
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.folded_lines.clear();
+    }
+
+    pub fn is_line_folded_start(&self, line: usize) -> bool {
+        self.folded_lines.contains(&line)
+    }
+
+    pub fn fold_region_at_start(&self, start_line: usize) -> Option<FoldRegion> {
+        self.compute_fold_regions()
+            .into_iter()
+            .find(|r| r.start_line == start_line)
+    }
+
+    pub fn is_line_hidden_by_fold(&self, line: usize) -> bool {
+        if self.folded_lines.is_empty() {
+            return false;
+        }
+        self.compute_fold_regions()
+            .into_iter()
+            .any(|r| self.folded_lines.contains(&r.start_line) && line > r.start_line && line <= r.end_line)
+    }
+
+    // ── Sticky Scroll ────────────────────────────────────────────────────────
+
+    pub fn compute_sticky_headers(
+        &self,
+        top_line: usize,
+        max_headers: usize,
+    ) -> Vec<StickyHeaderLine> {
+        if top_line == 0 || max_headers == 0 || self.line_count() == 0 {
+            return Vec::new();
+        }
+        let top = top_line.min(self.line_count().saturating_sub(1));
+        if top == 0 {
+            return Vec::new();
+        }
+
+        if matches!(self.language, LanguageId::Python | LanguageId::Yaml) {
+            return self.compute_indent_sticky_headers(top, max_headers);
+        }
+
+        let scan_start = top.saturating_sub(4000);
+        let mut pending_closes: usize = 0;
+        let mut found: Vec<StickyHeaderLine> = Vec::new();
+        let mut seen_lines: BTreeSet<usize> = BTreeSet::new();
+
+        for l in (scan_start..top).rev() {
+            let line = self.line_text(l);
+            let mut dummy_comment = false;
+            let braces = scan_line_braces(&line, self.language, &mut dummy_comment);
+            let mut opened_enclosing = false;
+            for &ch in braces.iter().rev() {
+                if ch == '}' {
+                    pending_closes += 1;
+                } else if ch == '{' {
+                    if pending_closes > 0 {
+                        pending_closes -= 1;
+                    } else {
+                        opened_enclosing = true;
+                    }
+                }
+            }
+            if opened_enclosing {
+                let (header_line, raw_text) = self.resolve_brace_header_line(l, &line);
+                if header_line < top && !seen_lines.contains(&header_line) {
+                    let trimmed = raw_text.trim();
+                    if is_structural_sticky_header(trimmed, self.language) {
+                        seen_lines.insert(header_line);
+                        found.push(StickyHeaderLine {
+                            line_0: header_line,
+                            text: trimmed.to_string(),
+                            indent: line_indent_spaces(&raw_text),
+                        });
+                    }
+                }
+            }
+        }
+
+        found.reverse();
+        found.truncate(max_headers);
+        found
+    }
+
+    fn resolve_brace_header_line(&self, brace_line: usize, line_text: &str) -> (usize, String) {
+        let trimmed = line_text.trim();
+        if trimmed != "{" && !trimmed.starts_with('{') {
+            return (brace_line, line_text.to_string());
+        }
+        for back in 1..=4 {
+            if brace_line < back {
+                break;
+            }
+            let cand_idx = brace_line - back;
+            let cand = self.line_text(cand_idx);
+            let ct = cand.trim();
+            if !ct.is_empty() && !ct.starts_with("//") && !ct.starts_with("/*") {
+                return (cand_idx, cand);
+            }
+        }
+        (brace_line, line_text.to_string())
+    }
+
+    fn compute_indent_sticky_headers(
+        &self,
+        top: usize,
+        max_headers: usize,
+    ) -> Vec<StickyHeaderLine> {
+        let total = self.line_count();
+        let mut current_indent = None;
+        for l in top..total.min(top + 32) {
+            let text = self.line_text(l);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                current_indent = Some(line_indent_spaces(&text));
+                break;
+            }
+        }
+        let Some(mut target_indent) = current_indent else {
+            return Vec::new();
+        };
+        if target_indent == 0 {
+            return Vec::new();
+        }
+
+        let scan_start = top.saturating_sub(4000);
+        let mut found = Vec::new();
+        for l in (scan_start..top).rev() {
+            let line = self.line_text(l);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let ind = line_indent_spaces(&line);
+            if ind < target_indent {
+                target_indent = ind;
+                if is_indent_sticky_header(trimmed, self.language) {
+                    found.push(StickyHeaderLine {
+                        line_0: l,
+                        text: trimmed.to_string(),
+                        indent: ind,
+                    });
+                }
+                if target_indent == 0 {
+                    break;
+                }
+            }
+        }
+        found.reverse();
+        found.truncate(max_headers);
+        found
+    }
+
+    // ── Disk Reload for File Watcher ─────────────────────────────────────────
+
+    pub fn reload_from_disk(&mut self) -> Result<bool> {
+        let raw = fs::read_to_string(&self.path)
+            .with_context(|| format!("Failed to read file from disk: {}", self.path.display()))?;
+        let normalized = if raw.contains("\r\n") {
+            raw.replace("\r\n", "\n")
+        } else {
+            raw
+        };
+        if self.text() == normalized {
+            self.last_disk_modified_secs = file_mtime_secs(&self.path);
+            self.external_modified_on_disk = false;
+            return Ok(false);
+        }
+        if self.dirty {
+            self.external_modified_on_disk = true;
+            return Ok(false);
+        }
+        self.replace_rope_from_disk(&normalized);
+        Ok(true)
+    }
+
+    pub fn force_reload_from_disk(&mut self) -> Result<bool> {
+        let raw = fs::read_to_string(&self.path)
+            .with_context(|| format!("Failed to read file from disk: {}", self.path.display()))?;
+        let normalized = if raw.contains("\r\n") {
+            raw.replace("\r\n", "\n")
+        } else {
+            raw
+        };
+        if self.text() == normalized {
+            self.external_modified_on_disk = false;
+            self.last_disk_modified_secs = file_mtime_secs(&self.path);
+            self.saved_revision = self.revision;
+            self.dirty = false;
+            return Ok(false);
+        }
+        self.push_undo();
+        self.replace_rope_from_disk(&normalized);
+        Ok(true)
+    }
+
+    fn replace_rope_from_disk(&mut self, normalized: &str) {
+        self.rope = Rope::from_str(normalized);
+        let (cl, cc) = self.clamp_pos(self.cursor_line, self.cursor_col);
+        self.cursor_line = cl;
+        self.cursor_col = cc;
+        self.selection_anchor = self
+            .selection_anchor
+            .map(|(al, ac)| self.clamp_pos(al, ac));
+        let old_secondaries = std::mem::take(&mut self.secondary_cursors);
+        self.secondary_cursors = old_secondaries
+            .into_iter()
+            .map(|sc| {
+                let (l, c) = self.clamp_pos(sc.line, sc.col);
+                let anchor = sc.anchor.map(|(al, ac)| self.clamp_pos(al, ac));
+                SecondaryCursor {
+                    line: l,
+                    col: c,
+                    anchor,
+                }
+            })
+            .collect();
+        let max_lines = self.line_count();
+        self.folded_lines.retain(|&l| l < max_lines);
+        self.sync_selection_lines();
+        self.external_modified_on_disk = false;
+        self.last_disk_modified_secs = file_mtime_secs(&self.path);
+        self.revision += 1;
+        self.saved_revision = self.revision;
+        self.dirty = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MultiEditKind {
+    Insert,
+    Backspace,
+    DeleteForward,
+}
+
+#[derive(Debug, Clone)]
+struct MultiCursorEditItem {
+    orig_idx: usize,
+    del_start: usize,
+    del_end: usize,
+    new_cursor_char: usize,
+}
+
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn matching_auto_pair_close(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        _ => None,
+    }
+}
+
+fn line_indent_spaces(line: &str) -> usize {
+    let mut spaces = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => spaces += 1,
+            '\t' => spaces += 4,
+            _ => break,
+        }
+    }
+    spaces
+}
+
+fn scan_line_braces(line: &str, lang: LanguageId, in_block_comment: &mut bool) -> Vec<char> {
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+
+    while i < len {
+        let ch = chars[i];
+        if *in_block_comment {
+            if ch == '*' && i + 1 < len && chars[i + 1] == '/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '/' && i + 1 < len {
+            if chars[i + 1] == '/' {
+                break;
+            }
+            if chars[i + 1] == '*' {
+                *in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if ch == '#' && matches!(lang, LanguageId::Shell | LanguageId::Python | LanguageId::Yaml) {
+            break;
+        }
+
+        if ch == '"' {
+            quote = Some('"');
+            i += 1;
+            continue;
+        }
+        if ch == '`' && matches!(lang, LanguageId::JavaScript | LanguageId::TypeScript | LanguageId::Go | LanguageId::Vue | LanguageId::Svelte | LanguageId::Astro) {
+            quote = Some('`');
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            if lang == LanguageId::Rust {
+                // Distinguish Rust char literals ('{', '\'') from lifetimes ('a, 'static)
+                if i + 2 < len && chars[i + 1] != '\\' && chars[i + 2] == '\'' {
+                    i += 3;
+                    continue;
+                }
+                if i + 3 < len && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                    i += 4;
+                    continue;
+                }
+            } else {
+                quote = Some('\'');
+                i += 1;
+                continue;
+            }
+        }
+
+        if ch == '{' || ch == '}' {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_structural_sticky_header(trimmed: &str, lang: LanguageId) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(lang, LanguageId::Css | LanguageId::Json) {
+        return trimmed != "{";
+    }
+    // Skip control-flow blocks so sticky scroll highlights function/struct/impl/class/module scopes
+    let first_word: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if matches!(
+        first_word.as_str(),
+        "if" | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "match"
+            | "switch"
+            | "try"
+            | "catch"
+            | "finally"
+            | "do"
+            | "unsafe"
+            | "move"
+    ) {
+        return false;
+    }
+    if trimmed.starts_with("} else") || trimmed.starts_with("} catch") || trimmed.starts_with("} finally") {
+        return false;
+    }
+    if trimmed.contains("fn ")
+        || trimmed.contains("struct ")
+        || trimmed.contains("enum ")
+        || trimmed.contains("trait ")
+        || trimmed.starts_with("impl ")
+        || trimmed.starts_with("impl<")
+        || trimmed.contains(" impl ")
+        || trimmed.contains("mod ")
+        || trimmed.contains("class ")
+        || trimmed.contains("interface ")
+        || trimmed.contains("namespace ")
+        || trimmed.contains("function ")
+        || trimmed.starts_with("func ")
+        || trimmed.starts_with("type ")
+        || trimmed.contains(" type ")
+        || trimmed.contains("fun ")
+        || trimmed.contains("record ")
+        || trimmed.contains("union ")
+        || trimmed.contains("=>")
+        || trimmed.contains("macro_rules!")
+    {
+        return true;
+    }
+    // Class/object method or C/Java/TS/Dart function header containing parameter list before `{`
+    if let Some(brace_pos) = trimmed.find('{') {
+        let before = &trimmed[..brace_pos];
+        if before.contains('(') && before.contains(')') && !before.trim_start().starts_with('(') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_indent_sticky_header(trimmed: &str, lang: LanguageId) -> bool {
+    if lang == LanguageId::Yaml {
+        return trimmed.ends_with(':') || trimmed.contains(": ");
+    }
+    trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+        || trimmed.starts_with("class ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2983,6 +4094,348 @@ mod tests {
         assert_eq!(hits.len(), 50);
         assert!(truncated);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_multi_cursor_next_occurrence_typing_backspace_and_column() {
+        let mut buf = TextBuffer::from_text(
+            PathBuf::from("multi.rs"),
+            "let foo = 1;\nlet bar = foo + foo;\n",
+        );
+        // Cursor inside first `foo` with no selection
+        buf.set_cursor(0, 5, false);
+        assert!(buf.add_next_occurrence());
+        assert_eq!(buf.selected_text().as_deref(), Some("foo"));
+        assert!(!buf.has_multi_cursors());
+
+        // Add second and third occurrences
+        assert!(buf.add_next_occurrence());
+        assert!(buf.add_next_occurrence());
+        assert_eq!(buf.secondary_cursors.len(), 2);
+        assert!(buf.has_multi_cursors());
+
+        // Wrapping around should deduplicate all 3 existing selections and return false
+        assert!(!buf.add_next_occurrence());
+        assert_eq!(buf.secondary_cursors.len(), 2);
+
+        // Simultaneous replacement + char typing + backspace across all 3 cursors
+        buf.insert_str_at_cursor("val");
+        assert_eq!(buf.text(), "let val = 1;\nlet bar = val + val;\n");
+        buf.insert_char_at_cursor('X');
+        assert_eq!(buf.text(), "let valX = 1;\nlet bar = valX + valX;\n");
+        buf.backspace_at_cursor();
+        assert_eq!(buf.text(), "let val = 1;\nlet bar = val + val;\n");
+        buf.delete_forward_at_cursor();
+        assert_eq!(buf.text(), "let val= 1;\nlet bar = val+ val\n");
+
+        // Undo restores previous state and secondary cursors
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "let val = 1;\nlet bar = val + val;\n");
+        assert_eq!(buf.secondary_cursors.len(), 2);
+
+        // Column cursors & auto-indent newline
+        let mut col_buf = TextBuffer::from_text(PathBuf::from("col.rs"), "a\nb\nc\n");
+        col_buf.add_cursors_column(0, 2, 0);
+        assert_eq!(col_buf.secondary_cursors.len(), 2);
+        col_buf.insert_str_at_cursor("// ");
+        assert_eq!(col_buf.text(), "// a\n// b\n// c\n");
+        col_buf.clear_secondary_cursors();
+        assert!(!col_buf.has_multi_cursors());
+
+        // Multi-cursor auto-indent newline
+        let mut nl_buf = TextBuffer::from_text(PathBuf::from("nl.rs"), "fn a() {}\nfn b() {}\n");
+        nl_buf.set_cursor(0, 8, false);
+        nl_buf.add_cursor_at(1, 8);
+        nl_buf.insert_newline_with_auto_indent();
+        assert_eq!(nl_buf.text(), "fn a() {\n    \n}\nfn b() {\n    \n}\n");
+    }
+
+    #[test]
+    fn test_auto_pair_brackets_quotes_wrap_and_backspace() {
+        let mut buf = TextBuffer::from_text(PathBuf::from("pair.rs"), "");
+
+        // Opening bracket inserts pair and places cursor between
+        buf.insert_char_with_auto_pair('(', true);
+        assert_eq!(buf.text(), "()");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 1));
+
+        // Typing closing bracket skips over existing closing bracket
+        buf.insert_char_with_auto_pair(')', true);
+        assert_eq!(buf.text(), "()");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 2));
+
+        // Backspace between empty pair deletes both
+        buf.set_cursor(0, 1, false);
+        buf.backspace_with_auto_pair(true);
+        assert_eq!(buf.text(), "");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 0));
+
+        // Quotes auto-pair and skip-over (respecting backslash escape)
+        buf.insert_char_with_auto_pair('"', true);
+        assert_eq!(buf.text(), "\"\"");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 1));
+        buf.insert_char_with_auto_pair('\\', true);
+        buf.insert_char_with_auto_pair('"', true);
+        assert_eq!(buf.text(), "\"\\\"\"");
+        buf.insert_char_with_auto_pair('"', true);
+        assert_eq!(buf.text(), "\"\\\"\"");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 4));
+
+        // Selection wrap
+        let mut wrap_buf = TextBuffer::from_text(PathBuf::from("wrap.rs"), "hello");
+        wrap_buf.select_all();
+        wrap_buf.insert_char_with_auto_pair('[', true);
+        assert_eq!(wrap_buf.text(), "[hello]");
+        assert_eq!(wrap_buf.selected_text().as_deref(), Some("hello"));
+
+        // Disabled auto_pair delegates directly
+        let mut off_buf = TextBuffer::from_text(PathBuf::from("off.rs"), "");
+        off_buf.insert_char_with_auto_pair('(', false);
+        assert_eq!(off_buf.text(), "(");
+    }
+
+    #[test]
+    fn test_code_folding_brace_and_indent() {
+        let rust_src = "\
+fn one_line() { let x = 1; }
+fn multi<'a>(s: &'a str) {
+    let brace_str = \"}\";
+    if !s.is_empty() {
+        println!(\"{s}\");
+    }
+}
+";
+        let mut rbuf = TextBuffer::from_text(PathBuf::from("fold.rs"), rust_src);
+        let regions = rbuf.compute_fold_regions();
+        // Line 0 single-line block skipped; lines 1..=6 and 3..=5 detected
+        assert!(regions.iter().all(|r| r.start_line != 0));
+        assert_eq!(
+            rbuf.fold_region_at_start(1).map(|r| (r.start_line, r.end_line)),
+            Some((1, 6))
+        );
+        assert_eq!(
+            rbuf.fold_region_at_start(3).map(|r| (r.start_line, r.end_line)),
+            Some((3, 5))
+        );
+
+        assert!(rbuf.toggle_fold_at_line(4)); // Enclosing region is 3..=5
+        assert!(rbuf.is_line_folded_start(3));
+        assert!(!rbuf.is_line_hidden_by_fold(3));
+        assert!(rbuf.is_line_hidden_by_fold(4));
+        assert!(rbuf.is_line_hidden_by_fold(5));
+        assert!(!rbuf.is_line_hidden_by_fold(6));
+
+        rbuf.fold_all();
+        assert!(rbuf.is_line_folded_start(1));
+        assert!(rbuf.is_line_hidden_by_fold(2));
+        rbuf.unfold_all();
+        assert!(!rbuf.is_line_hidden_by_fold(2));
+        assert!(!rbuf.is_line_hidden_by_fold(4));
+
+        // Indentation-based folding for Python
+        let py_src = "\
+class Greeter:
+    def hello(self):
+        msg = 'hi'
+        return msg
+
+    def bye(self):
+        return 'bye'
+";
+        let pbuf = TextBuffer::from_text(PathBuf::from("app.py"), py_src);
+        let py_regions = pbuf.compute_fold_regions();
+        assert!(py_regions.iter().any(|r| r.start_line == 0 && r.end_line == 6));
+        assert!(py_regions.iter().any(|r| r.start_line == 1 && r.end_line == 3));
+        assert!(py_regions.iter().any(|r| r.start_line == 5 && r.end_line == 6));
+    }
+
+    #[test]
+    fn test_sticky_scroll_rust_and_python() {
+        let rust_src = "\
+mod outer {
+    impl Worker {
+        pub fn run(&self) {
+            if true {
+                let a = 1;
+                let b = 2;
+            }
+        }
+    }
+}
+";
+        let rbuf = TextBuffer::from_text(PathBuf::from("sticky.rs"), rust_src);
+        let headers = rbuf.compute_sticky_headers(5, 5);
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers[0].line_0, 0);
+        assert!(headers[0].text.starts_with("mod outer"));
+        assert_eq!(headers[1].line_0, 1);
+        assert!(headers[1].text.starts_with("impl Worker"));
+        assert_eq!(headers[2].line_0, 2);
+        assert!(headers[2].text.starts_with("pub fn run"));
+
+        // Respects max_headers cap
+        assert_eq!(rbuf.compute_sticky_headers(5, 2).len(), 2);
+        assert!(rbuf.compute_sticky_headers(0, 5).is_empty());
+
+        let py_src = "\
+class Service:
+    def handle(self, req):
+        if req:
+            return 200
+";
+        let pbuf = TextBuffer::from_text(PathBuf::from("svc.py"), py_src);
+        let py_headers = pbuf.compute_sticky_headers(3, 4);
+        assert_eq!(py_headers.len(), 2);
+        assert_eq!(py_headers[0].line_0, 0);
+        assert_eq!(py_headers[1].line_0, 1);
+    }
+
+    #[test]
+    fn test_local_history_store_persistence_dedup_and_cap() {
+        let unique = format!(
+            "rust_ai_ide_local_history_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp = std::env::temp_dir().join(unique);
+        let store = LocalHistoryStore::new(tmp.clone());
+        let file_path = tmp.join("src/main.rs");
+
+        assert!(store.record_snapshot(&file_path, "Initial", "fn main() {}\n").unwrap());
+        // Duplicate content against most recent snapshot is deduplicated
+        assert!(!store.record_snapshot(&file_path, "Duplicate", "fn main() {}\n").unwrap());
+        assert!(store
+            .record_snapshot(&file_path, "Added print", "fn main() {\n    println!(\"hi\");\n}\n")
+            .unwrap());
+
+        let list = store.list_snapshots(&file_path);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].label, "Added print");
+        assert_eq!(list[0].line_count, 3);
+        assert_eq!(list[1].label, "Initial");
+
+        let fetched = store.get_snapshot(&file_path, &list[1].id).unwrap();
+        assert_eq!(fetched.content, "fn main() {}\n");
+
+        // Cap at 30 entries
+        for idx in 0..35 {
+            store
+                .record_snapshot(&file_path, &format!("Rev {idx}"), &format!("v{idx}\n"))
+                .unwrap();
+        }
+        let capped = store.list_snapshots(&file_path);
+        assert_eq!(capped.len(), 30);
+        assert_eq!(capped[0].label, "Rev 34");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_reload_from_disk_clean_dirty_and_force() {
+        let unique = format!(
+            "rust_ai_ide_reload_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("watched.rs");
+        fs::write(&path, "line 1\nline 2\nline 3\n").unwrap();
+
+        let mut buf = TextBuffer::open(&path).unwrap();
+        buf.set_cursor(2, 5, false);
+        assert!(!buf.reload_from_disk().unwrap());
+
+        // External disk update while buffer is clean -> auto-reloads and clamps cursor
+        fs::write(&path, "short\n").unwrap();
+        assert!(buf.reload_from_disk().unwrap());
+        assert_eq!(buf.text(), "short\n");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (1, 0));
+        assert!(!buf.dirty);
+        assert!(!buf.external_modified_on_disk);
+
+        // Buffer becomes dirty; external disk edit should NOT clobber, sets external_modified_on_disk
+        buf.set_cursor(0, 5, false);
+        buf.insert_str_at_cursor("_local");
+        assert!(buf.dirty);
+        fs::write(&path, "external_v2\n").unwrap();
+        assert!(!buf.reload_from_disk().unwrap());
+        assert!(buf.external_modified_on_disk);
+        assert_eq!(buf.text(), "short_local\n");
+
+        // Force reload replaces content and pushes undo snapshot
+        assert!(buf.force_reload_from_disk().unwrap());
+        assert_eq!(buf.text(), "external_v2\n");
+        assert!(!buf.dirty);
+        assert!(!buf.external_modified_on_disk);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "short_local\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_workspace_file_watcher_detects_real_modification() {
+        let unique = format!(
+            "rust_ai_ide_watcher_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp = std::env::temp_dir().join(unique);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("target")).unwrap();
+        let watched_file = tmp.join("src/hello.rs");
+        fs::write(&watched_file, "fn main() {}\n").unwrap();
+
+        let woken = std::sync::Arc::new(AtomicBool::new(false));
+        let woken_cb = std::sync::Arc::clone(&woken);
+        let watcher = WorkspaceFileWatcher::start(
+            &tmp,
+            Some(std::sync::Arc::new(move || {
+                woken_cb.store(true, Ordering::Release);
+            })),
+        )
+        .unwrap();
+
+        // Give OS watcher a brief moment to register
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Ignored directory write should not show up in modified
+        fs::write(tmp.join("target/ignored.tmp"), "ignore").unwrap();
+        // Real source file modification
+        fs::write(&watched_file, "fn main() { println!(\"updated\"); }\n").unwrap();
+
+        let mut detected = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = watcher.poll_events() {
+                assert!(
+                    ev.modified
+                        .iter()
+                        .all(|p| !p.to_string_lossy().contains("ignored.tmp")),
+                    "ignored target/ paths must be filtered out"
+                );
+                if ev.modified.iter().any(|p| paths_equal_tree(p, &watched_file)) {
+                    detected = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+
+        assert!(detected, "WorkspaceFileWatcher should detect modification to src/hello.rs");
+        assert!(woken.load(Ordering::Acquire));
+
+        drop(watcher);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

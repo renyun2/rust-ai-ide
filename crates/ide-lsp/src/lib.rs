@@ -21,6 +21,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use url::Url;
 
+mod intelligence;
+pub use intelligence::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiagnosticSeverityLevel {
     Error,
@@ -105,6 +108,46 @@ pub enum LspNavEvent {
         info: Option<LspHoverInfo>,
         server_name: String,
     },
+    Completion {
+        request_id: u64,
+        path: PathBuf,
+        line_0: usize,
+        col_0: usize,
+        items: Vec<LspCompletionItem>,
+        server_name: String,
+    },
+    SignatureHelp {
+        request_id: u64,
+        path: PathBuf,
+        line_0: usize,
+        col_0: usize,
+        help: Option<LspSignatureHelp>,
+        server_name: String,
+    },
+    CodeActions {
+        request_id: u64,
+        path: PathBuf,
+        line_0: usize,
+        actions: Vec<LspCodeAction>,
+        server_name: String,
+    },
+    Rename {
+        request_id: u64,
+        edit: Option<LspWorkspaceEdit>,
+        server_name: String,
+    },
+    Formatting {
+        request_id: u64,
+        path: PathBuf,
+        edits: Vec<LspTextEdit>,
+        server_name: String,
+    },
+    InlayHints {
+        request_id: u64,
+        path: PathBuf,
+        hints: Vec<LspInlayHint>,
+        server_name: String,
+    },
     ServerReady {
         language: LanguageId,
         server_name: String,
@@ -140,6 +183,34 @@ enum PendingRpcKind {
         path: PathBuf,
         line_0: usize,
         col_0: usize,
+    },
+    Completion {
+        app_req_id: u64,
+        path: PathBuf,
+        line_0: usize,
+        col_0: usize,
+    },
+    SignatureHelp {
+        app_req_id: u64,
+        path: PathBuf,
+        line_0: usize,
+        col_0: usize,
+    },
+    CodeActions {
+        app_req_id: u64,
+        path: PathBuf,
+        line_0: usize,
+    },
+    Rename {
+        app_req_id: u64,
+    },
+    Formatting {
+        app_req_id: u64,
+        path: PathBuf,
+    },
+    InlayHints {
+        app_req_id: u64,
+        path: PathBuf,
     },
 }
 
@@ -191,6 +262,17 @@ impl LspManagedSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if is_node_lsp_server(binary_name) {
+            let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            if !existing.contains("--max-old-space-size") {
+                let capped = if existing.trim().is_empty() {
+                    "--max-old-space-size=1536".to_string()
+                } else {
+                    format!("{existing} --max-old-space-size=1536")
+                };
+                cmd.env("NODE_OPTIONS", capped);
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -346,6 +428,64 @@ impl LspManagedSession {
                                     info: parse_hover_result(&path, line_0, col_0, result_val),
                                     server_name: server_name_r.clone(),
                                 },
+                                PendingRpcKind::Completion {
+                                    app_req_id,
+                                    path,
+                                    line_0,
+                                    col_0,
+                                } => LspNavEvent::Completion {
+                                    request_id: app_req_id,
+                                    path,
+                                    line_0,
+                                    col_0,
+                                    items: parse_completion_result(result_val),
+                                    server_name: server_name_r.clone(),
+                                },
+                                PendingRpcKind::SignatureHelp {
+                                    app_req_id,
+                                    path,
+                                    line_0,
+                                    col_0,
+                                } => LspNavEvent::SignatureHelp {
+                                    request_id: app_req_id,
+                                    path,
+                                    line_0,
+                                    col_0,
+                                    help: parse_signature_help_result(result_val),
+                                    server_name: server_name_r.clone(),
+                                },
+                                PendingRpcKind::CodeActions {
+                                    app_req_id,
+                                    path,
+                                    line_0,
+                                } => LspNavEvent::CodeActions {
+                                    request_id: app_req_id,
+                                    path,
+                                    line_0,
+                                    actions: parse_code_actions_result(result_val),
+                                    server_name: server_name_r.clone(),
+                                },
+                                PendingRpcKind::Rename { app_req_id } => LspNavEvent::Rename {
+                                    request_id: app_req_id,
+                                    edit: parse_workspace_edit_result(result_val),
+                                    server_name: server_name_r.clone(),
+                                },
+                                PendingRpcKind::Formatting { app_req_id, path } => {
+                                    LspNavEvent::Formatting {
+                                        request_id: app_req_id,
+                                        path,
+                                        edits: parse_text_edits_result(result_val),
+                                        server_name: server_name_r.clone(),
+                                    }
+                                }
+                                PendingRpcKind::InlayHints { app_req_id, path } => {
+                                    LspNavEvent::InlayHints {
+                                        request_id: app_req_id,
+                                        path,
+                                        hints: parse_inlay_hints_result(result_val),
+                                        server_name: server_name_r.clone(),
+                                    }
+                                }
                             };
                             let _ = event_tx.send(LiveLspInternalEvent::Nav(nav_ev));
                             if let Some(cb) = &wakeup {
@@ -393,14 +533,96 @@ impl LspManagedSession {
             let _ = self.writer_tx.send(msg);
         } else {
             let mut q = self.pending_after_init.lock();
+            // Coalesce repeated didChange for the same URI while server is still booting
+            if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/didChange") {
+                if let Some(uri) = msg
+                    .get("params")
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(|u| u.as_str())
+                {
+                    if let Some(existing) = q.iter_mut().rev().find(|m| {
+                        m.get("method").and_then(|v| v.as_str()) == Some("textDocument/didChange")
+                            && m.get("params")
+                                .and_then(|p| p.get("textDocument"))
+                                .and_then(|td| td.get("uri"))
+                                .and_then(|u| u.as_str())
+                                == Some(uri)
+                    }) {
+                        *existing = msg;
+                        return;
+                    }
+                }
+            }
             if q.len() < 128 {
                 q.push(msg);
             }
         }
     }
 
+    fn record_pending_rpc(&self, rpc_id: u64, kind: PendingRpcKind) {
+        let mut superseded_ids: Vec<u64> = Vec::new();
+        {
+            let mut map = self.pending_rpcs.lock();
+            match &kind {
+                PendingRpcKind::Hover { .. } => {
+                    map.retain(|&id, k| {
+                        if matches!(k, PendingRpcKind::Hover { .. }) {
+                            superseded_ids.push(id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                PendingRpcKind::InlayHints { .. } => {
+                    map.retain(|&id, k| {
+                        if matches!(k, PendingRpcKind::InlayHints { .. }) {
+                            superseded_ids.push(id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                PendingRpcKind::Completion { .. } => {
+                    map.retain(|&id, k| {
+                        if matches!(k, PendingRpcKind::Completion { .. }) {
+                            superseded_ids.push(id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                _ => {}
+            }
+            if map.len() >= 64 {
+                let cutoff = rpc_id.saturating_sub(32);
+                map.retain(|&id, _| {
+                    if id < cutoff {
+                        superseded_ids.push(id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            map.insert(rpc_id, kind);
+        }
+        if self.is_initialized() {
+            for old_id in superseded_ids {
+                let _ = self.writer_tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancelRequest",
+                    "params": { "id": old_id }
+                }));
+            }
+        }
+    }
+
     fn ensure_doc_open(&mut self, path: &Path, lang: LanguageId, text: &str) {
-        if self.opened_docs.contains_key(path) {
+        if text.len() > MAX_LSP_SYNC_DOC_BYTES || self.opened_docs.contains_key(path) {
             return;
         }
         if let Ok(notif) = LspHub::build_did_open_notification(path, lang, 1, text) {
@@ -410,6 +632,9 @@ impl LspManagedSession {
     }
 
     fn notify_doc_change(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        if text.len() > MAX_LSP_SYNC_DOC_BYTES {
+            return;
+        }
         if let Some(ver) = self.opened_docs.get_mut(path) {
             *ver += 1;
             if let Ok(notif) = LspHub::build_did_change_notification(path, *ver, text) {
@@ -421,9 +646,20 @@ impl LspManagedSession {
     }
 
     fn notify_doc_save(&mut self, path: &Path, lang: LanguageId, text: &str) {
+        if text.len() > MAX_LSP_SYNC_DOC_BYTES {
+            return;
+        }
         self.ensure_doc_open(path, lang, text);
         if let Ok(notif) = LspHub::build_did_save_notification(path, Some(text.to_string())) {
             self.send_after_init(notif);
+        }
+    }
+
+    fn notify_doc_close(&mut self, path: &Path) {
+        if self.opened_docs.remove(path).is_some() {
+            if let Ok(notif) = LspHub::build_did_close_notification(path) {
+                self.send_after_init(notif);
+            }
         }
     }
 
@@ -444,9 +680,7 @@ impl LspManagedSession {
             .map(|l| char_col_to_utf16(l, col_0))
             .unwrap_or(col_0 as u32);
         if let Ok(req) = LspHub::build_goto_definition_request(rpc_id, path, line_0 as u32, utf16_col) {
-            self.pending_rpcs
-                .lock()
-                .insert(rpc_id, PendingRpcKind::Definition { app_req_id });
+            self.record_pending_rpc(rpc_id, PendingRpcKind::Definition { app_req_id });
             self.send_after_init(req);
             true
         } else {
@@ -478,9 +712,7 @@ impl LspManagedSession {
             utf16_col,
             include_declaration,
         ) {
-            self.pending_rpcs
-                .lock()
-                .insert(rpc_id, PendingRpcKind::References { app_req_id });
+            self.record_pending_rpc(rpc_id, PendingRpcKind::References { app_req_id });
             self.send_after_init(req);
             true
         } else {
@@ -505,13 +737,217 @@ impl LspManagedSession {
             .map(|l| char_col_to_utf16(l, col_0))
             .unwrap_or(col_0 as u32);
         if let Ok(req) = LspHub::build_hover_request(rpc_id, path, line_0 as u32, utf16_col) {
-            self.pending_rpcs.lock().insert(
+            self.record_pending_rpc(
                 rpc_id,
                 PendingRpcKind::Hover {
                     app_req_id,
                     path: path.to_path_buf(),
                     line_0,
                     col_0,
+                },
+            );
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_completion(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+        trigger_char: Option<&str>,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let utf16_col = text
+            .lines()
+            .nth(line_0)
+            .map(|l| char_col_to_utf16(l, col_0))
+            .unwrap_or(col_0 as u32);
+        if let Ok(req) =
+            LspHub::build_completion_request(rpc_id, path, line_0 as u32, utf16_col, trigger_char)
+        {
+            self.record_pending_rpc(
+                rpc_id,
+                PendingRpcKind::Completion {
+                    app_req_id,
+                    path: path.to_path_buf(),
+                    line_0,
+                    col_0,
+                },
+            );
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_signature_help(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let utf16_col = text
+            .lines()
+            .nth(line_0)
+            .map(|l| char_col_to_utf16(l, col_0))
+            .unwrap_or(col_0 as u32);
+        if let Ok(req) =
+            LspHub::build_signature_help_request(rpc_id, path, line_0 as u32, utf16_col)
+        {
+            self.record_pending_rpc(
+                rpc_id,
+                PendingRpcKind::SignatureHelp {
+                    app_req_id,
+                    path: path.to_path_buf(),
+                    line_0,
+                    col_0,
+                },
+            );
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_code_actions(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        end_line_0: usize,
+        end_col_0: usize,
+        text: &str,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let start_utf16 = text
+            .lines()
+            .nth(line_0)
+            .map(|l| char_col_to_utf16(l, col_0))
+            .unwrap_or(col_0 as u32);
+        let end_utf16 = text
+            .lines()
+            .nth(end_line_0)
+            .map(|l| char_col_to_utf16(l, end_col_0))
+            .unwrap_or(end_col_0 as u32);
+        if let Ok(req) = LspHub::build_code_action_request(
+            rpc_id,
+            path,
+            line_0 as u32,
+            start_utf16,
+            end_line_0 as u32,
+            end_utf16,
+        ) {
+            self.record_pending_rpc(
+                rpc_id,
+                PendingRpcKind::CodeActions {
+                    app_req_id,
+                    path: path.to_path_buf(),
+                    line_0,
+                },
+            );
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_rename(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+        new_name: &str,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let utf16_col = text
+            .lines()
+            .nth(line_0)
+            .map(|l| char_col_to_utf16(l, col_0))
+            .unwrap_or(col_0 as u32);
+        if let Ok(req) =
+            LspHub::build_rename_request(rpc_id, path, line_0 as u32, utf16_col, new_name)
+        {
+            self.record_pending_rpc(rpc_id, PendingRpcKind::Rename { app_req_id });
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_formatting(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        text: &str,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(req) = LspHub::build_formatting_request(rpc_id, path, tab_size, insert_spaces) {
+            self.record_pending_rpc(
+                rpc_id,
+                PendingRpcKind::Formatting {
+                    app_req_id,
+                    path: path.to_path_buf(),
+                },
+            );
+            self.send_after_init(req);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_inlay_hints(
+        &mut self,
+        app_req_id: u64,
+        path: &Path,
+        lang: LanguageId,
+        start_line_0: usize,
+        end_line_0: usize,
+        text: &str,
+    ) -> bool {
+        self.ensure_doc_open(path, lang, text);
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(req) = LspHub::build_inlay_hint_request(
+            rpc_id,
+            path,
+            start_line_0 as u32,
+            end_line_0 as u32,
+        ) {
+            self.record_pending_rpc(
+                rpc_id,
+                PendingRpcKind::InlayHints {
+                    app_req_id,
+                    path: path.to_path_buf(),
                 },
             );
             self.send_after_init(req);
@@ -537,6 +973,18 @@ impl Drop for LspManagedSession {
             "params": Value::Null
         }));
         if let Some(mut child) = self.child.lock().take() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let pid = child.id().to_string();
+                let mut tk = Command::new("taskkill");
+                tk.args(["/PID", &pid, "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = tk.status();
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -691,6 +1139,15 @@ impl LspHub {
         }
     }
 
+    pub fn notify_document_close(&mut self, path: &Path, lang: LanguageId) {
+        let key = Self::canonical_lsp_language(lang);
+        if let Some(session) = self.sessions.get_mut(&key) {
+            if session.is_alive() {
+                session.notify_doc_close(path);
+            }
+        }
+    }
+
     pub fn request_definition(
         &mut self,
         path: &Path,
@@ -743,6 +1200,130 @@ impl LspHub {
         self.next_nav_req_id += 1;
         let session = self.ensure_live_session(lang)?;
         if session.send_hover(app_req_id, path, lang, line_0, col_0, text) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn request_completion(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+        trigger_char: Option<&str>,
+    ) -> Option<u64> {
+        if !self.is_live_server_ready(lang) {
+            return None;
+        }
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_completion(app_req_id, path, lang, line_0, col_0, text, trigger_char) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn request_signature_help(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+    ) -> Option<u64> {
+        if !self.is_live_server_ready(lang) {
+            return None;
+        }
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_signature_help(app_req_id, path, lang, line_0, col_0, text) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_code_actions(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        end_line_0: usize,
+        end_col_0: usize,
+        text: &str,
+    ) -> Option<u64> {
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_code_actions(
+            app_req_id, path, lang, line_0, col_0, end_line_0, end_col_0, text,
+        ) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn request_rename(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        line_0: usize,
+        col_0: usize,
+        text: &str,
+        new_name: &str,
+    ) -> Option<u64> {
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_rename(app_req_id, path, lang, line_0, col_0, text, new_name) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn request_formatting(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        text: &str,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Option<u64> {
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_formatting(app_req_id, path, lang, text, tab_size, insert_spaces) {
+            Some(app_req_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn request_inlay_hints(
+        &mut self,
+        path: &Path,
+        lang: LanguageId,
+        start_line_0: usize,
+        end_line_0: usize,
+        text: &str,
+    ) -> Option<u64> {
+        if !self.is_live_server_ready(lang) {
+            return None;
+        }
+        let app_req_id = self.next_nav_req_id;
+        self.next_nav_req_id += 1;
+        let session = self.ensure_live_session(lang)?;
+        if session.send_inlay_hints(app_req_id, path, lang, start_line_0, end_line_0, text) {
             Some(app_req_id)
         } else {
             None
@@ -972,12 +1553,61 @@ impl LspHub {
             params_val["rootUri"] = json!(root_uri);
         }
         params_val["capabilities"]["textDocument"] = json!({
-            "completion": { "completionItem": { "snippetSupport": true } },
-            "hover": { "contentFormat": ["markdown", "plaintext"] },
+            "synchronization": {
+                "dynamicRegistration": false,
+                "didSave": true
+            },
+            "completion": {
+                "dynamicRegistration": false,
+                "completionItem": {
+                    "snippetSupport": true,
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "resolveSupport": { "properties": ["documentation", "detail"] }
+                }
+            },
+            "hover": {
+                "dynamicRegistration": false,
+                "contentFormat": ["markdown", "plaintext"]
+            },
+            "signatureHelp": {
+                "dynamicRegistration": false,
+                "signatureInformation": {
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "parameterInformation": { "labelOffsetSupport": true },
+                    "activeParameterSupport": true
+                }
+            },
             "definition": { "linkSupport": true },
             "references": { "dynamicRegistration": false },
-            "inlayHint": { "dynamicRegistration": false },
-            "codeAction": { "codeActionLiteralSupport": true },
+            "codeAction": {
+                "dynamicRegistration": false,
+                "codeActionLiteralSupport": {
+                    "codeActionKind": {
+                        "valueSet": [
+                            "",
+                            "quickfix",
+                            "refactor",
+                            "refactor.extract",
+                            "refactor.inline",
+                            "refactor.rewrite",
+                            "source",
+                            "source.organizeImports",
+                            "source.fixAll"
+                        ]
+                    }
+                },
+                "isPreferredSupport": true
+            },
+            "rename": {
+                "dynamicRegistration": false,
+                "prepareSupport": false
+            },
+            "formatting": {
+                "dynamicRegistration": false
+            },
+            "inlayHint": {
+                "dynamicRegistration": false
+            },
             "publishDiagnostics": { "relatedInformation": true }
         });
 
@@ -1141,6 +1771,148 @@ impl LspHub {
         }))
     }
 
+    /// 构造标准 LSP `textDocument/completion` 智能补全请求包
+    pub fn build_completion_request(
+        request_id: u64,
+        path: &Path,
+        line_0: u32,
+        col_0: u32,
+        trigger_char: Option<&str>,
+    ) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        let context = if let Some(ch) = trigger_char {
+            json!({
+                "triggerKind": 2,
+                "triggerCharacter": ch
+            })
+        } else {
+            json!({
+                "triggerKind": 1
+            })
+        };
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": uri.as_str() },
+                "position": { "line": line_0, "character": col_0 },
+                "context": context
+            }
+        }))
+    }
+
+    /// 构造标准 LSP `textDocument/signatureHelp` 函数签名提示请求包
+    pub fn build_signature_help_request(
+        request_id: u64,
+        path: &Path,
+        line_0: u32,
+        col_0: u32,
+    ) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/signatureHelp",
+            "params": {
+                "textDocument": { "uri": uri.as_str() },
+                "position": { "line": line_0, "character": col_0 }
+            }
+        }))
+    }
+
+    /// 构造标准 LSP `textDocument/codeAction` 快速修复与重构请求包
+    pub fn build_code_action_request(
+        request_id: u64,
+        path: &Path,
+        start_line_0: u32,
+        start_col_0: u32,
+        end_line_0: u32,
+        end_col_0: u32,
+    ) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri.as_str() },
+                "range": {
+                    "start": { "line": start_line_0, "character": start_col_0 },
+                    "end": { "line": end_line_0, "character": end_col_0 }
+                },
+                "context": {
+                    "diagnostics": []
+                }
+            }
+        }))
+    }
+
+    /// 构造标准 LSP `textDocument/rename` 跨文件符号重命名请求包
+    pub fn build_rename_request(
+        request_id: u64,
+        path: &Path,
+        line_0: u32,
+        col_0: u32,
+        new_name: &str,
+    ) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri.as_str() },
+                "position": { "line": line_0, "character": col_0 },
+                "newName": new_name
+            }
+        }))
+    }
+
+    /// 构造标准 LSP `textDocument/formatting` 文档格式化请求包
+    pub fn build_formatting_request(
+        request_id: u64,
+        path: &Path,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/formatting",
+            "params": {
+                "textDocument": { "uri": uri.as_str() },
+                "options": {
+                    "tabSize": tab_size,
+                    "insertSpaces": insert_spaces
+                }
+            }
+        }))
+    }
+
+    /// 构造标准 LSP `textDocument/inlayHint` 内联类型与参数提示请求包
+    pub fn build_inlay_hint_request(
+        request_id: u64,
+        path: &Path,
+        start_line_0: u32,
+        end_line_0: u32,
+    ) -> Result<Value> {
+        let uri = path_to_file_url(path)?;
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri.as_str() },
+                "range": {
+                    "start": { "line": start_line_0, "character": 0 },
+                    "end": { "line": end_line_0, "character": 10000 }
+                }
+            }
+        }))
+    }
+
     /// 解析 LSP `textDocument/publishDiagnostics` 通知并转换为 IDE 统一诊断结构
     pub fn parse_publish_diagnostics_message(msg: &Value) -> Result<Option<(PathBuf, Vec<IdeDiagnostic>)>> {
         if msg.get("method").and_then(|m| m.as_str()) != Some("textDocument/publishDiagnostics") {
@@ -1215,6 +1987,21 @@ impl LspStdioClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let bin_name_for_env = binary_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if is_node_lsp_server(bin_name_for_env) {
+            let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            if !existing.contains("--max-old-space-size") {
+                let capped = if existing.trim().is_empty() {
+                    "--max-old-space-size=1536".to_string()
+                } else {
+                    format!("{existing} --max-old-space-size=1536")
+                };
+                cmd.env("NODE_OPTIONS", capped);
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -1274,6 +2061,18 @@ impl LspStdioClient {
             "method": "exit",
             "params": null
         }));
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let pid = self.child.id().to_string();
+            let mut tk = Command::new("taskkill");
+            tk.args(["/PID", &pid, "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let _ = tk.status();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -2027,14 +2826,28 @@ fn find_typescript_tsdk(workspace_root: &Path) -> Option<String> {
     None
 }
 
+const MAX_LSP_SYNC_DOC_BYTES: usize = 512 * 1024;
+
+fn is_node_lsp_server(binary_name: &str) -> bool {
+    let lower = binary_name.to_ascii_lowercase();
+    lower.starts_with("vue-language-server")
+        || lower.starts_with("vtsls")
+        || lower.starts_with("typescript-language-server")
+        || lower.starts_with("svelteserver")
+        || lower.starts_with("astro-ls")
+}
+
 fn build_framework_lsp_init_options(language: LanguageId, workspace_root: &Path) -> Option<Value> {
     match language {
         LanguageId::Vue => {
             let mut opts = json!({
-                "vue": { "hybridMode": false }
+                "vue": { "hybridMode": false },
+                "typescript": {
+                    "tsserver": { "maxTsServerMemory": 1536 }
+                }
             });
             if let Some(tsdk) = find_typescript_tsdk(workspace_root) {
-                opts["typescript"] = json!({ "tsdk": tsdk });
+                opts["typescript"]["tsdk"] = json!(tsdk);
             }
             Some(opts)
         }
@@ -2386,5 +3199,60 @@ mod tests {
         let u16_col = char_col_to_utf16(line, foo_char_col);
         assert_eq!(u16_col as usize, foo_char_col + 1);
         assert_eq!(utf16_col_to_char(line, u16_col as usize), foo_char_col);
+    }
+
+    #[test]
+    fn test_initialize_capabilities_and_intelligence_request_builders() {
+        let init = LspHub::build_initialize_request(1, "file:///D:/work/demo");
+        let td_caps = &init["params"]["capabilities"]["textDocument"];
+        assert!(td_caps.get("completion").is_some());
+        assert!(td_caps.get("signatureHelp").is_some());
+        assert!(td_caps.get("codeAction").is_some());
+        assert!(td_caps.get("rename").is_some());
+        assert!(td_caps.get("formatting").is_some());
+        assert!(td_caps.get("inlayHint").is_some());
+
+        let p = Path::new("D:/work/demo/src/main.rs");
+
+        let comp = LspHub::build_completion_request(10, p, 4, 12, Some(".")).unwrap();
+        assert_eq!(comp["method"], "textDocument/completion");
+        assert_eq!(comp["params"]["position"]["line"], 4);
+        assert_eq!(comp["params"]["position"]["character"], 12);
+        assert_eq!(comp["params"]["context"]["triggerKind"], 2);
+        assert_eq!(comp["params"]["context"]["triggerCharacter"], ".");
+
+        let comp_invoked = LspHub::build_completion_request(11, p, 1, 2, None).unwrap();
+        assert_eq!(comp_invoked["params"]["context"]["triggerKind"], 1);
+
+        let sig = LspHub::build_signature_help_request(12, p, 8, 20).unwrap();
+        assert_eq!(sig["method"], "textDocument/signatureHelp");
+        assert_eq!(sig["params"]["position"]["line"], 8);
+
+        let ca = LspHub::build_code_action_request(13, p, 5, 0, 5, 18).unwrap();
+        assert_eq!(ca["method"], "textDocument/codeAction");
+        assert_eq!(ca["params"]["range"]["start"]["line"], 5);
+        assert_eq!(ca["params"]["range"]["end"]["character"], 18);
+
+        let ren = LspHub::build_rename_request(14, p, 3, 6, "renamed_var").unwrap();
+        assert_eq!(ren["method"], "textDocument/rename");
+        assert_eq!(ren["params"]["newName"], "renamed_var");
+
+        let fmt = LspHub::build_formatting_request(15, p, 4, true).unwrap();
+        assert_eq!(fmt["method"], "textDocument/formatting");
+        assert_eq!(fmt["params"]["options"]["tabSize"], 4);
+        assert_eq!(fmt["params"]["options"]["insertSpaces"], true);
+
+        let hints = LspHub::build_inlay_hint_request(16, p, 0, 120).unwrap();
+        assert_eq!(hints["method"], "textDocument/inlayHint");
+        assert_eq!(hints["params"]["range"]["start"]["line"], 0);
+        assert_eq!(hints["params"]["range"]["end"]["line"], 120);
+
+        // Vue LSP init options include tsserver memory ceiling & node server classification
+        let vue_opts = build_framework_lsp_init_options(LanguageId::Vue, Path::new(".")).unwrap();
+        assert_eq!(vue_opts["vue"]["hybridMode"], false);
+        assert_eq!(vue_opts["typescript"]["tsserver"]["maxTsServerMemory"], 1536);
+        assert!(is_node_lsp_server("vue-language-server.cmd"));
+        assert!(is_node_lsp_server("vtsls.cmd"));
+        assert!(!is_node_lsp_server("rust-analyzer.exe"));
     }
 }

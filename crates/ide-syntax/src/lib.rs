@@ -7,7 +7,8 @@ pub use nav::{
     component_name_from_path, extract_es_imports, extract_file_definitions,
     extract_file_definitions_with_path, extract_import_hints, find_enclosing_local_definition,
     find_symbol_references_in_source, highlight_code_snippet_for_lang, highlight_line_in_source,
-    import_specifier_at_line_col, kebab_to_pascal, navigable_symbol_at_line_col, pascal_to_kebab,
+    highlight_lines_in_source, import_specifier_at_line_col, kebab_to_pascal,
+    navigable_symbol_at_line_col, pascal_to_kebab,
     score_definition_for_context, EsImportBinding, SymbolAccessKind, SymbolDefKind,
     SymbolDefinition, SymbolReferenceHit, SymbolUsageContext,
 };
@@ -376,9 +377,840 @@ pub fn highlight_line(line: &str, lang: LanguageId) -> Vec<HighlightSpan> {
     highlight_line_with_state(line, lang, &mut state)
 }
 
-/// 仅推进跨行高亮状态机（用于可视区域之前的行快速同步 `<script>`/`<style>`/多行注释状态）
+/// 仅推进跨行高亮状态机（零堆分配字节级扫描，用于可视区域之前的行与工作区索引快速同步 `<script>`/`<style>`/多行注释状态）
 pub fn advance_highlight_state(line: &str, lang: LanguageId, state: &mut HighlightState) {
-    let _ = highlight_line_with_state(line, lang, state);
+    if line.is_empty() || line.len() > 16 * 1024 {
+        return;
+    }
+    match lang {
+        LanguageId::Markdown
+        | LanguageId::Toml
+        | LanguageId::Yaml
+        | LanguageId::Sql
+        | LanguageId::PlainText
+        | LanguageId::Python
+        | LanguageId::Shell => {}
+        LanguageId::Vue | LanguageId::Svelte | LanguageId::Astro | LanguageId::Html => {
+            advance_sfc_or_html_state(line, lang, state);
+        }
+        LanguageId::Xml => advance_markup_state(line, lang, state),
+        LanguageId::Json => advance_json_state(line, state),
+        LanguageId::Css => advance_css_state(line, state),
+        _ => advance_code_state(line, lang, state),
+    }
+}
+
+fn advance_template_string_bytes(bytes: &[u8], mut i: usize, lang: LanguageId) -> (usize, bool) {
+    let is_js_ts = matches!(lang, LanguageId::TypeScript | LanguageId::JavaScript);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if is_js_ts && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'`' {
+            return (i + 1, true);
+        }
+        i += 1;
+    }
+    (i, false)
+}
+
+fn is_jsx_tag_start_bytes(bytes: &[u8], idx: usize) -> bool {
+    if idx + 1 >= bytes.len() {
+        return false;
+    }
+    let next = bytes[idx + 1];
+    if next == b'>' || next == b'/' {
+        return true;
+    }
+    if !next.is_ascii_alphabetic() && next != b'_' {
+        return false;
+    }
+    let mut prev_pos = idx;
+    let mut prev_non_ws = None;
+    while prev_pos > 0 {
+        prev_pos -= 1;
+        if !bytes[prev_pos].is_ascii_whitespace() {
+            prev_non_ws = Some(prev_pos);
+            break;
+        }
+    }
+    let allowed_context = match prev_non_ws {
+        None => true,
+        Some(p) => {
+            let ch = bytes[p];
+            if matches!(
+                ch,
+                b'=' | b'(' | b'[' | b'{' | b',' | b':' | b'?' | b'!' | b'&' | b'|' | b'>' | b';'
+            ) {
+                true
+            } else if ch.is_ascii_alphabetic() {
+                let mut w_start = p;
+                while w_start > 0
+                    && (bytes[w_start - 1].is_ascii_alphanumeric() || bytes[w_start - 1] == b'_')
+                {
+                    w_start -= 1;
+                }
+                matches!(
+                    &bytes[w_start..=p],
+                    b"return" | b"yield" | b"await" | b"case" | b"default"
+                )
+            } else {
+                false
+            }
+        }
+    };
+    if !allowed_context {
+        return false;
+    }
+    let mut j = idx + 1;
+    while j < bytes.len()
+        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.' | b'-' | b':'))
+    {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'>' && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
+        return false;
+    }
+    j >= bytes.len() || bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'>' | b'/')
+}
+
+fn advance_code_state(line: &str, lang: LanguageId, state: &mut HighlightState) {
+    if line.is_empty() {
+        return;
+    }
+    let mut rest = line;
+    let slash_comments = uses_slash_comments(lang);
+    let hash_comments = uses_hash_comments(lang);
+
+    if state.in_block_comment && slash_comments {
+        if let Some(end_rel) = rest.find("*/") {
+            state.in_block_comment = false;
+            rest = &rest[end_rel + 2..];
+            if rest.is_empty() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+
+    if state.in_template_string
+        && matches!(lang, LanguageId::TypeScript | LanguageId::JavaScript | LanguageId::Go)
+    {
+        let (consumed, closed) = advance_template_string_bytes(rest.as_bytes(), 0, lang);
+        state.in_template_string = !closed;
+        if consumed >= rest.len() {
+            return;
+        }
+        rest = &rest[consumed..];
+    }
+
+    let trimmed = rest.trim_start();
+    if (slash_comments
+        && (trimmed.starts_with("//") || is_block_comment_continuation(trimmed, lang)))
+        || (hash_comments && trimmed.starts_with('#'))
+    {
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") && slash_comments {
+            state.in_block_comment = true;
+        }
+        return;
+    }
+
+    if lang == LanguageId::Rust && (trimmed.starts_with("#[") || trimmed.starts_with("#![")) {
+        return;
+    }
+    if matches!(lang, LanguageId::C | LanguageId::Cpp) && trimmed.starts_with('#') {
+        return;
+    }
+    if lang == LanguageId::CSharp
+        && trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && trimmed.len() > 2
+    {
+        return;
+    }
+    if matches!(lang, LanguageId::Python | LanguageId::TypeScript)
+        && trimmed.starts_with('@')
+        && !trimmed.contains('(')
+    {
+        return;
+    }
+
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let is_js_ts = matches!(lang, LanguageId::TypeScript | LanguageId::JavaScript);
+
+    if is_js_ts && state.open_markup_tag != OpenMarkupTagKind::None {
+        let (next_i, _) = advance_markup_tag_body_bytes(bytes, 0, lang, state);
+        i = next_i;
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && slash_comments && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'/' {
+                break;
+            }
+            if next == b'*' {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    state.in_block_comment = true;
+                    break;
+                }
+                continue;
+            }
+        }
+        if b == b'#' && hash_comments {
+            break;
+        }
+        if b == b'<' && is_js_ts && is_jsx_tag_start_bytes(bytes, i) {
+            let (next_i, _) = advance_markup_tag_bytes(bytes, i, lang, state);
+            i = next_i;
+            continue;
+        }
+        if b == b'\'' && lang == LanguageId::Rust {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < bytes.len() && j <= i + 10 && bytes[j] != b'\'' && !bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'`'
+            && matches!(
+                lang,
+                LanguageId::TypeScript | LanguageId::JavaScript | LanguageId::Go | LanguageId::Shell
+            )
+        {
+            let (next_i, closed) = advance_template_string_bytes(bytes, i + 1, lang);
+            if !closed
+                && matches!(lang, LanguageId::TypeScript | LanguageId::JavaScript | LanguageId::Go)
+            {
+                state.in_template_string = true;
+            }
+            i = next_i;
+            continue;
+        }
+        if b == b'"' || (b == b'\'' && lang != LanguageId::Rust) {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn advance_json_state(line: &str, state: &mut HighlightState) {
+    let mut rest = line;
+    if state.in_block_comment {
+        if let Some(end_rel) = rest.find("*/") {
+            state.in_block_comment = false;
+            rest = &rest[end_rel + 2..];
+            if rest.is_empty() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    let trimmed = rest.trim_start();
+    if trimmed.starts_with("//") || is_block_comment_continuation(trimmed, LanguageId::Json) {
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+            state.in_block_comment = true;
+        }
+    }
+}
+
+fn advance_css_state(line: &str, state: &mut HighlightState) {
+    let mut rest = line;
+    if state.in_block_comment {
+        if let Some(end_rel) = rest.find("*/") {
+            state.in_block_comment = false;
+            rest = &rest[end_rel + 2..];
+            if rest.is_empty() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    let trimmed = rest.trim_start();
+    if trimmed.starts_with("//") || is_block_comment_continuation(trimmed, LanguageId::Css) {
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+            state.in_block_comment = true;
+        }
+        return;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                state.in_block_comment = true;
+                break;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn advance_sfc_or_html_state(line: &str, lang: LanguageId, state: &mut HighlightState) {
+    let trimmed = line.trim();
+
+    if lang == LanguageId::Astro
+        && !state.astro_frontmatter_done
+        && state.section == MarkupSection::Markup
+        && !state.seen_non_empty
+        && trimmed == "---"
+    {
+        state.seen_non_empty = true;
+        state.section = MarkupSection::AstroFrontmatter;
+        return;
+    }
+
+    if state.section == MarkupSection::AstroFrontmatter {
+        if !state.in_block_comment && !state.in_template_string && trimmed == "---" {
+            state.section = MarkupSection::Markup;
+            state.astro_frontmatter_done = true;
+            return;
+        }
+        advance_code_state(line, LanguageId::TypeScript, state);
+        return;
+    }
+
+    if !trimmed.is_empty() {
+        state.seen_non_empty = true;
+    }
+
+    if matches!(
+        state.section,
+        MarkupSection::ScriptTs | MarkupSection::ScriptJs
+    ) {
+        let script_lang = if state.section == MarkupSection::ScriptTs {
+            LanguageId::TypeScript
+        } else {
+            LanguageId::JavaScript
+        };
+        if !state.in_block_comment && !state.in_template_string {
+            if let Some(close_pos) = find_ascii_ci(line, "</script") {
+                advance_code_state(&line[..close_pos], script_lang, state);
+                state.section = MarkupSection::Markup;
+                state.in_block_comment = false;
+                state.in_template_string = false;
+                state.open_markup_tag = OpenMarkupTagKind::None;
+                state.markup_attr_quote = MarkupAttrQuote::None;
+                state.markup_last_attr_was_directive = false;
+                state.markup_pending_lang_attr = false;
+                advance_sfc_or_html_state(&line[close_pos..], lang, state);
+                return;
+            }
+        }
+        advance_code_state(line, script_lang, state);
+        return;
+    }
+
+    if state.section == MarkupSection::Style {
+        if !state.in_block_comment {
+            if let Some(close_pos) = find_ascii_ci(line, "</style") {
+                advance_css_state(&line[..close_pos], state);
+                state.section = MarkupSection::Markup;
+                state.in_block_comment = false;
+                advance_sfc_or_html_state(&line[close_pos..], lang, state);
+                return;
+            }
+        }
+        advance_css_state(line, state);
+        return;
+    }
+
+    advance_markup_state(line, lang, state);
+}
+
+fn advance_markup_state(line: &str, lang: LanguageId, state: &mut HighlightState) {
+    let mut rest = line;
+    if state.in_html_comment {
+        if let Some(end_rel) = rest.find("-->") {
+            state.in_html_comment = false;
+            rest = &rest[end_rel + 3..];
+            if rest.is_empty() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+
+    if state.open_markup_tag != OpenMarkupTagKind::None {
+        let (next_i, entered_section) = advance_markup_tag_body_bytes(bytes, 0, lang, state);
+        i = next_i;
+        if entered_section && i < bytes.len() {
+            advance_sfc_or_html_state(&rest[i..], lang, state);
+            return;
+        }
+    }
+
+    if state.in_mustache && matches!(lang, LanguageId::Vue | LanguageId::Html) {
+        while i + 1 < bytes.len() && !(bytes[i] == b'}' && bytes[i + 1] == b'}') {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'}' && bytes[i + 1] == b'}' {
+            state.in_mustache = false;
+            i += 2;
+        } else {
+            return;
+        }
+    }
+
+    if state.brace_expr_depth > 0 && matches!(lang, LanguageId::Svelte | LanguageId::Astro) {
+        let mut depth = state.brace_expr_depth as usize;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth == 0 && i < bytes.len() && bytes[i] == b'}' {
+            state.brace_expr_depth = 0;
+            i += 1;
+        } else {
+            state.brace_expr_depth = depth as u16;
+            return;
+        }
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            if i + 3 < bytes.len()
+                && bytes[i + 1] == b'!'
+                && bytes[i + 2] == b'-'
+                && bytes[i + 3] == b'-'
+            {
+                i += 4;
+                let mut closed = false;
+                while i + 2 < bytes.len() {
+                    if bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2] == b'>' {
+                        i += 3;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    state.in_html_comment = true;
+                    break;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/' || bytes[i + 1] == b'>')
+            {
+                let (next_i, entered_section) = advance_markup_tag_bytes(bytes, i, lang, state);
+                i = next_i;
+                if entered_section && i < bytes.len() {
+                    advance_sfc_or_html_state(&rest[i..], lang, state);
+                    break;
+                }
+                continue;
+            }
+        }
+        if b == b'{' {
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'{'
+                && matches!(lang, LanguageId::Vue | LanguageId::Html)
+            {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'}' && bytes[i + 1] == b'}') {
+                    i += 1;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'}' && bytes[i + 1] == b'}' {
+                    i += 2;
+                } else {
+                    state.in_mustache = true;
+                    break;
+                }
+                continue;
+            }
+            if matches!(lang, LanguageId::Svelte | LanguageId::Astro) {
+                i += 1;
+                if lang == LanguageId::Svelte
+                    && i < bytes.len()
+                    && matches!(bytes[i], b'#' | b':' | b'/' | b'@')
+                {
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    match bytes[i] {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if depth == 0 && i < bytes.len() && bytes[i] == b'}' {
+                    i += 1;
+                } else {
+                    state.brace_expr_depth = depth as u16;
+                    break;
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_ts_lang_bytes(val: &[u8]) -> bool {
+    let mut start = 0;
+    let mut end = val.len();
+    while start < end && val[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && val[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let s = &val[start..end];
+    s.eq_ignore_ascii_case(b"ts")
+        || s.eq_ignore_ascii_case(b"tsx")
+        || s.eq_ignore_ascii_case(b"typescript")
+}
+
+fn is_framework_directive_bytes(attr: &[u8]) -> bool {
+    if attr.is_empty() {
+        return false;
+    }
+    matches!(attr[0], b'@' | b':' | b'#' | b'*')
+        || (attr[0] == b'(' && attr[attr.len() - 1] == b')')
+        || (attr[0] == b'[' && attr[attr.len() - 1] == b']')
+        || attr.starts_with(b"v-")
+        || attr.starts_with(b"on:")
+        || attr.starts_with(b"bind:")
+        || attr.starts_with(b"class:")
+        || attr.starts_with(b"style:")
+        || attr.starts_with(b"use:")
+        || attr.starts_with(b"transition:")
+        || attr.starts_with(b"in:")
+        || attr.starts_with(b"out:")
+        || attr.starts_with(b"animate:")
+        || attr.starts_with(b"let:")
+        || attr.starts_with(b"client:")
+        || attr.starts_with(b"set:")
+        || attr.starts_with(b"is:")
+        || attr.starts_with(b"define:")
+}
+
+fn advance_markup_tag_bytes(
+    bytes: &[u8],
+    mut i: usize,
+    lang: LanguageId,
+    state: &mut HighlightState,
+) -> (usize, bool) {
+    i += 1;
+    let is_closing = i < bytes.len() && bytes[i] == b'/';
+    if is_closing {
+        i += 1;
+    }
+    let tag_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
+    {
+        i += 1;
+    }
+    let mut open_kind = OpenMarkupTagKind::Generic;
+    if i > tag_start
+        && !is_closing
+        && matches!(
+            lang,
+            LanguageId::Vue | LanguageId::Svelte | LanguageId::Astro | LanguageId::Html
+        )
+    {
+        let tag_name = &bytes[tag_start..i];
+        if tag_name.eq_ignore_ascii_case(b"script") {
+            open_kind = OpenMarkupTagKind::ScriptJs;
+        } else if tag_name.eq_ignore_ascii_case(b"style") {
+            open_kind = OpenMarkupTagKind::Style;
+        }
+    }
+    state.open_markup_tag = open_kind;
+    state.markup_attr_quote = MarkupAttrQuote::None;
+    state.markup_last_attr_was_directive = false;
+    state.markup_pending_lang_attr = false;
+    advance_markup_tag_body_bytes(bytes, i, lang, state)
+}
+
+fn advance_markup_quoted_attr_bytes(
+    bytes: &[u8],
+    mut i: usize,
+    quote: u8,
+    include_open_quote: bool,
+    is_directive: bool,
+    state: &mut HighlightState,
+) -> usize {
+    if include_open_quote {
+        i += 1;
+    }
+    let inner_start = i;
+    while i < bytes.len() && bytes[i] != quote {
+        if bytes[i] == b'\\' {
+            i += 1;
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    let inner_end = i;
+    let closed = i < bytes.len() && bytes[i] == quote;
+    if closed {
+        i += 1;
+    }
+    if state.markup_pending_lang_attr
+        && state.open_markup_tag == OpenMarkupTagKind::ScriptJs
+        && is_ts_lang_bytes(&bytes[inner_start..inner_end])
+    {
+        state.open_markup_tag = OpenMarkupTagKind::ScriptTs;
+    }
+    if closed {
+        state.markup_attr_quote = MarkupAttrQuote::None;
+        state.markup_last_attr_was_directive = false;
+        state.markup_pending_lang_attr = false;
+    } else {
+        state.markup_attr_quote = match (quote, is_directive) {
+            (b'"', true) => MarkupAttrQuote::DirectiveDouble,
+            (b'\'', true) => MarkupAttrQuote::DirectiveSingle,
+            (b'"', false) => MarkupAttrQuote::Double,
+            _ => MarkupAttrQuote::Single,
+        };
+    }
+    i
+}
+
+fn advance_markup_tag_body_bytes(
+    bytes: &[u8],
+    mut i: usize,
+    lang: LanguageId,
+    state: &mut HighlightState,
+) -> (usize, bool) {
+    if state.markup_attr_quote != MarkupAttrQuote::None {
+        let (quote, is_directive) = match state.markup_attr_quote {
+            MarkupAttrQuote::Double => (b'"', false),
+            MarkupAttrQuote::Single => (b'\'', false),
+            MarkupAttrQuote::DirectiveDouble => (b'"', true),
+            MarkupAttrQuote::DirectiveSingle => (b'\'', true),
+            MarkupAttrQuote::None => (b'"', false),
+        };
+        i = advance_markup_quoted_attr_bytes(bytes, i, quote, false, is_directive, state);
+        if state.markup_attr_quote != MarkupAttrQuote::None {
+            return (i, false);
+        }
+    }
+
+    let mut last_non_ws_was_slash = false;
+    while i < bytes.len() && bytes[i] != b'>' {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'{' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            state.markup_last_attr_was_directive = false;
+            state.markup_pending_lang_attr = false;
+            last_non_ws_was_slash = false;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let is_dir = state.markup_last_attr_was_directive
+                && matches!(
+                    lang,
+                    LanguageId::Vue
+                        | LanguageId::Svelte
+                        | LanguageId::Astro
+                        | LanguageId::Html
+                        | LanguageId::TypeScript
+                        | LanguageId::JavaScript
+                );
+            i = advance_markup_quoted_attr_bytes(bytes, i, b, true, is_dir, state);
+            last_non_ws_was_slash = false;
+            if state.markup_attr_quote != MarkupAttrQuote::None {
+                return (i, false);
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic()
+            || matches!(b, b'@' | b':' | b'#' | b'_' | b'$' | b'*' | b'(' | b'[')
+        {
+            let a_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(
+                        bytes[i],
+                        b'-' | b'_' | b':' | b'@' | b'#' | b'.' | b'[' | b']' | b'(' | b')' | b'*'
+                    ))
+            {
+                i += 1;
+            }
+            let attr = &bytes[a_start..i];
+            state.markup_last_attr_was_directive = is_framework_directive_bytes(attr);
+            state.markup_pending_lang_attr = attr.eq_ignore_ascii_case(b"lang");
+            last_non_ws_was_slash = false;
+            continue;
+        }
+        if b != b'=' {
+            state.markup_last_attr_was_directive = false;
+            state.markup_pending_lang_attr = false;
+        }
+        last_non_ws_was_slash = b == b'/';
+        i += 1;
+    }
+
+    let mut entered_section = false;
+    if i < bytes.len() && bytes[i] == b'>' {
+        i += 1;
+        if !last_non_ws_was_slash && lang != LanguageId::Xml {
+            match state.open_markup_tag {
+                OpenMarkupTagKind::ScriptTs => {
+                    state.section = MarkupSection::ScriptTs;
+                    entered_section = true;
+                }
+                OpenMarkupTagKind::ScriptJs => {
+                    state.section = MarkupSection::ScriptJs;
+                    entered_section = true;
+                }
+                OpenMarkupTagKind::Style => {
+                    state.section = MarkupSection::Style;
+                    entered_section = true;
+                }
+                OpenMarkupTagKind::Generic | OpenMarkupTagKind::None => {}
+            }
+        }
+        state.open_markup_tag = OpenMarkupTagKind::None;
+        state.markup_last_attr_was_directive = false;
+        state.markup_pending_lang_attr = false;
+    }
+    (i, entered_section)
 }
 
 /// 带跨行状态的单行语法高亮（支持 Vue / Svelte / Astro / HTML 嵌入式区块与多行注释）
@@ -389,12 +1221,6 @@ pub fn highlight_line_with_state(
 ) -> Vec<HighlightSpan> {
     if line.is_empty() {
         return Vec::new();
-    }
-    if line.len() > 16 * 1024 {
-        return vec![HighlightSpan {
-            text: line.to_string(),
-            kind: TokenKind::Plain,
-        }];
     }
     // 超长单行保护：避免对数兆字节单行执行全量字符拆分与正则/词法分配
     if line.len() > 16 * 1024 {
@@ -2579,6 +3405,12 @@ pub fn extract_structure_symbols(source: &str, lang: LanguageId) -> Vec<Structur
     let mut seen_non_empty = false;
 
     for (line_idx, raw_line) in source.lines().enumerate() {
+        if symbols.len() >= 512 {
+            break;
+        }
+        if raw_line.len() > 4096 {
+            continue;
+        }
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -4233,5 +5065,92 @@ const count = ref<number>(0)
         assert!(tsx_ml_spans[2]
             .iter()
             .any(|s| s.text == "\"ok\"" && s.kind == TokenKind::String));
+    }
+
+    #[test]
+    fn test_zero_alloc_advance_highlight_state_parity_and_vue_scope_filtering() {
+        let samples: &[(LanguageId, &str)] = &[
+            (
+                LanguageId::Vue,
+                concat!(
+                    "<template>\n",
+                    "  <!-- multi-line\n",
+                    "       html comment -->\n",
+                    "  <UserCard\n",
+                    "    :title=\"pageTitle\"\n",
+                    "    v-model=\"formState\"\n",
+                    "  />\n",
+                    "  <div>\n",
+                    "    {{\n",
+                    "      count + 1\n",
+                    "    }}\n",
+                    "  </div>\n",
+                    "</template>\n",
+                    "<script\n",
+                    "  setup\n",
+                    "  lang=\"ts\"\n",
+                    ">\n",
+                    "/* block\n",
+                    "   comment */\n",
+                    "const count = ref(0)\n",
+                    "const tmpl = `hello\n",
+                    "  ${count.value}\n",
+                    "  world`\n",
+                    "function update() {\n",
+                    "  const innerTemp = 123\n",
+                    "  return innerTemp\n",
+                    "}\n",
+                    "</script>\n",
+                    "<style scoped>\n",
+                    "/* css\n",
+                    "   comment */\n",
+                    ".card { color: #fff; }\n",
+                    "</style>\n",
+                ),
+            ),
+            (
+                LanguageId::Astro,
+                "---\nconst title = `hello\nworld`;\n---\n<div>{title}</div>\n",
+            ),
+            (
+                LanguageId::TypeScript,
+                "/* block\ncomment */\nconst a = <Card\n  title=\"ok\"\n/>;\n",
+            ),
+            (
+                LanguageId::Rust,
+                "/* multi\nline */\nlet q = '\"';\nlet s = \"/* not a comment\";\n",
+            ),
+        ];
+
+        for &(lang, src) in samples {
+            let mut st_full = HighlightState::default();
+            let mut st_fast = HighlightState::default();
+            for (idx, line) in src.lines().enumerate() {
+                let _ = highlight_line_with_state(line, lang, &mut st_full);
+                advance_highlight_state(line, lang, &mut st_fast);
+                assert_eq!(
+                    st_fast, st_full,
+                    "HighlightState mismatch for {lang:?} at line {idx}: {line:?}"
+                );
+            }
+        }
+
+        // Batch `highlight_lines_in_source` matches `highlight_line_in_source`
+        let vue_src = samples[0].1;
+        let batch = highlight_lines_in_source(vue_src, LanguageId::Vue, &[4, 19, 31]);
+        for target_line in [4usize, 19, 31] {
+            let expected = highlight_line_in_source(vue_src, LanguageId::Vue, target_line);
+            assert_eq!(batch.get(&target_line).map(|(_, s)| s.as_slice()), Some(expected.as_slice()));
+        }
+
+        // Top-level `<script setup>` bindings are indexed, while inner function locals are excluded
+        let defs = extract_file_definitions_with_path(
+            vue_src,
+            LanguageId::Vue,
+            Some(std::path::Path::new("src/DemoCard.vue")),
+        );
+        assert!(defs.iter().any(|d| d.name == "count"));
+        assert!(defs.iter().any(|d| d.name == "update"));
+        assert!(!defs.iter().any(|d| d.name == "innerTemp"));
     }
 }

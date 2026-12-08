@@ -1,13 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent_panel;
+mod all_in_one_ui;
 mod canvas;
+mod db_explorer;
+mod db_ui;
 mod external_open;
 mod ide_state;
+mod ide_tools;
 mod image_preview;
 mod markdown;
 mod persistence;
 mod svg_icon;
+mod test_runner;
 #[cfg(not(target_os = "windows"))]
 mod text_cosmic;
 mod text_input;
@@ -3705,11 +3710,31 @@ fn dispatch_keyboard_pressed(
                         {
                             app_state.execute_ide_action(IdeAction::UndoEdit);
                         }
-                        // Alt+0..9 IDEA Tool Window 快捷键
+                        // Alt+0..9 IDEA Tool Window & Multi-Cursor 快捷键
+                        Key::Character(ch)
+                            if alt && !ctrl && !shift && !block_global_shortcuts && ch.eq_ignore_ascii_case("j") =>
+                        {
+                            app_state.execute_ide_action(IdeAction::AddNextOccurrence);
+                        }
+                        Key::Character(ch)
+                            if ctrl && shift && !alt && !block_global_shortcuts && ch.eq_ignore_ascii_case("r") && keymap == KeymapScheme::IntelliJIdea =>
+                        {
+                            app_state.execute_ide_action(IdeAction::ReplaceInFiles);
+                        }
                         Key::Character(ch)
                             if alt && !ctrl && !shift && !block_global_shortcuts && *ch == "1" =>
                         {
                             app_state.execute_ide_action(IdeAction::ToggleProjectWindow);
+                        }
+                        Key::Character(ch)
+                            if alt && !ctrl && !shift && !block_global_shortcuts && *ch == "2" =>
+                        {
+                            app_state.execute_ide_action(IdeAction::ToggleBookmarksWindow);
+                        }
+                        Key::Character(ch)
+                            if alt && !ctrl && !shift && !block_global_shortcuts && *ch == "4" =>
+                        {
+                            app_state.execute_ide_action(IdeAction::ToggleTestsWindow);
                         }
                         Key::Character(ch)
                             if alt && !ctrl && !shift && !block_global_shortcuts && *ch == "0" =>
@@ -3847,6 +3872,15 @@ fn dispatch_keyboard_pressed(
                                 && !alt
                                 && !shift
                                 && !block_global_shortcuts
+                                && keymap == KeymapScheme::IntelliJIdea =>
+                        {
+                            app_state.execute_ide_action(IdeAction::ToggleBookmark);
+                        }
+                        Key::F11
+                            if !ctrl
+                                && !alt
+                                && !shift
+                                && !block_global_shortcuts
                                 && keymap == KeymapScheme::Eclipse =>
                         {
                             app_state.execute_ide_action(IdeAction::DebugActiveConfig);
@@ -3879,7 +3913,20 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::Tab => {
-                            if let FocusTarget::AiConfigModal(fi) = app_state.focus {
+                            if app_state.completion_popup.is_some()
+                                && app_state.focus == FocusTarget::Editor
+                            {
+                                app_state.accept_active_completion();
+                            } else if app_state.focus == FocusTarget::DatabaseModal {
+                                if let Some(m) = app_state.db_explorer.modal.as_mut() {
+                                    m.cycle_field(shift);
+                                }
+                                app_state.touch_caret_activity();
+                            } else if app_state.focus == FocusTarget::ReplaceInFilesModal {
+                                app_state.replace_in_files_modal.active_field =
+                                    (app_state.replace_in_files_modal.active_field + 1) % 3;
+                                app_state.touch_caret_activity();
+                            } else if let FocusTarget::AiConfigModal(fi) = app_state.focus {
                                 if app_state.ai_cfg_field_rects[0].w > 0 {
                                     app_state.focus = FocusTarget::AiConfigModal((fi + 1) % 3);
                                 } else {
@@ -3934,7 +3981,10 @@ fn dispatch_keyboard_pressed(
                                 || app_state.mobile_popup_open
                                 || app_state.project_popup_open
                                 || app_state.more_menu_popup_open
-                                || app_state.symbol_nav_popup.is_some();
+                                || app_state.symbol_nav_popup.is_some()
+                                || app_state.completion_popup.is_some()
+                                || app_state.signature_help_popup.is_some()
+                                || app_state.code_actions_popup.is_some();
                             app_state.active_menu_category = None;
                             app_state.git_branch_popup_open = false;
                             app_state.agent_provider_popup_open = false;
@@ -3946,8 +3996,39 @@ fn dispatch_keyboard_pressed(
                             app_state.project_popup_open = false;
                             app_state.more_menu_popup_open = false;
                             app_state.close_symbol_nav_popup();
+                            app_state.completion_popup = None;
+                            app_state.signature_help_popup = None;
+                            app_state.code_actions_popup = None;
                             if had_menu || had_popup {
                                 // 首次 Esc 优先关闭上下文菜单或弹出下拉框
+                            } else if app_state.focus == FocusTarget::Editor
+                                && !app_state.open_buffers.is_empty()
+                                && app_state.active_buffer().has_multi_cursors()
+                            {
+                                app_state.active_buffer_mut().clear_secondary_cursors();
+                            } else if app_state.focus == FocusTarget::DatabaseModal {
+                                app_state.db_explorer.modal = None;
+                                app_state.focus = FocusTarget::Editor;
+                            } else if app_state.focus == FocusTarget::DatabaseCellEditInput {
+                                app_state.db_explorer.inline_cell_edit = None;
+                                app_state.focus = FocusTarget::Editor;
+                            } else if matches!(
+                                app_state.focus,
+                                FocusTarget::DatabaseQueryInput
+                                    | FocusTarget::DatabaseFilterInput
+                                    | FocusTarget::DatabaseTableSearchInput
+                            ) {
+                                app_state.focus = FocusTarget::Editor;
+                            } else if matches!(
+                                app_state.focus,
+                                FocusTarget::LocalHistoryModal
+                                    | FocusTarget::ThreeWayMergeModal
+                                    | FocusTarget::ReplaceInFilesModal
+                                    | FocusTarget::DebugBreakpointConditionModal
+                            ) {
+                                app_state.local_history_modal = None;
+                                app_state.three_way_merge_modal = None;
+                                app_state.focus = FocusTarget::Editor;
                             } else if app_state.focus == FocusTarget::ImagePreviewModal {
                                 app_state.close_image_preview();
                             } else if matches!(
@@ -4002,8 +4083,22 @@ fn dispatch_keyboard_pressed(
                                 app_state.backspace_at_focus();
                             }
                         }
+                        Key::Space if ctrl && !alt && !shift && !block_global_shortcuts => {
+                            app_state.execute_ide_action(IdeAction::TriggerCompletion);
+                        }
+                        Key::Space if ctrl && shift && !alt && !block_global_shortcuts => {
+                            app_state.execute_ide_action(IdeAction::TriggerSignatureHelp);
+                        }
                         Key::Space if !ctrl && !alt && allow_text => {
                             app_state.insert_text_at_focus(" ");
+                        }
+                        Key::Enter if !ime_committed && app_state.focus == FocusTarget::Editor && app_state.completion_popup.is_some() => {
+                            app_state.accept_active_completion();
+                        }
+                        Key::Enter if !ime_committed && app_state.focus == FocusTarget::Editor && app_state.code_actions_popup.is_some() => {
+                            if let Some(sel) = app_state.code_actions_popup.as_ref().map(|p| p.selected_idx) {
+                                app_state.apply_selected_code_action(sel);
+                            }
                         }
                         Key::Enter if !ime_committed => match app_state.focus {
                             FocusTarget::SearchEverywhereModal => {
@@ -4149,6 +4244,18 @@ fn dispatch_keyboard_pressed(
                             FocusTarget::AddDebugWatchModal => {
                                 app_state.submit_add_debug_watch();
                             }
+                            FocusTarget::DebugBreakpointConditionModal => {
+                                app_state.submit_debug_breakpoint_condition();
+                            }
+                            FocusTarget::ReplaceInFilesModal => {
+                                app_state.run_replace_in_files(shift);
+                            }
+                            FocusTarget::LocalHistoryModal => {
+                                app_state.restore_selected_local_history();
+                            }
+                            FocusTarget::ThreeWayMergeModal => {
+                                app_state.apply_three_way_merge_resolution_modal();
+                            }
                             FocusTarget::EditorFindInput => {
                                 if shift {
                                     app_state.editor_find_prev();
@@ -4245,6 +4352,40 @@ fn dispatch_keyboard_pressed(
                             }
                             FocusTarget::EditMessageRewindModal => {
                                 app_state.confirm_edit_message_rewind(!shift);
+                            }
+                            FocusTarget::DatabaseQueryInput => {
+                                let is_console = app_state.db_explorer.right_tab
+                                    == crate::ide_tools::DbRightViewTab::SqlConsole;
+                                if is_console && !ctrl {
+                                    app_state.insert_text_at_focus("\n");
+                                } else {
+                                    let w = app_state.wakeup_handle();
+                                    app_state.db_explorer.execute_active_query(w);
+                                }
+                            }
+                            FocusTarget::DatabaseFilterInput => {
+                                let w = app_state.wakeup_handle();
+                                app_state.db_explorer.apply_table_filter(w);
+                            }
+                            FocusTarget::DatabaseTableSearchInput => {
+                                if let Some(first) = app_state
+                                    .db_explorer
+                                    .filtered_tables()
+                                    .first()
+                                    .map(|t| t.name.clone())
+                                {
+                                    let w = app_state.wakeup_handle();
+                                    app_state.db_explorer.inspect_table(&first, true, w);
+                                }
+                            }
+                            FocusTarget::DatabaseCellEditInput => {
+                                let w = app_state.wakeup_handle();
+                                if app_state.db_explorer.commit_inline_cell_edit(w) {
+                                    app_state.focus = FocusTarget::Editor;
+                                }
+                            }
+                            FocusTarget::DatabaseModal => {
+                                app_state.submit_database_modal();
                             }
                             FocusTarget::GitMergeModal
                             | FocusTarget::GitRebaseModal
@@ -4380,7 +4521,13 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::ArrowUp => {
-                            if app_state.symbol_nav_popup.is_some() {
+                            if app_state.completion_popup.is_some() {
+                                app_state.completion_popup_move(-1);
+                            } else if let Some(cap) = app_state.code_actions_popup.as_mut() {
+                                if !cap.actions.is_empty() {
+                                    cap.selected_idx = (cap.selected_idx + cap.actions.len() - 1) % cap.actions.len();
+                                }
+                            } else if app_state.symbol_nav_popup.is_some() {
                                 app_state.symbol_nav_popup_move(-1);
                             } else if app_state.agent_model_popup_open {
                                 app_state.move_agent_model_selection(-1);
@@ -4400,7 +4547,13 @@ fn dispatch_keyboard_pressed(
                             }
                         }
                         Key::ArrowDown => {
-                            if app_state.symbol_nav_popup.is_some() {
+                            if app_state.completion_popup.is_some() {
+                                app_state.completion_popup_move(1);
+                            } else if let Some(cap) = app_state.code_actions_popup.as_mut() {
+                                if !cap.actions.is_empty() {
+                                    cap.selected_idx = (cap.selected_idx + 1) % cap.actions.len();
+                                }
+                            } else if app_state.symbol_nav_popup.is_some() {
                                 app_state.symbol_nav_popup_move(1);
                             } else if app_state.agent_model_popup_open {
                                 app_state.move_agent_model_selection(1);

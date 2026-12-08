@@ -1,5 +1,15 @@
 use crate::agent_panel::{AgentChatCache, AGENT_INPUT_FONT, AGENT_INPUT_LINE_H};
+use crate::all_in_one_ui::{
+    http_request_lines_for_buffer, sample_http_file_template, CodeActionsPopupState,
+    CompletionPopupState, LocalHistoryModalState, ReplaceInFilesModalState,
+    SignatureHelpPopupState, SplitOrientation, ThreeWayMergeModalState, TodoPanelState,
+};
 use crate::canvas::{FontStyle, Rect, SurfaceCanvas};
+use crate::ide_tools::{
+    is_sqlite_file_path, BookmarkEntry, DatabaseExplorerState, DbEngineKind, DbModalKind,
+    DbModalState, DbRightViewTab, HttpClientState, ServicesAndRemoteState,
+};
+use crate::test_runner::{TestFilterMode, TestRunnerState};
 use crate::image_preview::{
     detect_media_kind, detect_pasted_code_snippet, format_media_duration, format_media_file_size,
     is_image_file_path, load_image_for_preview, load_media_preview_tab, open_media_with_system_app,
@@ -20,15 +30,16 @@ use ide_agent_hub::{
 use ide_core::{
     detect_mobile_project, probe_mobile_environment, IdeAction, IdeaTheme, KeymapScheme,
     MainMenuCategory, MenuEntry, MobileDeviceState, MobileEnvironmentReport, MobileProjectKind,
-    MobileSdkLocations, RunConfigSource, RunConfiguration, ThemeKind, ToolWindowId, UiLanguage,
+    MobileSdkLocations, PluginRegistry, RunConfigSource, RunConfiguration, ThemeKind, ToolWindowId,
+    UiLanguage,
 };
-use ide_dap::{DapDebugEngine, DebugSessionState};
+use ide_dap::{DapDebugEngine, DapLaunchTarget, DebugSessionState};
 use ide_git::{
-    clone_repository_blocking, derive_repo_name_from_url, install_git_blocking, DiffLineKind,
-    GitEngine, GIT_DOWNLOAD_URL,
+    clone_repository_blocking, derive_repo_name_from_url, install_git_blocking, ConflictResolution,
+    DiffLineKind, GitEngine, GIT_DOWNLOAD_URL,
 };
 use ide_lsp::{
-    DiagnosticSeverityLevel, LspHub, LspLocation, LspNavEvent, LspNavRequestKind,
+    DiagnosticSeverityLevel, LspHub, LspInlayHint, LspLocation, LspNavEvent, LspNavRequestKind,
 };
 use ide_search::{
     find_in_files, find_in_files_indexed, find_workspace_symbol_definitions,
@@ -38,16 +49,20 @@ use ide_search::{
     WorkspaceFileEntry, WorkspaceSymbolLocation,
 };
 use ide_syntax::{
-    advance_highlight_state, analyze_symbol_usage_context, detect_runnable_gutter_entries,
-    extract_es_imports, extract_file_definitions_with_path, extract_import_hints,
-    extract_structure_symbols, find_enclosing_local_definition, find_symbol_definition,
-    find_symbol_references_in_source, highlight_code_snippet_for_lang, highlight_line_in_source,
-    highlight_line_with_state, import_specifier_at_line_col, navigable_symbol_at_line_col,
-    score_definition_for_context, supports_runnable_gutter_entries, HighlightSpan, HighlightState,
-    RunnableGutterEntry, StructureSymbol, SymbolAccessKind, SymbolUsageContext, TokenKind,
+    advance_highlight_state, analyze_symbol_usage_context, analyze_symbol_usage_context_with_state,
+    detect_runnable_gutter_entries, extract_es_imports, extract_file_definitions_with_path,
+    extract_import_hints, extract_structure_symbols, find_enclosing_local_definition,
+    find_symbol_definition, find_symbol_references_in_source, highlight_code_snippet_for_lang,
+    highlight_line_in_source, highlight_line_with_state, highlight_lines_in_source,
+    import_specifier_at_line_col, navigable_symbol_at_line_col, score_definition_for_context,
+    supports_runnable_gutter_entries, HighlightSpan, HighlightState, RunnableGutterEntry,
+    StructureSymbol, SymbolAccessKind, SymbolDefinition, SymbolUsageContext, TokenKind,
 };
 use ide_terminal::TerminalSession;
-use ide_vfs::{path_is_same_or_descendant_tree, ProjectTreeState, TextBuffer};
+use ide_vfs::{
+    path_is_same_or_descendant_tree, FoldRegion, LocalHistoryStore, ProjectTreeState,
+    StickyHeaderLine, TextBuffer, WorkspaceFileWatcher,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -434,6 +449,7 @@ pub enum ContextMenuAction {
     GitCopyText(String),
     AgentCopySelection,
     AgentCopyAllChat,
+    #[allow(dead_code)]
     FixLineDiagnosticWithAgent(usize),
 }
 
@@ -895,7 +911,7 @@ const SETTINGS_NAV: &[SettingsNavItem] = &[
     },
 ];
 
-struct SettingsFlow {
+pub(crate) struct SettingsFlow {
     origin_y: i32,
     view_h: i32,
     scroll_px: i32,
@@ -903,7 +919,7 @@ struct SettingsFlow {
 }
 
 impl SettingsFlow {
-    fn place(&mut self, h: i32, gap: i32) -> Option<i32> {
+    pub(crate) fn place(&mut self, h: i32, gap: i32) -> Option<i32> {
         let top = self.cursor;
         self.cursor += h + gap;
         let sy = self.origin_y + top - self.scroll_px;
@@ -1187,6 +1203,86 @@ pub enum HitAction {
     SelectSymbolNavEntry(usize),
     // 右键上下文菜单动作
     TriggerContextMenuAction(ContextMenuAction),
+    // P0/P1/P2 全能 IDE 交互动作
+    AcceptCompletionItem(usize),
+    ApplyCodeAction(usize),
+    ToggleFoldAtLine(usize),
+    CycleSplitEditorTab,
+    ReloadExternalModifiedBuffer,
+    DismissExternalModifiedBanner,
+    LocalHistorySelect(usize),
+    LocalHistoryRestore,
+    TestRunnerRunAll,
+    TestRunnerRerunFailed,
+    TestRunnerStop,
+    TestRunnerSetFilter(u8),
+    TestRunnerSelectCase(usize),
+    MergeSelectHunk(usize),
+    MergeResolveHunk(usize, u8),
+    MergeAcceptAll(u8),
+    MergeApplyAndStage,
+    RemoveBookmark(usize),
+    TodoRescan,
+    TodoSetFilter(Option<ide_search::TodoTag>),
+    HttpClientSelectRequest(usize),
+    HttpClientSendSelected,
+    HttpClientSendAtLine(usize),
+    HttpClientCreateSampleFile,
+    DatabaseSelectProfile(usize),
+    DatabaseExecuteQuery,
+    DatabaseRefreshTables,
+    DatabaseInspectTable(String),
+    DatabaseToggleExpandTable(String),
+    DatabaseSwitchRightTab(u8),
+    DatabaseSortColumn(String),
+    DatabaseSelectCell(usize, usize),
+    DatabaseStartEditCell(usize, usize),
+    DatabaseCommitEditCell,
+    DatabaseCancelEditCell,
+    DatabaseToggleCellNull,
+    DatabaseFocusQueryInput,
+    DatabaseFocusFilterInput,
+    DatabaseApplyFilter,
+    DatabaseClearFilter,
+    DatabaseFocusTableSearch,
+    DatabasePageDelta(isize),
+    DatabaseOpenAddConnection,
+    DatabaseOpenEditConnection(usize),
+    DatabaseDeleteConnection(usize),
+    DatabaseTestConnection,
+    DatabaseOpenAddRow,
+    DatabaseConfirmDeleteSelectedRow,
+    DatabaseOpenNewTable,
+    DatabaseOpenAddColumn,
+    DatabaseConfirmDropTable(String),
+    DatabaseConfirmTruncateTable(String),
+    DatabaseDropColumn(String, String),
+    DatabaseExportCsv,
+    DatabaseLoadSqlFile(PathBuf),
+    DatabaseLoadHistorySql(usize),
+    DatabaseModalFocusField(usize),
+    DatabaseModalSetEngine(DbEngineKind),
+    DatabaseModalToggleRowNull(usize),
+    DatabaseModalAddTableCol,
+    DatabaseModalRemoveTableCol(usize),
+    DatabaseModalCycleTableColType(usize),
+    DatabaseModalToggleTableColPk(usize),
+    DatabaseModalToggleTableColNull(usize),
+    DatabaseModalToggleAddColNull,
+    DatabaseModalSubmit,
+    DatabaseModalCancel,
+    ServicesSelectSubTab(u8),
+    ServicesRefresh,
+    DockerContainerAction(String, String),
+    RemoteOpenShell(usize),
+    ReplaceInFilesFocusField(u8),
+    ReplaceInFilesToggleOption(u8),
+    ReplaceInFilesRun(bool),
+    PluginsReload,
+    PluginsScaffoldSample,
+    PluginsToggle(String),
+    PluginsApplyTheme(String),
+    OpenDebugBreakpointConditionModal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1280,6 +1376,15 @@ pub enum FocusTarget {
     EditMessageRewindModal,
     ImagePreviewModal,
     AgentHistorySearch,
+    LocalHistoryModal,
+    ThreeWayMergeModal,
+    ReplaceInFilesModal,
+    DebugBreakpointConditionModal,
+    DatabaseQueryInput,
+    DatabaseFilterInput,
+    DatabaseTableSearchInput,
+    DatabaseCellEditInput,
+    DatabaseModal,
 }
 
 #[derive(Debug, Clone)]
@@ -1578,6 +1683,14 @@ pub struct IdeApplicationState {
     pub ctrl_k_input_box_rect: Rect,
     pub git_commit_input_box_rect: Rect,
     pub git_log_search_rect: Rect,
+    pub db_left_tree_rect: Rect,
+    pub db_grid_rect: Rect,
+    pub db_query_input_rect: Rect,
+    pub db_filter_input_rect: Rect,
+    pub db_table_search_rect: Rect,
+    pub db_cell_edit_rect: Rect,
+    pub db_cell_rects: Vec<(Rect, usize, usize)>,
+    pub db_modal_field_rects: Vec<(Rect, usize)>,
     pub search_modal_text_start_x: i32,
     pub search_modal_input_rect: Rect,
     pub recent_projects_text_start_x: i32,
@@ -1617,8 +1730,11 @@ pub struct IdeApplicationState {
     search_event_rx: mpsc::Receiver<AsyncSearchEvent>,
     cached_runnables: Option<(PathBuf, usize, Vec<RunnableGutterEntry>)>,
     cached_structure: Option<(PathBuf, usize, Vec<StructureSymbol>)>,
+    cached_fold_regions: Option<(PathBuf, usize, Vec<FoldRegion>)>,
+    cached_sticky_headers: Option<(PathBuf, usize, usize, Vec<StickyHeaderLine>)>,
     cached_highlight_lines: (PathBuf, usize, HashMap<usize, Vec<HighlightSpan>>),
     cached_highlight_states: (PathBuf, usize, Vec<HighlightState>),
+    cached_active_defs: RefCell<Option<(PathBuf, usize, Vec<SymbolDefinition>)>>,
     cached_max_editor_line_w: (PathBuf, usize, i32, i32),
     cached_editor_find: RefCell<Option<EditorFindCache>>,
     pub pending_file_loads: Vec<PendingFileLoad>,
@@ -1629,6 +1745,35 @@ pub struct IdeApplicationState {
     pub(crate) cached_chat_rows: AgentChatCache,
     pub hit_regions: Vec<(Rect, HitAction)>,
     pub status_notification: String,
+    // P0/P1/P2 全能 IDE 状态与子系统
+    pub auto_pair_brackets: bool,
+    pub soft_wrap_enabled: bool,
+    pub inlay_hints_enabled: bool,
+    pub sticky_scroll_enabled: bool,
+    pub split_orientation: SplitOrientation,
+    pub split_tab_idx: usize,
+    pub split_scroll_line: usize,
+    pub completion_popup: Option<CompletionPopupState>,
+    pub signature_help_popup: Option<SignatureHelpPopupState>,
+    pub code_actions_popup: Option<CodeActionsPopupState>,
+    pub pending_lsp_completion_req: Option<(u64, PathBuf, usize, usize)>,
+    pub pending_lsp_signature_req: Option<(u64, PathBuf, usize, usize)>,
+    pub pending_lsp_code_actions_req: Option<(u64, PathBuf, usize)>,
+    pub pending_lsp_rename_req: Option<(u64, String, String)>,
+    pub pending_lsp_format_req: Option<(u64, PathBuf)>,
+    pub cached_inlay_hints: Option<(PathBuf, usize, usize, usize, Vec<LspInlayHint>)>,
+    pub local_history_store: LocalHistoryStore,
+    pub local_history_modal: Option<LocalHistoryModalState>,
+    pub file_watcher: Option<WorkspaceFileWatcher>,
+    pub test_runner: TestRunnerState,
+    pub three_way_merge_modal: Option<ThreeWayMergeModalState>,
+    pub bookmarks: Vec<BookmarkEntry>,
+    pub todo_panel: TodoPanelState,
+    pub http_client: HttpClientState,
+    pub db_explorer: DatabaseExplorerState,
+    pub services_remote: ServicesAndRemoteState,
+    pub replace_in_files_modal: ReplaceInFilesModalState,
+    pub plugin_registry: PluginRegistry,
 }
 
 #[derive(Debug)]
@@ -1698,16 +1843,22 @@ enum AsyncSearchEvent {
     },
 }
 
-fn ensure_search_index(root: &Path, files_cache: &Arc<RwLock<Option<Vec<WorkspaceFileEntry>>>>) {
+fn ensure_search_index(
+    root: &Path,
+    files_cache: &Arc<RwLock<Option<Vec<WorkspaceFileEntry>>>>,
+    indexing_flag: &Arc<AtomicBool>,
+) {
     if let Ok(guard) = files_cache.read() {
         if guard.is_some() {
             return;
         }
     }
+    indexing_flag.store(true, Ordering::Release);
     let indexed = index_workspace_files(root);
     if let Ok(mut guard) = files_cache.write() {
         *guard = Some(indexed);
     }
+    indexing_flag.store(false, Ordering::Release);
 }
 
 fn spawn_search_worker(
@@ -1727,16 +1878,42 @@ fn spawn_search_worker(
         .name("ide-search-worker".to_string())
         .spawn(move || {
             let mut root = initial_root;
+            let mut deferred = std::collections::VecDeque::new();
 
-            while let Ok(cmd) = cmd_rx.recv() {
+            loop {
+                let cmd = if let Some(c) = deferred.pop_front() {
+                    c
+                } else {
+                    match cmd_rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    }
+                };
                 match cmd {
                     SearchWorkerCmd::SetWorkspaceRoot(new_root) => {
                         root = new_root;
                         if let Ok(mut guard) = files_cache.write() {
                             *guard = None;
                         }
+                        indexing_flag.store(false, Ordering::Release);
                     }
                     SearchWorkerCmd::ReindexWorkspace => {
+                        // Coalesce burst ReindexWorkspace requests and skip if a workspace switch is already queued
+                        let mut skip_due_to_switch = false;
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                SearchWorkerCmd::ReindexWorkspace => {}
+                                SearchWorkerCmd::SetWorkspaceRoot(new_root) => {
+                                    deferred.push_back(SearchWorkerCmd::SetWorkspaceRoot(new_root));
+                                    skip_due_to_switch = true;
+                                }
+                                other => deferred.push_back(other),
+                            }
+                        }
+                        if skip_due_to_switch {
+                            indexing_flag.store(false, Ordering::Release);
+                            continue;
+                        }
                         indexing_flag.store(true, Ordering::Release);
                         let indexed = index_workspace_files(&root);
                         if let Ok(mut guard) = files_cache.write() {
@@ -1756,7 +1933,7 @@ fn spawn_search_worker(
                         if seq != latest_seq.load(Ordering::Acquire) {
                             continue;
                         }
-                        ensure_search_index(&root, &files_cache);
+                        ensure_search_index(&root, &files_cache, &indexing_flag);
                         if seq != latest_seq.load(Ordering::Acquire) {
                             continue;
                         }
@@ -1788,7 +1965,7 @@ fn spawn_search_worker(
                         if seq != latest_seq.load(Ordering::Acquire) {
                             continue;
                         }
-                        ensure_search_index(&root, &files_cache);
+                        ensure_search_index(&root, &files_cache, &indexing_flag);
                         if seq != latest_seq.load(Ordering::Acquire) {
                             continue;
                         }
@@ -2176,6 +2353,20 @@ impl IdeApplicationState {
 
         let open_buffers = pick_initial_buffers(&workspace_root, &project_tree);
         let recent_workspaces = vec![workspace_root.clone()];
+        let default_storage = persistence::default_storage_dir()
+            .unwrap_or_else(std::env::temp_dir);
+        let local_history_store = LocalHistoryStore::new(default_storage.clone());
+        let file_watcher = if wakeup_enabled {
+            WorkspaceFileWatcher::start(&workspace_root, wakeup.clone()).ok()
+        } else {
+            None
+        };
+        let test_runner = TestRunnerState::new(workspace_root.clone());
+        let plugin_dirs = vec![
+            default_storage.join("plugins"),
+            workspace_root.join(".rust-ai-ide").join("plugins"),
+        ];
+        let plugin_registry = PluginRegistry::discover(plugin_dirs, &[]);
 
         let mut state = Self {
             workspace_root,
@@ -2464,6 +2655,14 @@ impl IdeApplicationState {
             ctrl_k_input_box_rect: Rect::new(0, 0, 0, 0),
             git_commit_input_box_rect: Rect::new(0, 0, 0, 0),
             git_log_search_rect: Rect::new(0, 0, 0, 0),
+            db_left_tree_rect: Rect::new(0, 0, 0, 0),
+            db_grid_rect: Rect::new(0, 0, 0, 0),
+            db_query_input_rect: Rect::new(0, 0, 0, 0),
+            db_filter_input_rect: Rect::new(0, 0, 0, 0),
+            db_table_search_rect: Rect::new(0, 0, 0, 0),
+            db_cell_edit_rect: Rect::new(0, 0, 0, 0),
+            db_cell_rects: Vec::new(),
+            db_modal_field_rects: Vec::new(),
             search_modal_text_start_x: 0,
             search_modal_input_rect: Rect::new(0, 0, 0, 0),
             recent_projects_text_start_x: 0,
@@ -2505,8 +2704,11 @@ impl IdeApplicationState {
             search_event_rx,
             cached_runnables: None,
             cached_structure: None,
+            cached_fold_regions: None,
+            cached_sticky_headers: None,
             cached_highlight_lines: (PathBuf::new(), usize::MAX, HashMap::new()),
             cached_highlight_states: (PathBuf::new(), usize::MAX, Vec::new()),
+            cached_active_defs: RefCell::new(None),
             cached_max_editor_line_w: (PathBuf::new(), usize::MAX, 0, 0),
             cached_editor_find: RefCell::new(None),
             pending_file_loads: Vec::new(),
@@ -2521,6 +2723,34 @@ impl IdeApplicationState {
             status_notification:
                 "IDEA Islands UI 就绪 | 真实文档选区拖拽 · 原生 ConPTY VT100 终端 · AI Agent 工具链"
                     .to_string(),
+            auto_pair_brackets: true,
+            soft_wrap_enabled: false,
+            inlay_hints_enabled: true,
+            sticky_scroll_enabled: true,
+            split_orientation: SplitOrientation::None,
+            split_tab_idx: 0,
+            split_scroll_line: 0,
+            completion_popup: None,
+            signature_help_popup: None,
+            code_actions_popup: None,
+            pending_lsp_completion_req: None,
+            pending_lsp_signature_req: None,
+            pending_lsp_code_actions_req: None,
+            pending_lsp_rename_req: None,
+            pending_lsp_format_req: None,
+            cached_inlay_hints: None,
+            local_history_store,
+            local_history_modal: None,
+            file_watcher,
+            test_runner,
+            three_way_merge_modal: None,
+            bookmarks: Vec::new(),
+            todo_panel: TodoPanelState::default(),
+            http_client: HttpClientState::default(),
+            db_explorer: DatabaseExplorerState::default(),
+            services_remote: ServicesAndRemoteState::default(),
+            replace_in_files_modal: ReplaceInFilesModalState::default(),
+            plugin_registry,
         };
 
         let first_path = state.active_buffer().path.clone();
@@ -2537,6 +2767,16 @@ impl IdeApplicationState {
             UiLanguage::ZhCn => zh,
             UiLanguage::EnUs => en,
         }
+    }
+
+    pub(crate) fn wakeup_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wakeup.clone()
+    }
+
+    pub(crate) fn workspace_files_cache_read(
+        &self,
+    ) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, Option<Vec<WorkspaceFileEntry>>>> {
+        self.workspace_files_cache.read()
     }
 
     #[inline]
@@ -2656,6 +2896,23 @@ impl IdeApplicationState {
                 .set_compact_middle_packages(gs.compact_middle_packages);
             self.project_tree
                 .set_show_hidden_files(gs.show_hidden_files_in_tree);
+            self.auto_pair_brackets = gs.auto_pair_brackets;
+            self.soft_wrap_enabled = gs.soft_wrap_enabled;
+            self.inlay_hints_enabled = gs.inlay_hints_enabled;
+            self.sticky_scroll_enabled = gs.sticky_scroll_enabled;
+            self.plugin_registry.disabled_ids = gs.disabled_plugins.clone();
+            self.plugin_registry.active_custom_theme_id = gs.active_custom_theme_id.clone();
+            self.plugin_registry.search_dirs = vec![
+                dir.join("plugins"),
+                self.workspace_root.join(".rust-ai-ide").join("plugins"),
+            ];
+            self.plugin_registry.reload();
+            if let Some(tid) = self.plugin_registry.active_custom_theme_id.clone() {
+                if let Some(custom_theme) = self.plugin_registry.apply_custom_theme(&tid) {
+                    self.theme = custom_theme;
+                }
+            }
+            self.local_history_store = LocalHistoryStore::new(dir.clone());
         }
 
         self.mobile_missing_prompted = false;
@@ -2771,6 +3028,12 @@ impl IdeApplicationState {
             always_select_opened_file: self.always_select_opened_file,
             show_hidden_files_in_tree: self.project_tree.show_hidden_files,
             project_view_scope: self.project_view_scope,
+            auto_pair_brackets: self.auto_pair_brackets,
+            soft_wrap_enabled: self.soft_wrap_enabled,
+            inlay_hints_enabled: self.inlay_hints_enabled,
+            sticky_scroll_enabled: self.sticky_scroll_enabled,
+            disabled_plugins: self.plugin_registry.disabled_ids.clone(),
+            active_custom_theme_id: self.plugin_registry.active_custom_theme_id.clone(),
         };
         persistence::save_json(&settings_path, &gs);
     }
@@ -2814,6 +3077,8 @@ impl IdeApplicationState {
             active_run_config_name,
             custom_run_configs,
             git_commit_draft: self.git_commit_input.as_str().to_string(),
+            bookmarks: self.bookmarks.clone(),
+            custom_db_profiles: self.db_explorer.custom_profiles.clone(),
         };
         persistence::save_json(
             &persistence::workspace_state_path(dir, &self.workspace_root),
@@ -2901,6 +3166,10 @@ impl IdeApplicationState {
             self.git_commit_input.set_text(&ws.git_commit_draft);
             self.git_engine.commit_message_draft = ws.git_commit_draft;
         }
+        self.bookmarks = ws.bookmarks;
+        self.db_explorer.custom_profiles = ws.custom_db_profiles;
+        self.db_explorer
+            .discover_workspace_databases(&self.workspace_root);
     }
 
     pub fn save_all_persisted_state(&self) {
@@ -3214,8 +3483,11 @@ impl IdeApplicationState {
         self.cached_highlight_lines.2.shrink_to_fit();
         self.cached_highlight_states.2.clear();
         self.cached_highlight_states.2.shrink_to_fit();
+        *self.cached_active_defs.borrow_mut() = None;
         self.cached_structure = None;
         self.cached_runnables = None;
+        self.cached_fold_regions = None;
+        self.cached_sticky_headers = None;
         self.cached_chat_rows = AgentChatCache::default();
         self.agent_chat_line_rects.clear();
         self.agent_chat_line_rects.shrink_to_fit();
@@ -3509,6 +3781,21 @@ impl IdeApplicationState {
         self.git_working_diff_target = None;
         self.selected_git_working_file = None;
         self.active_editor_diff = None;
+        self.test_runner.set_workspace_root(clean.clone());
+        self.file_watcher = if self.wakeup_enabled {
+            WorkspaceFileWatcher::start(&clean, self.wakeup.clone()).ok()
+        } else {
+            None
+        };
+        self.todo_panel = TodoPanelState::default();
+        self.db_explorer.discover_workspace_databases(&clean);
+        self.bookmarks.clear();
+        self.completion_popup = None;
+        self.signature_help_popup = None;
+        self.code_actions_popup = None;
+        self.three_way_merge_modal = None;
+        self.local_history_modal = None;
+        self.split_orientation = SplitOrientation::None;
         self.media_tabs.clear();
         self.active_media_tab = None;
         self.expanded_message_file_changes.clear();
@@ -3579,14 +3866,25 @@ impl IdeApplicationState {
     }
 
     pub fn refresh_workspace_file_index_async(&self) {
-        // 仅在索引已建立时增量重建；尚未搜索过的工作区保持懒加载
+        // 仅在索引已建立且当前未在重建时触发一次异步增量重建，避免保存/修改风暴重复堆积全量索引任务
         let has_index = self
             .workspace_files_cache
             .try_read()
             .map(|g| g.is_some())
             .unwrap_or(false);
-        if has_index {
-            let _ = self.search_cmd_tx.send(SearchWorkerCmd::ReindexWorkspace);
+        if has_index
+            && self
+                .is_indexing_workspace
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            if self
+                .search_cmd_tx
+                .send(SearchWorkerCmd::ReindexWorkspace)
+                .is_err()
+            {
+                self.is_indexing_workspace.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -3599,8 +3897,19 @@ impl IdeApplicationState {
             .try_read()
             .map(|g| g.is_some())
             .unwrap_or(true);
-        if !has_index && !self.is_indexing_workspace.load(Ordering::Acquire) {
-            let _ = self.search_cmd_tx.send(SearchWorkerCmd::ReindexWorkspace);
+        if !has_index
+            && self
+                .is_indexing_workspace
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            if self
+                .search_cmd_tx
+                .send(SearchWorkerCmd::ReindexWorkspace)
+                .is_err()
+            {
+                self.is_indexing_workspace.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -3954,6 +4263,22 @@ impl IdeApplicationState {
             self.open_media_file(path);
             return;
         }
+        if is_sqlite_file_path(&path) {
+            self.bottom_tool = Some(ToolWindowId::Database);
+            if self.db_explorer.profiles.is_empty() {
+                self.db_explorer
+                    .discover_workspace_databases(&self.workspace_root);
+            }
+            let wakeup = self.wakeup_handle();
+            self.db_explorer
+                .ensure_sqlite_file_profile_and_open(&path, wakeup);
+            self.status_notification = format!(
+                "{}: {}",
+                self.tr("已在数据库浏览器打开", "Opened in Database Explorer"),
+                path.display()
+            );
+            return;
+        }
         self.open_file_as_text(path);
     }
 
@@ -4112,7 +4437,10 @@ impl IdeApplicationState {
         match TextBuffer::open(&path) {
             Ok(buf) => {
                 let lsp_lang = buf.language;
-                let lsp_text = if self.lsp_hub.live_lsp_enabled && lsp_lang.supports_symbol_indexing() {
+                let lsp_text = if self.lsp_hub.live_lsp_enabled
+                    && lsp_lang.supports_symbol_indexing()
+                    && buf.len_bytes() <= 512 * 1024
+                {
                     Some(buf.text())
                 } else {
                     None
@@ -4440,6 +4768,10 @@ impl IdeApplicationState {
             return;
         }
         let closed = self.open_buffers.remove(idx);
+        if self.lsp_hub.live_lsp_enabled && closed.language.supports_symbol_indexing() {
+            self.lsp_hub
+                .notify_document_close(&closed.path, closed.language);
+        }
         if idx < self.active_tab {
             self.active_tab -= 1;
         }
@@ -4574,9 +4906,11 @@ impl IdeApplicationState {
                     return;
                 }
                 if self.format_on_save {
-                    self.active_buffer_mut().reformat_basic();
+                    self.reformat_active_buffer_smart();
+                    return;
                 }
                 if self.active_buffer_mut().save().is_ok() {
+                    self.record_active_local_history("Manual Save");
                     if self.lsp_hub.live_lsp_enabled {
                         let (p, lang, txt) = {
                             let b = self.active_buffer();
@@ -4661,15 +4995,8 @@ impl IdeApplicationState {
                 if self.abort_without_open_file() {
                     return;
                 }
-                self.active_buffer_mut().reformat_basic();
-                let _ = self.active_buffer_mut().save();
-                self.refresh_active_buffer_diagnostics();
+                self.reformat_active_buffer_smart();
                 self.ensure_editor_cursor_visible();
-                let sc = IdeAction::ReformatCode.shortcut_label_for(self.keymap_scheme);
-                self.status_notification = format!(
-                    "{} ({sc})",
-                    self.tr("已整理空白并保存文件", "Reformatted & saved file")
-                );
             }
             IdeAction::RenameSymbol => {
                 if !self.open_buffers.is_empty() {
@@ -4708,7 +5035,110 @@ impl IdeApplicationState {
                 if self.abort_without_open_file() {
                     return;
                 }
-                self.open_editor_intention_actions_menu();
+                self.trigger_code_actions_popup();
+            }
+            IdeAction::TriggerCompletion => {
+                if self.abort_without_open_file() {
+                    return;
+                }
+                self.trigger_code_completion(true);
+            }
+            IdeAction::TriggerSignatureHelp => {
+                if self.abort_without_open_file() {
+                    return;
+                }
+                self.trigger_signature_help();
+            }
+            IdeAction::AddNextOccurrence => {
+                if self.abort_without_open_file() {
+                    return;
+                }
+                if self.active_buffer_mut().add_next_occurrence() {
+                    let total = 1 + self.active_buffer().secondary_cursors.len();
+                    self.status_notification = format!(
+                        "{}: {total} {}",
+                        self.tr("多光标编辑已激活", "Multi-cursor active"),
+                        self.tr("个光标", "cursor(s)")
+                    );
+                }
+            }
+            IdeAction::ToggleCodeFold => {
+                if self.abort_without_open_file() {
+                    return;
+                }
+                let line = self.active_buffer().cursor_line;
+                self.active_buffer_mut().toggle_fold_at_line(line);
+            }
+            IdeAction::FoldAll => {
+                if !self.open_buffers.is_empty() {
+                    self.active_buffer_mut().fold_all();
+                }
+            }
+            IdeAction::UnfoldAll => {
+                if !self.open_buffers.is_empty() {
+                    self.active_buffer_mut().unfold_all();
+                }
+            }
+            IdeAction::ToggleSoftWrap => {
+                self.soft_wrap_enabled = !self.soft_wrap_enabled;
+                self.save_global_settings();
+            }
+            IdeAction::ToggleInlayHints => {
+                self.inlay_hints_enabled = !self.inlay_hints_enabled;
+                self.invalidate_active_inlay_hints();
+                self.save_global_settings();
+            }
+            IdeAction::ToggleStickyScroll => {
+                self.sticky_scroll_enabled = !self.sticky_scroll_enabled;
+                self.save_global_settings();
+            }
+            IdeAction::ShowLocalHistory => {
+                self.open_local_history_modal();
+            }
+            IdeAction::SplitEditorRight => {
+                if self.open_buffers.is_empty() {
+                    return;
+                }
+                self.split_orientation = SplitOrientation::Right;
+                self.split_tab_idx = (self.active_tab + 1) % self.open_buffers.len();
+                self.split_scroll_line = 0;
+            }
+            IdeAction::SplitEditorDown => {
+                if self.open_buffers.is_empty() {
+                    return;
+                }
+                self.split_orientation = SplitOrientation::Down;
+                self.split_tab_idx = (self.active_tab + 1) % self.open_buffers.len();
+                self.split_scroll_line = 0;
+            }
+            IdeAction::CloseSplitEditor => {
+                self.split_orientation = SplitOrientation::None;
+            }
+            IdeAction::ReplaceInFiles => {
+                self.open_replace_in_files_modal();
+            }
+            IdeAction::ToggleBookmark => {
+                self.toggle_bookmark_at_cursor();
+            }
+            IdeAction::RunAllTests => {
+                self.bottom_tool = Some(ToolWindowId::Tests);
+                self.test_runner.run_all(self.wakeup_handle());
+            }
+            IdeAction::RerunFailedTests => {
+                self.bottom_tool = Some(ToolWindowId::Tests);
+                if !self.test_runner.rerun_failed(self.wakeup_handle()) {
+                    self.status_notification = self
+                        .tr("没有失败的测试用例可重跑", "No failed tests to rerun")
+                        .to_string();
+                }
+            }
+            IdeAction::OpenThreeWayMerge => {
+                self.open_three_way_merge_modal(None);
+            }
+            IdeAction::OpenPluginsSettings => {
+                self.settings_page = SettingsPage::Plugins;
+                self.focus = FocusTarget::SettingsModal;
+                self.touch_caret_activity();
             }
             IdeAction::InlineAiEdit | IdeAction::SendSelectionToAgent => {}
             IdeAction::AcceptInlineDiff => self.accept_inline_diff(),
@@ -4771,12 +5201,16 @@ impl IdeApplicationState {
                 }
                 let buf = self.active_buffer().clone();
                 let src = buf.text();
-                self.dap_engine.start_debug_session_with_source(
-                    buf.language,
-                    &buf.path,
-                    buf.cursor_line,
-                    &src,
-                );
+                let target = DapLaunchTarget {
+                    program: buf.path.clone(),
+                    cwd: self.workspace_root.clone(),
+                    args: Vec::new(),
+                    language: buf.language,
+                    source_file: buf.path.clone(),
+                    cursor_line: buf.cursor_line,
+                };
+                self.dap_engine
+                    .start_live_or_simulated_session(target, &src, self.wakeup_handle());
                 if let DebugSessionState::PausedAtBreakpoint { line, .. } = self.dap_engine.state {
                     self.active_buffer_mut().set_cursor(line, 0, false);
                     self.ensure_editor_cursor_visible();
@@ -4785,7 +5219,7 @@ impl IdeApplicationState {
                 self.status_notification = format!(
                     "{} ({})",
                     self.tr("DAP 调试会话已启动", "DAP debug session started"),
-                    self.dap_engine.active_adapter
+                    self.dap_engine.mode_label()
                 );
             }
             IdeAction::ToggleBreakpoint => {
@@ -4958,6 +5392,65 @@ impl IdeApplicationState {
                 };
                 self.save_global_settings();
             }
+            IdeAction::ToggleBookmarksWindow => {
+                self.left_tool = if self.left_tool == Some(ToolWindowId::Bookmarks) {
+                    None
+                } else {
+                    Some(ToolWindowId::Bookmarks)
+                };
+                self.save_global_settings();
+            }
+            IdeAction::ToggleTestsWindow => {
+                self.bottom_tool = if self.bottom_tool == Some(ToolWindowId::Tests) {
+                    None
+                } else {
+                    Some(ToolWindowId::Tests)
+                };
+                self.save_global_settings();
+            }
+            IdeAction::ToggleTodoWindow => {
+                self.bottom_tool = if self.bottom_tool == Some(ToolWindowId::Todo) {
+                    None
+                } else {
+                    self.refresh_workspace_todos();
+                    Some(ToolWindowId::Todo)
+                };
+                self.save_global_settings();
+            }
+            IdeAction::ToggleHttpClientWindow => {
+                self.bottom_tool = if self.bottom_tool == Some(ToolWindowId::HttpClient) {
+                    None
+                } else {
+                    self.sync_http_requests_from_active_file();
+                    Some(ToolWindowId::HttpClient)
+                };
+                self.save_global_settings();
+            }
+            IdeAction::ToggleDatabaseWindow => {
+                self.bottom_tool = if self.bottom_tool == Some(ToolWindowId::Database) {
+                    None
+                } else {
+                    if self.db_explorer.profiles.is_empty() {
+                        self.db_explorer
+                            .discover_workspace_databases(&self.workspace_root);
+                    }
+                    if self.db_explorer.tables.is_empty() && !self.db_explorer.is_running {
+                        self.db_explorer.refresh_tables(self.wakeup_handle());
+                    }
+                    Some(ToolWindowId::Database)
+                };
+                self.save_global_settings();
+            }
+            IdeAction::ToggleServicesWindow => {
+                self.bottom_tool = if self.bottom_tool == Some(ToolWindowId::Services) {
+                    None
+                } else {
+                    self.services_remote
+                        .refresh(&self.workspace_root, self.wakeup_handle());
+                    Some(ToolWindowId::Services)
+                };
+                self.save_global_settings();
+            }
             IdeAction::ToggleAgentHubWindow => {
                 self.right_agent_open = !self.right_agent_open;
                 self.save_global_settings();
@@ -5127,7 +5620,19 @@ impl IdeApplicationState {
     }
 
     fn schedule_or_refresh_active_buffer_diagnostics(&mut self) {
-        if self.wakeup_enabled && self.active_buffer().line_count() > 800 {
+        let should_debounce = self.wakeup_enabled
+            && !self.open_buffers.is_empty()
+            && (self.active_buffer().line_count() > 800
+                || (self.lsp_hub.live_lsp_enabled
+                    && matches!(
+                        self.active_buffer().language,
+                        ide_core::LanguageId::Vue
+                            | ide_core::LanguageId::Svelte
+                            | ide_core::LanguageId::Astro
+                            | ide_core::LanguageId::TypeScript
+                            | ide_core::LanguageId::JavaScript
+                    )));
+        if should_debounce {
             self.pending_diagnostics_refresh = true;
         } else {
             self.refresh_active_buffer_diagnostics();
@@ -5938,38 +6443,62 @@ impl IdeApplicationState {
         badge: &str,
         symbol: &str,
     ) -> Vec<SymbolNavEntry> {
-        let mut source_cache: HashMap<PathBuf, String> = HashMap::new();
-        let mut out = Vec::with_capacity(locs.len());
+        // Group requested line numbers per file so each file is read and scanned at most ONCE
+        let mut normalized: Vec<(PathBuf, ide_core::LanguageId, usize, usize)> =
+            Vec::with_capacity(locs.len());
+        let mut lines_by_file: HashMap<PathBuf, (ide_core::LanguageId, Vec<usize>)> =
+            HashMap::new();
         for loc in locs {
             let path = clean_workspace_path(loc.path);
             let lang = ide_core::LanguageId::from_path(&path);
-            let rel = path
-                .strip_prefix(&self.workspace_root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
-            let (raw_line, preview_spans) = if let Some(open_buf) = self
+            lines_by_file
+                .entry(path.clone())
+                .or_insert_with(|| (lang, Vec::new()))
+                .1
+                .push(loc.line_0);
+            normalized.push((path, lang, loc.line_0, loc.col_0));
+        }
+
+        let mut highlighted_by_file: HashMap<PathBuf, HashMap<usize, (String, Vec<HighlightSpan>)>> =
+            HashMap::with_capacity(lines_by_file.len());
+        for (path, (lang, line_nums)) in lines_by_file {
+            if let Some(open_buf) = self
                 .open_buffers
                 .iter()
                 .find(|b| workspace_paths_equal(&b.path, &path))
             {
                 let full_text = open_buf.text();
-                let rl = open_buf.line_text(loc.line_0);
-                let spans = highlight_line_in_source(&full_text, open_buf.language, loc.line_0);
-                (rl, spans)
-            } else {
-                let text = source_cache.entry(path.clone()).or_insert_with(|| {
-                    std::fs::read_to_string(&path).unwrap_or_default()
-                });
-                let rl = text.lines().nth(loc.line_0).unwrap_or("").to_string();
-                let spans = highlight_line_in_source(text, lang, loc.line_0);
-                (rl, spans)
-            };
+                highlighted_by_file.insert(
+                    path,
+                    highlight_lines_in_source(&full_text, open_buf.language, &line_nums),
+                );
+            } else if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 2 * 1024 * 1024) {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    highlighted_by_file.insert(
+                        path,
+                        highlight_lines_in_source(&text, lang, &line_nums),
+                    );
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(normalized.len());
+        for (path, lang, line_0, col_0) in normalized {
+            let rel = path
+                .strip_prefix(&self.workspace_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            let (raw_line, preview_spans) = highlighted_by_file
+                .get(&path)
+                .and_then(|m| m.get(&line_0))
+                .cloned()
+                .unwrap_or_default();
             let preview = raw_line.trim().to_string();
             let char_col = if !raw_line.is_empty() {
-                ide_lsp::utf16_col_to_char(&raw_line, loc.col_0)
+                ide_lsp::utf16_col_to_char(&raw_line, col_0)
             } else {
-                loc.col_0
+                col_0
             };
             let spans = if !preview_spans.is_empty() {
                 preview_spans
@@ -5979,7 +6508,7 @@ impl IdeApplicationState {
             out.push(SymbolNavEntry {
                 path,
                 relative_path: rel,
-                line_0: loc.line_0,
+                line_0,
                 col_0: char_col,
                 kind_badge: badge.to_string(),
                 container: None,
@@ -6185,6 +6714,137 @@ impl IdeApplicationState {
                         }
                     }
                 }
+                LspNavEvent::Completion {
+                    request_id,
+                    items,
+                    server_name,
+                    ..
+                } => {
+                    if let Some((pid, path, line_0, start_col)) =
+                        self.pending_lsp_completion_req.clone()
+                    {
+                        if pid == request_id {
+                            self.pending_lsp_completion_req = None;
+                            if !items.is_empty() {
+                                self.completion_popup = Some(CompletionPopupState {
+                                    path,
+                                    line_0,
+                                    start_col_0: start_col,
+                                    items,
+                                    selected_idx: 0,
+                                    scroll: 0,
+                                    source_label: format!("LSP ({server_name})"),
+                                });
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                LspNavEvent::SignatureHelp {
+                    request_id,
+                    help,
+                    server_name,
+                    ..
+                } => {
+                    if let Some((pid, path, line_0, col_0)) = self.pending_lsp_signature_req.clone() {
+                        if pid == request_id {
+                            self.pending_lsp_signature_req = None;
+                            if let Some(h) = help {
+                                self.signature_help_popup = Some(SignatureHelpPopupState {
+                                    path,
+                                    line_0,
+                                    col_0,
+                                    help: h,
+                                    source_label: format!("LSP ({server_name})"),
+                                });
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                LspNavEvent::CodeActions {
+                    request_id,
+                    mut actions,
+                    server_name,
+                    ..
+                } => {
+                    if let Some((pid, path, line_0)) = self.pending_lsp_code_actions_req.clone() {
+                        if pid == request_id {
+                            self.pending_lsp_code_actions_req = None;
+                            if !actions.is_empty() {
+                                actions.push(ide_lsp::LspCodeAction {
+                                    title: self
+                                        .tr(
+                                            "✨ 交给 AI 助手修复 / 重构当前行",
+                                            "✨ Ask AI Assistant to Fix / Refactor Line",
+                                        )
+                                        .to_string(),
+                                    kind: "ai.quickfix".to_string(),
+                                    is_preferred: false,
+                                    edit: None,
+                                });
+                                self.code_actions_popup = Some(CodeActionsPopupState {
+                                    path,
+                                    line_0,
+                                    actions,
+                                    selected_idx: 0,
+                                    source_label: format!("LSP ({server_name})"),
+                                });
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                LspNavEvent::Rename {
+                    request_id,
+                    edit,
+                    server_name,
+                } => {
+                    if let Some((pid, old_name, new_name)) = self.pending_lsp_rename_req.clone() {
+                        if pid == request_id {
+                            self.pending_lsp_rename_req = None;
+                            if let Some(ws_edit) = edit {
+                                let files = self.apply_lsp_workspace_edit(&ws_edit);
+                                self.status_notification = format!(
+                                    "LSP ({server_name}) {} `{old_name}` -> `{new_name}` ({files} {})",
+                                    self.tr("已完成语义重命名", "renamed"),
+                                    self.tr("个文件", "file(s)")
+                                );
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                LspNavEvent::Formatting {
+                    request_id,
+                    path,
+                    edits,
+                    server_name,
+                } => {
+                    if let Some((pid, p)) = self.pending_lsp_format_req.clone() {
+                        if pid == request_id && p == path && !edits.is_empty() {
+                            self.pending_lsp_format_req = None;
+                            let ws_edit = ide_lsp::LspWorkspaceEdit {
+                                changes: vec![(path, edits)],
+                            };
+                            self.apply_lsp_workspace_edit(&ws_edit);
+                            self.status_notification = format!(
+                                "LSP ({server_name}) {}",
+                                self.tr("已完成代码格式化", "formatted code")
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+                LspNavEvent::InlayHints { path, hints, .. } => {
+                    if !hints.is_empty() && !self.open_buffers.is_empty() && self.active_buffer().path == path {
+                        let rev = self.active_buffer().revision();
+                        let win_start = self.scroll_line.saturating_sub(48);
+                        let win_end = self.scroll_line.saturating_add(96);
+                        self.cached_inlay_hints = Some((path, rev, win_start, win_end, hints));
+                        changed = true;
+                    }
+                }
             }
         }
         changed
@@ -6193,12 +6853,15 @@ impl IdeApplicationState {
     fn compute_quick_symbol_preview(
         &self,
         active_path: &Path,
+        active_rev: usize,
         active_lang: ide_core::LanguageId,
         active_text: &str,
         line_0: usize,
         col_0: usize,
+        state_before_line: HighlightState,
     ) -> Option<String> {
-        if let Some(cur_line) = active_text.lines().nth(line_0) {
+        let lines: Vec<&str> = active_text.lines().collect();
+        if let Some(&cur_line) = lines.get(line_0) {
             if let Some((spec, _, _)) = import_specifier_at_line_col(cur_line, col_0, active_lang) {
                 if let Some(target_path) =
                     resolve_es_module_specifier(&self.workspace_root, active_path, &spec)
@@ -6215,7 +6878,13 @@ impl IdeApplicationState {
                 }
             }
         }
-        let ctx = analyze_symbol_usage_context(active_text, active_lang, line_0, col_0)?;
+        let ctx = analyze_symbol_usage_context_with_state(
+            &lines,
+            active_lang,
+            line_0,
+            col_0,
+            state_before_line,
+        )?;
         let sym = ctx.symbol.as_str();
         // 1. Local variable / parameter
         if matches!(ctx.access_kind, SymbolAccessKind::Bare) && !ctx.is_macro {
@@ -6237,9 +6906,24 @@ impl IdeApplicationState {
                 ));
             }
         }
-        // 2. Active file declarations
-        let active_defs =
-            extract_file_definitions_with_path(active_text, active_lang, Some(active_path));
+        // 2. Active file declarations (cached per path + revision to prevent re-parsing Vue/TS files on every Ctrl+Hover move)
+        {
+            let mut cache = self.cached_active_defs.borrow_mut();
+            let needs_parse = match cache.as_ref() {
+                Some((p, r, _)) => p != active_path || *r != active_rev,
+                None => true,
+            };
+            if needs_parse {
+                let parsed =
+                    extract_file_definitions_with_path(active_text, active_lang, Some(active_path));
+                *cache = Some((active_path.to_path_buf(), active_rev, parsed));
+            }
+        }
+        let cache_ref = self.cached_active_defs.borrow();
+        let active_defs: &[SymbolDefinition] = cache_ref
+            .as_ref()
+            .map(|(_, _, defs)| defs.as_slice())
+            .unwrap_or(&[]);
         if let Some(d) = active_defs
             .iter()
             .find(|d| d.name == sym && d.line_0 == line_0)
@@ -6283,7 +6967,7 @@ impl IdeApplicationState {
             .to_string();
         let hints = extract_import_hints(active_text, active_lang, sym);
         let mut best: Option<(i32, String, String, usize)> = None;
-        for def in &active_defs {
+        for def in active_defs {
             if def.name == sym && def.line_0 != line_0 {
                 let s = score_definition_for_context(def, &ctx, &hints, &active_rel, true, true);
                 if best.as_ref().is_none_or(|(bs, ..)| s > *bs) {
@@ -6324,6 +7008,7 @@ impl IdeApplicationState {
     }
 
     /// IDEA `Alt+Enter`: 在当前光标位置弹出上下文意图与快速修复菜单
+    #[allow(dead_code)]
     pub fn open_editor_intention_actions_menu(&mut self) {
         let (path, cur_line) = {
             let buf = self.active_buffer();
@@ -6595,21 +7280,45 @@ impl IdeApplicationState {
         let new_name = self.modal_text_input.as_str().trim().to_string();
         let old_name = self.rename_symbol_target.take().unwrap_or_default();
         self.focus = FocusTarget::Editor;
-        if old_name.is_empty() || new_name.is_empty() || old_name == new_name {
+        if old_name.is_empty() || new_name.is_empty() || old_name == new_name || self.open_buffers.is_empty() {
             return;
         }
-        let count = self
-            .active_buffer_mut()
-            .rename_identifier_in_buffer(&old_name, &new_name);
+        let (path, lang, line_0, col_0, text) = {
+            let b = self.active_buffer();
+            (b.path.clone(), b.language, b.cursor_line, b.cursor_col, b.text())
+        };
+        if self.lsp_hub.live_lsp_enabled && self.lsp_hub.is_live_server_ready(lang) {
+            if let Some(req_id) =
+                self.lsp_hub
+                    .request_rename(&path, lang, line_0, col_0, &text, &new_name)
+            {
+                self.pending_lsp_rename_req = Some((req_id, old_name.clone(), new_name.clone()));
+                self.status_notification = format!(
+                    "{} `{old_name}` -> `{new_name}`...",
+                    self.tr("正在通过 LSP 执行跨文件语义重命名", "Running LSP semantic rename")
+                );
+                return;
+            }
+        }
+        let mut total_count = 0usize;
+        let mut touched_files = 0usize;
+        for buf in &mut self.open_buffers {
+            if buf.language.is_same_ecosystem(lang) {
+                let c = buf.rename_identifier_in_buffer(&old_name, &new_name);
+                if c > 0 {
+                    total_count += c;
+                    touched_files += 1;
+                }
+            }
+        }
+        self.invalidate_active_inlay_hints();
         self.refresh_active_buffer_diagnostics();
         self.touch_caret_activity();
         self.status_notification = format!(
-            "{} `{}` -> `{}` ({} {})",
+            "{} `{old_name}` -> `{new_name}` ({total_count} {} / {touched_files} {})",
             self.tr("已重命名符号", "Renamed symbol"),
-            old_name,
-            new_name,
-            count,
-            self.tr("处", "occurrences")
+            self.tr("处", "occurrences"),
+            self.tr("个文件", "file(s)")
         );
     }
 
@@ -6624,6 +7333,30 @@ impl IdeApplicationState {
                 self.tr("已添加调试监视表达式", "Added debug watch")
             );
         }
+    }
+
+    pub fn submit_debug_breakpoint_condition(&mut self) {
+        let cond_raw = self.modal_text_input.as_str().trim().to_string();
+        self.focus = FocusTarget::Editor;
+        if self.open_buffers.is_empty() {
+            return;
+        }
+        let path = self.active_buffer().path.clone();
+        let line = self.active_buffer().cursor_line;
+        let cond = (!cond_raw.is_empty()).then_some(cond_raw.clone());
+        self.dap_engine
+            .set_breakpoint_condition(&path, line, cond, None);
+        self.bottom_tool = Some(ToolWindowId::Debug);
+        self.status_notification = format!(
+            "{} L{}: {}",
+            self.tr("已设置条件断点", "Set conditional breakpoint"),
+            line + 1,
+            if cond_raw.is_empty() {
+                "unconditional".to_string()
+            } else {
+                cond_raw
+            }
+        );
     }
 
     pub fn send_diagnostics_to_agent(&mut self) {
@@ -8776,6 +9509,10 @@ impl IdeApplicationState {
                 | FocusTarget::CtrlKPrompt
                 | FocusTarget::EditorFindInput
                 | FocusTarget::EditorReplaceInput
+                | FocusTarget::DatabaseQueryInput
+                | FocusTarget::DatabaseFilterInput
+                | FocusTarget::DatabaseTableSearchInput
+                | FocusTarget::DatabaseCellEditInput
         );
         let other_toolbar_popup_open = self.project_popup_open
             || self.git_branch_popup_open
@@ -8873,6 +9610,7 @@ impl IdeApplicationState {
             self.pending_lsp_hover_req = None;
             return;
         }
+        let mut hover_line_state = HighlightState::default();
         let found = self
             .hit_test_editor(x, y, canvas)
             .and_then(|(line, col)| {
@@ -8883,6 +9621,7 @@ impl IdeApplicationState {
                     return Some((line, sc, ec, spec));
                 }
                 let state = self.highlight_state_before_line(line);
+                hover_line_state = state;
                 navigable_symbol_at_line_col(&line_str, col, lang, state)
                     .map(|(word, sc, ec, _)| (line, sc, ec, word))
             });
@@ -8894,13 +9633,19 @@ impl IdeApplicationState {
         self.pending_lsp_hover_req = None;
 
         if let Some((line, sc, _ec, _)) = found {
-            let (path, lang, text) = {
+            let (path, rev, lang, text) = {
                 let b = self.active_buffer();
-                (b.path.clone(), b.language, b.text())
+                (b.path.clone(), b.revision(), b.language, b.text())
             };
-            if let Some(quick) =
-                self.compute_quick_symbol_preview(&path, lang, &text, line, sc)
-            {
+            if let Some(quick) = self.compute_quick_symbol_preview(
+                &path,
+                rev,
+                lang,
+                &text,
+                line,
+                sc,
+                hover_line_state,
+            ) {
                 self.ctrl_hover_tooltip = Some((line, sc, quick));
             }
             if self.lsp_hub.is_live_server_ready(lang) {
@@ -8917,14 +9662,35 @@ impl IdeApplicationState {
         }
         let buf = self.active_buffer();
         let lang = buf.language;
+        let rev = buf.revision();
+        let max_line = target_line.min(buf.line_count());
+
+        // Fast path: O(1) lookup from the editor's already-cached per-line highlight state table
+        if self.cached_highlight_states.0 == buf.path && self.cached_highlight_states.1 == rev {
+            if let Some(&cached) = self.cached_highlight_states.2.get(max_line) {
+                return cached;
+            }
+            if let Some(&last_st) = self.cached_highlight_states.2.last() {
+                let cached_from = self.cached_highlight_states.2.len() - 1;
+                if cached_from <= max_line {
+                    let mut state = last_st;
+                    for l in cached_from..max_line {
+                        let txt = buf.line_text(l);
+                        advance_highlight_state(&txt, lang, &mut state);
+                    }
+                    return state;
+                }
+            }
+        }
+
         let mut state = HighlightState::default();
         // SFC/HTML 文件必须从文件开头扫描 `<template>`/`<script>`/`<style>` 分区状态，避免大文件丢失 `<script>` 状态
         let start = if lang.is_sfc_or_html() {
-            target_line.saturating_sub(8000)
+            max_line.saturating_sub(8000)
         } else {
-            target_line.saturating_sub(512)
+            max_line.saturating_sub(512)
         };
-        for l in start..target_line.min(buf.line_count()) {
+        for l in start..max_line {
             let txt = buf.line_text(l);
             advance_highlight_state(&txt, lang, &mut state);
         }
@@ -9508,6 +10274,29 @@ impl IdeApplicationState {
         if self.agent_hub.poll_async_messages() {
             changed = true;
         }
+        if self.dap_engine.poll_updates() {
+            if let DebugSessionState::PausedAtBreakpoint { ref file, line } = self.dap_engine.state
+            {
+                let p = file.clone();
+                self.open_file_at_line_col(p, Some(line + 1), Some(1));
+            }
+            changed = true;
+        }
+        if self.poll_file_watcher_updates() {
+            changed = true;
+        }
+        if self.test_runner.poll_updates() {
+            changed = true;
+        }
+        if self.http_client.poll_updates() {
+            changed = true;
+        }
+        if self.db_explorer.poll_updates(self.wakeup_handle()) {
+            changed = true;
+        }
+        if self.services_remote.poll_updates() {
+            changed = true;
+        }
         let queued_before = self.agent_hub.active_session().queued_prompts.len();
         if queued_before > 0 && !self.agent_hub.is_active_session_busy() {
             self.pump_agent_wait_queue();
@@ -9765,6 +10554,19 @@ impl IdeApplicationState {
             FocusTarget::AgentModelSearch => Some(&self.agent_model_query_input),
             FocusTarget::GitCommitInput => Some(&self.git_commit_input),
             FocusTarget::GitLogSearchInput => Some(&self.git_log_search_input),
+            FocusTarget::DatabaseQueryInput => Some(&self.db_explorer.query_input),
+            FocusTarget::DatabaseFilterInput => Some(&self.db_explorer.filter_input),
+            FocusTarget::DatabaseTableSearchInput => Some(&self.db_explorer.table_search_input),
+            FocusTarget::DatabaseCellEditInput => self
+                .db_explorer
+                .inline_cell_edit
+                .as_ref()
+                .map(|e| &e.input),
+            FocusTarget::DatabaseModal => self
+                .db_explorer
+                .modal
+                .as_ref()
+                .and_then(|m| m.active_input()),
             FocusTarget::AgentHistorySearch => Some(&self.agent_history_search_input),
             FocusTarget::SearchEverywhereModal | FocusTarget::FindInFilesModal => {
                 Some(&self.search_query_input)
@@ -9780,7 +10582,13 @@ impl IdeApplicationState {
             | FocusTarget::RenamePathModal
             | FocusTarget::RenameSymbolModal
             | FocusTarget::GoToLineModal
-            | FocusTarget::AddDebugWatchModal => Some(&self.modal_text_input),
+            | FocusTarget::AddDebugWatchModal
+            | FocusTarget::DebugBreakpointConditionModal => Some(&self.modal_text_input),
+            FocusTarget::ReplaceInFilesModal => match self.replace_in_files_modal.active_field {
+                1 => Some(&self.replace_in_files_modal.replace_input),
+                2 => Some(&self.replace_in_files_modal.glob_input),
+                _ => Some(&self.replace_in_files_modal.find_input),
+            },
             FocusTarget::SettingsModal => match self.settings_sdk_focus {
                 Some(0) => Some(&self.mobile_sdk_flutter),
                 Some(1) => Some(&self.mobile_sdk_android),
@@ -9810,6 +10618,19 @@ impl IdeApplicationState {
             FocusTarget::AgentModelSearch => Some(&mut self.agent_model_query_input),
             FocusTarget::GitCommitInput => Some(&mut self.git_commit_input),
             FocusTarget::GitLogSearchInput => Some(&mut self.git_log_search_input),
+            FocusTarget::DatabaseQueryInput => Some(&mut self.db_explorer.query_input),
+            FocusTarget::DatabaseFilterInput => Some(&mut self.db_explorer.filter_input),
+            FocusTarget::DatabaseTableSearchInput => Some(&mut self.db_explorer.table_search_input),
+            FocusTarget::DatabaseCellEditInput => self
+                .db_explorer
+                .inline_cell_edit
+                .as_mut()
+                .map(|e| &mut e.input),
+            FocusTarget::DatabaseModal => self
+                .db_explorer
+                .modal
+                .as_mut()
+                .and_then(|m| m.active_input_mut()),
             FocusTarget::AgentHistorySearch => Some(&mut self.agent_history_search_input),
             FocusTarget::SearchEverywhereModal | FocusTarget::FindInFilesModal => {
                 Some(&mut self.search_query_input)
@@ -9825,7 +10646,13 @@ impl IdeApplicationState {
             | FocusTarget::RenamePathModal
             | FocusTarget::RenameSymbolModal
             | FocusTarget::GoToLineModal
-            | FocusTarget::AddDebugWatchModal => Some(&mut self.modal_text_input),
+            | FocusTarget::AddDebugWatchModal
+            | FocusTarget::DebugBreakpointConditionModal => Some(&mut self.modal_text_input),
+            FocusTarget::ReplaceInFilesModal => match self.replace_in_files_modal.active_field {
+                1 => Some(&mut self.replace_in_files_modal.replace_input),
+                2 => Some(&mut self.replace_in_files_modal.glob_input),
+                _ => Some(&mut self.replace_in_files_modal.find_input),
+            },
             FocusTarget::SettingsModal => match self.settings_sdk_focus {
                 Some(0) => Some(&mut self.mobile_sdk_flutter),
                 Some(1) => Some(&mut self.mobile_sdk_android),
@@ -9872,6 +10699,17 @@ impl IdeApplicationState {
             }
             FocusTarget::GitLogSearchInput => {
                 self.git_log_scroll = 0;
+            }
+            FocusTarget::DatabaseQueryInput => {
+                self.db_explorer.sync_query_text_from_input();
+            }
+            FocusTarget::DatabaseTableSearchInput => {
+                self.db_explorer.tree_scroll = 0;
+            }
+            FocusTarget::DatabaseCellEditInput => {
+                if let Some(edit) = self.db_explorer.inline_cell_edit.as_mut() {
+                    edit.is_null = false;
+                }
             }
             FocusTarget::AgentHistorySearch => {
                 self.agent_sessions_list_scroll = 0;
@@ -9968,7 +10806,34 @@ impl IdeApplicationState {
             if self.open_buffers.is_empty() || self.active_loading_file_id.is_some() {
                 return;
             }
-            self.active_buffer_mut().insert_str_at_cursor(text);
+            let auto_pair = self.auto_pair_brackets;
+            let mut chars = text.chars();
+            let single_ch = match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            };
+            if let Some(ch) = single_ch {
+                self.active_buffer_mut()
+                    .insert_char_with_auto_pair(ch, auto_pair);
+                if ch == '.' || ch == ':' {
+                    self.trigger_code_completion(false);
+                } else if ch == '(' || ch == ',' {
+                    self.completion_popup = None;
+                    self.trigger_signature_help();
+                } else if ch == ')' {
+                    self.signature_help_popup = None;
+                } else if self.completion_popup.is_some() {
+                    if ch.is_alphanumeric() || ch == '_' {
+                        self.trigger_code_completion(false);
+                    } else {
+                        self.completion_popup = None;
+                    }
+                }
+            } else {
+                self.active_buffer_mut().insert_str_at_cursor(text);
+                self.completion_popup = None;
+            }
+            self.invalidate_active_inlay_hints();
             self.schedule_or_refresh_active_buffer_diagnostics();
             self.ensure_editor_cursor_visible();
             self.touch_caret_activity();
@@ -9991,7 +10856,12 @@ impl IdeApplicationState {
             if self.open_buffers.is_empty() || self.active_loading_file_id.is_some() {
                 return;
             }
-            self.active_buffer_mut().backspace_at_cursor();
+            let auto_pair = self.auto_pair_brackets;
+            self.active_buffer_mut().backspace_with_auto_pair(auto_pair);
+            if self.completion_popup.is_some() {
+                self.trigger_code_completion(false);
+            }
+            self.invalidate_active_inlay_hints();
             self.schedule_or_refresh_active_buffer_diagnostics();
             self.ensure_editor_cursor_visible();
             self.touch_caret_activity();
@@ -10345,6 +11215,68 @@ impl IdeApplicationState {
                 self.touch_caret_activity();
                 return true;
             }
+            FocusTarget::DatabaseFilterInput => {
+                let idx = self.db_explorer.filter_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.db_filter_input_rect.x + 8,
+                    FontStyle::CodeMono,
+                );
+                self.db_explorer.filter_input.set_cursor_at(idx, true);
+                self.touch_caret_activity();
+                return true;
+            }
+            FocusTarget::DatabaseTableSearchInput => {
+                let idx = self.db_explorer.table_search_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.db_table_search_rect.x + 8,
+                    FontStyle::UiSmall,
+                );
+                self.db_explorer.table_search_input.set_cursor_at(idx, true);
+                self.touch_caret_activity();
+                return true;
+            }
+            FocusTarget::DatabaseCellEditInput => {
+                if let Some(edit) = self.db_explorer.inline_cell_edit.as_mut() {
+                    let idx = edit.input.hit_test_singleline(
+                        canvas,
+                        x,
+                        self.db_cell_edit_rect.x + 6,
+                        FontStyle::CodeMono,
+                    );
+                    edit.input.set_cursor_at(idx, true);
+                    self.touch_caret_activity();
+                    return true;
+                }
+            }
+            FocusTarget::DatabaseQueryInput => {
+                let r = self.db_query_input_rect;
+                let idx = if self.db_explorer.right_tab == DbRightViewTab::SqlConsole {
+                    let vis_lines = (r.h / 18).max(1) as usize;
+                    self.db_explorer.query_input.hit_test_multiline(
+                        canvas,
+                        x,
+                        y,
+                        r.x + 8,
+                        r.y + 6,
+                        (r.w - 16).max(24),
+                        18,
+                        vis_lines,
+                        FontStyle::CodeMono,
+                    )
+                } else {
+                    self.db_explorer.query_input.hit_test_singleline(
+                        canvas,
+                        x,
+                        r.x + 8,
+                        FontStyle::CodeMono,
+                    )
+                };
+                self.db_explorer.query_input.set_cursor_at(idx, true);
+                self.touch_caret_activity();
+                return true;
+            }
             FocusTarget::AgentHistorySearch => {
                 let start_x = self.agent_history_search_rect.x + 22;
                 let idx = self.agent_history_search_input.hit_test_singleline(
@@ -10661,6 +11593,20 @@ impl IdeApplicationState {
                 self.touch_caret_activity();
                 true
             }
+            _ if self.bottom_tool == Some(ToolWindowId::Database)
+                && self.db_grid_rect.contains(x, y) =>
+            {
+                if let Some(&(_, r_idx, c_idx)) =
+                    self.db_cell_rects.iter().find(|(r, _, _)| r.contains(x, y))
+                {
+                    if self.db_explorer.begin_inline_cell_edit(r_idx, c_idx) {
+                        self.focus = FocusTarget::DatabaseCellEditInput;
+                        self.touch_caret_activity();
+                        return true;
+                    }
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -10727,7 +11673,12 @@ impl IdeApplicationState {
             | FocusTarget::CloneGitRepoModal
             | FocusTarget::SettingsModal
             | FocusTarget::AgentModelSearch
-            | FocusTarget::RecentProjectsModal => self.select_all_at_focus(),
+            | FocusTarget::RecentProjectsModal
+            | FocusTarget::DatabaseQueryInput
+            | FocusTarget::DatabaseFilterInput
+            | FocusTarget::DatabaseTableSearchInput
+            | FocusTarget::DatabaseCellEditInput
+            | FocusTarget::DatabaseModal => self.select_all_at_focus(),
             _ => false,
         }
     }
@@ -11089,6 +12040,52 @@ impl IdeApplicationState {
                     self.lsp_hub.diagnostics.len().saturating_sub(3)
                 };
                 self.problems_scroll = apply_delta(self.problems_scroll, lines_delta, max_p);
+            } else if self.bottom_tool == Some(ToolWindowId::Database) {
+                if self.db_left_tree_rect.contains(x, y) {
+                    let max_s = self.db_explorer.filtered_tables().len().saturating_sub(4);
+                    self.db_explorer.tree_scroll =
+                        apply_delta(self.db_explorer.tree_scroll, lines_delta, max_s);
+                } else if self.db_explorer.right_tab == DbRightViewTab::Structure {
+                    let total_rows = self
+                        .db_explorer
+                        .active_table
+                        .as_ref()
+                        .and_then(|t| self.db_explorer.table_schemas.get(t))
+                        .map(|s| s.columns.len() + s.indexes.len() + s.foreign_keys.len() + 6)
+                        .unwrap_or(0);
+                    let max_s = total_rows.saturating_sub(4);
+                    self.db_explorer.structure_scroll =
+                        apply_delta(self.db_explorer.structure_scroll, lines_delta, max_s);
+                } else if self.db_explorer.right_tab == DbRightViewTab::SqlConsole
+                    && self.db_query_input_rect.contains(x, y)
+                {
+                    let vis = (self.db_query_input_rect.h / 18).max(1) as usize;
+                    let _ = self
+                        .db_explorer
+                        .query_input
+                        .scroll_wrapped_by(lines_delta as isize, vis);
+                } else {
+                    let total_rows = self
+                        .db_explorer
+                        .last_result
+                        .as_ref()
+                        .map(|r| r.rows.len())
+                        .unwrap_or(0);
+                    let max_s = total_rows.saturating_sub(4);
+                    self.db_explorer.result_scroll =
+                        apply_delta(self.db_explorer.result_scroll, lines_delta, max_s);
+                    if horiz_px_delta != 0 {
+                        let max_cols = self
+                            .db_explorer
+                            .last_result
+                            .as_ref()
+                            .map(|r| r.columns.len().saturating_sub(1))
+                            .unwrap_or(0);
+                        let step = if horiz_px_delta > 0 { 1 } else { -1 };
+                        self.db_explorer.result_scroll_x =
+                            apply_delta(self.db_explorer.result_scroll_x, step, max_cols);
+                    }
+                }
             } else if self.bottom_tool == Some(ToolWindowId::Debug) {
                 return;
             } else {
@@ -12189,6 +13186,14 @@ impl IdeApplicationState {
                     if tool == ToolWindowId::Terminal {
                         self.focus = FocusTarget::TerminalInput;
                         self.touch_caret_activity();
+                    } else if tool == ToolWindowId::Database {
+                        if self.db_explorer.profiles.is_empty() {
+                            self.db_explorer
+                                .discover_workspace_databases(&self.workspace_root);
+                        }
+                        if self.db_explorer.tables.is_empty() && !self.db_explorer.is_running {
+                            self.db_explorer.refresh_tables(self.wakeup_handle());
+                        }
                     } else if tool == ToolWindowId::GitLog {
                         self.git_engine.request_refresh();
                         if self.selected_git_commit_hash.is_none() {
@@ -13746,12 +14751,553 @@ impl IdeApplicationState {
                 self.commit_mobile_sdk_locations_from_inputs();
                 self.request_open_folder_dialog_with_mode(FolderPickMode::MobileSdk(slot.min(2)));
             }
+            HitAction::AcceptCompletionItem(idx) => {
+                if let Some(p) = self.completion_popup.as_mut() {
+                    p.selected_idx = idx;
+                }
+                self.accept_active_completion();
+            }
+            HitAction::ApplyCodeAction(idx) => {
+                self.apply_selected_code_action(idx);
+            }
+            HitAction::ToggleFoldAtLine(line) => {
+                if !self.open_buffers.is_empty() {
+                    self.active_buffer_mut().toggle_fold_at_line(line);
+                }
+            }
+            HitAction::CycleSplitEditorTab => {
+                if !self.open_buffers.is_empty() {
+                    self.split_tab_idx = (self.split_tab_idx + 1) % self.open_buffers.len();
+                    self.split_scroll_line = 0;
+                }
+            }
+            HitAction::ReloadExternalModifiedBuffer => {
+                if !self.open_buffers.is_empty() {
+                    let _ = self.active_buffer_mut().force_reload_from_disk();
+                    self.refresh_active_buffer_diagnostics();
+                }
+            }
+            HitAction::DismissExternalModifiedBanner => {
+                if !self.open_buffers.is_empty() {
+                    self.active_buffer_mut().external_modified_on_disk = false;
+                }
+            }
+            HitAction::LocalHistorySelect(idx) => {
+                if let Some(m) = self.local_history_modal.as_mut() {
+                    m.selected_idx = idx;
+                }
+            }
+            HitAction::LocalHistoryRestore => {
+                self.restore_selected_local_history();
+            }
+            HitAction::TestRunnerRunAll => {
+                self.test_runner.run_all(self.wakeup_handle());
+            }
+            HitAction::TestRunnerRerunFailed => {
+                self.test_runner.rerun_failed(self.wakeup_handle());
+            }
+            HitAction::TestRunnerStop => {
+                self.test_runner.stop();
+            }
+            HitAction::TestRunnerSetFilter(mode) => {
+                self.test_runner.filter = match mode {
+                    1 => TestFilterMode::FailedOnly,
+                    2 => TestFilterMode::PassedOnly,
+                    _ => TestFilterMode::All,
+                };
+            }
+            HitAction::TestRunnerSelectCase(idx) => {
+                self.test_runner.selected_case_idx = Some(idx);
+            }
+            HitAction::MergeSelectHunk(idx) => {
+                if let Some(m) = self.three_way_merge_modal.as_mut() {
+                    m.selected_hunk = idx;
+                }
+            }
+            HitAction::MergeResolveHunk(hunk_id, mode) => {
+                if let Some(m) = self.three_way_merge_modal.as_mut() {
+                    let res = match mode {
+                        0 => ConflictResolution::AcceptOurs,
+                        1 => ConflictResolution::AcceptTheirs,
+                        _ => ConflictResolution::AcceptBoth,
+                    };
+                    m.merge.set_hunk_resolution(hunk_id, res);
+                    m.status_msg = format!(
+                        "{} unresolved hunk(s)",
+                        m.merge.unresolved_count()
+                    );
+                }
+            }
+            HitAction::MergeAcceptAll(mode) => {
+                if let Some(m) = self.three_way_merge_modal.as_mut() {
+                    let res = if mode == 0 {
+                        ConflictResolution::AcceptOurs
+                    } else {
+                        ConflictResolution::AcceptTheirs
+                    };
+                    m.merge.accept_all(res);
+                    m.status_msg = "All hunks resolved — click Apply & Stage".to_string();
+                }
+            }
+            HitAction::MergeApplyAndStage => {
+                self.apply_three_way_merge_resolution_modal();
+            }
+            HitAction::RemoveBookmark(idx) => {
+                if idx < self.bookmarks.len() {
+                    self.bookmarks.remove(idx);
+                    self.save_workspace_state();
+                }
+            }
+            HitAction::TodoRescan => {
+                self.refresh_workspace_todos();
+            }
+            HitAction::TodoSetFilter(tag) => {
+                self.todo_panel.filter_tag = tag;
+                self.todo_panel.scroll = 0;
+            }
+            HitAction::HttpClientSelectRequest(idx) => {
+                self.http_client.selected_request_idx = idx;
+            }
+            HitAction::HttpClientSendSelected => {
+                if let Some(spec) = self
+                    .http_client
+                    .requests_in_file
+                    .get(self.http_client.selected_request_idx)
+                    .cloned()
+                {
+                    self.http_client.send_request(spec, self.wakeup_handle());
+                }
+            }
+            HitAction::HttpClientSendAtLine(line) => {
+                self.send_http_request_at_line(line);
+            }
+            HitAction::HttpClientCreateSampleFile => {
+                let sample_path = self.workspace_root.join("requests.http");
+                if !sample_path.exists() {
+                    let _ = std::fs::write(&sample_path, sample_http_file_template());
+                }
+                self.open_file_at_line_col(sample_path, Some(1), Some(1));
+                self.sync_http_requests_from_active_file();
+                self.project_tree.refresh();
+            }
+            HitAction::DatabaseSelectProfile(idx) => {
+                self.db_explorer.select_profile(idx, self.wakeup_handle());
+            }
+            HitAction::DatabaseExecuteQuery => {
+                self.db_explorer.execute_active_query(self.wakeup_handle());
+            }
+            HitAction::DatabaseRefreshTables => {
+                self.db_explorer.refresh_tables(self.wakeup_handle());
+            }
+            HitAction::DatabaseInspectTable(tbl) => {
+                self.db_explorer.right_tab = DbRightViewTab::Data;
+                self.db_explorer
+                    .inspect_table(&tbl, true, self.wakeup_handle());
+            }
+            HitAction::DatabaseToggleExpandTable(tbl) => {
+                if !self.db_explorer.expanded_tables.remove(&tbl) {
+                    self.db_explorer.expanded_tables.insert(tbl.clone());
+                    if !self.db_explorer.table_schemas.contains_key(&tbl) {
+                        if let Some(mut profile) = self.db_explorer.active_profile().cloned() {
+                            profile.target = self.db_explorer.effective_target(&profile);
+                            let schema = crate::db_explorer::fetch_table_schema_blocking(&profile, &tbl);
+                            self.db_explorer.table_schemas.insert(tbl, schema);
+                        }
+                    }
+                }
+            }
+            HitAction::DatabaseSwitchRightTab(tab) => {
+                self.db_explorer.right_tab = match tab {
+                    1 => DbRightViewTab::Structure,
+                    2 => DbRightViewTab::SqlConsole,
+                    _ => DbRightViewTab::Data,
+                };
+            }
+            HitAction::DatabaseSortColumn(col) => {
+                self.db_explorer
+                    .toggle_table_sort(&col, self.wakeup_handle());
+            }
+            HitAction::DatabaseSelectCell(r_idx, c_idx) => {
+                self.db_explorer.selected_row = Some(r_idx);
+                self.db_explorer.selected_col = Some(c_idx);
+            }
+            HitAction::DatabaseStartEditCell(r_idx, c_idx) => {
+                if self.db_explorer.begin_inline_cell_edit(r_idx, c_idx) {
+                    self.focus = FocusTarget::DatabaseCellEditInput;
+                    self.touch_caret_activity();
+                }
+            }
+            HitAction::DatabaseCommitEditCell => {
+                if self.db_explorer.commit_inline_cell_edit(self.wakeup_handle()) {
+                    self.focus = FocusTarget::Editor;
+                }
+            }
+            HitAction::DatabaseCancelEditCell => {
+                self.db_explorer.inline_cell_edit = None;
+                self.focus = FocusTarget::Editor;
+            }
+            HitAction::DatabaseToggleCellNull => {
+                if let Some(edit) = self.db_explorer.inline_cell_edit.as_mut() {
+                    edit.is_null = !edit.is_null;
+                    if edit.is_null {
+                        edit.input.clear();
+                    }
+                }
+            }
+            HitAction::DatabaseFocusQueryInput => {
+                self.focus = FocusTarget::DatabaseQueryInput;
+                let r = self.db_query_input_rect;
+                let idx = if self.db_explorer.right_tab == DbRightViewTab::SqlConsole {
+                    let vis_lines = (r.h / 18).max(1) as usize;
+                    self.db_explorer.query_input.hit_test_multiline(
+                        canvas,
+                        x,
+                        y,
+                        r.x + 8,
+                        r.y + 6,
+                        (r.w - 16).max(24),
+                        18,
+                        vis_lines,
+                        FontStyle::CodeMono,
+                    )
+                } else {
+                    self.db_explorer.query_input.hit_test_singleline(
+                        canvas,
+                        x,
+                        r.x + 8,
+                        FontStyle::CodeMono,
+                    )
+                };
+                self.db_explorer.query_input.set_cursor_at(idx, shift);
+                self.mouse_drag_target = Some(FocusTarget::DatabaseQueryInput);
+                self.touch_caret_activity();
+            }
+            HitAction::DatabaseFocusFilterInput => {
+                self.focus = FocusTarget::DatabaseFilterInput;
+                let idx = self.db_explorer.filter_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.db_filter_input_rect.x + 8,
+                    FontStyle::CodeMono,
+                );
+                self.db_explorer.filter_input.set_cursor_at(idx, shift);
+                self.mouse_drag_target = Some(FocusTarget::DatabaseFilterInput);
+                self.touch_caret_activity();
+            }
+            HitAction::DatabaseApplyFilter => {
+                self.db_explorer.apply_table_filter(self.wakeup_handle());
+            }
+            HitAction::DatabaseClearFilter => {
+                self.db_explorer.filter_input.clear();
+                self.db_explorer.apply_table_filter(self.wakeup_handle());
+            }
+            HitAction::DatabaseFocusTableSearch => {
+                self.focus = FocusTarget::DatabaseTableSearchInput;
+                let idx = self.db_explorer.table_search_input.hit_test_singleline(
+                    canvas,
+                    x,
+                    self.db_table_search_rect.x + 8,
+                    FontStyle::UiSmall,
+                );
+                self.db_explorer
+                    .table_search_input
+                    .set_cursor_at(idx, shift);
+                self.mouse_drag_target = Some(FocusTarget::DatabaseTableSearchInput);
+                self.touch_caret_activity();
+            }
+            HitAction::DatabasePageDelta(delta) => {
+                self.db_explorer.change_page(delta, self.wakeup_handle());
+            }
+            HitAction::DatabaseOpenAddConnection => {
+                self.db_explorer.modal = Some(DbModalState::new_connection(None));
+                self.focus = FocusTarget::DatabaseModal;
+                self.touch_caret_activity();
+            }
+            HitAction::DatabaseOpenEditConnection(idx) => {
+                if let Some(p) = self.db_explorer.profiles.get(idx) {
+                    self.db_explorer.modal = Some(DbModalState::new_connection(Some((idx, p))));
+                    self.focus = FocusTarget::DatabaseModal;
+                    self.touch_caret_activity();
+                }
+            }
+            HitAction::DatabaseDeleteConnection(idx) => {
+                self.db_explorer.delete_profile(idx);
+                self.save_workspace_state();
+            }
+            HitAction::DatabaseTestConnection => {
+                self.db_explorer.test_active_connection(self.wakeup_handle());
+            }
+            HitAction::DatabaseOpenAddRow => {
+                if let Some(tbl) = self.db_explorer.active_table.clone() {
+                    let cols = self
+                        .db_explorer
+                        .table_schemas
+                        .get(&tbl)
+                        .map(|s| s.columns.clone())
+                        .unwrap_or_default();
+                    if !cols.is_empty() {
+                        self.db_explorer.modal = Some(DbModalState::new_add_row(&cols));
+                        self.focus = FocusTarget::DatabaseModal;
+                        self.touch_caret_activity();
+                    }
+                }
+            }
+            HitAction::DatabaseConfirmDeleteSelectedRow => {
+                if let Some(row_idx) = self.db_explorer.selected_row {
+                    self.db_explorer.modal =
+                        Some(DbModalState::new_confirm(DbModalKind::ConfirmDeleteRow(row_idx)));
+                    self.focus = FocusTarget::DatabaseModal;
+                }
+            }
+            HitAction::DatabaseOpenNewTable => {
+                self.db_explorer.modal = Some(DbModalState::new_table());
+                self.focus = FocusTarget::DatabaseModal;
+                self.touch_caret_activity();
+            }
+            HitAction::DatabaseOpenAddColumn => {
+                if self.db_explorer.active_table.is_some() {
+                    self.db_explorer.modal = Some(DbModalState::new_add_column());
+                    self.focus = FocusTarget::DatabaseModal;
+                    self.touch_caret_activity();
+                }
+            }
+            HitAction::DatabaseConfirmDropTable(tbl) => {
+                self.db_explorer.modal =
+                    Some(DbModalState::new_confirm(DbModalKind::ConfirmDropTable(tbl)));
+                self.focus = FocusTarget::DatabaseModal;
+            }
+            HitAction::DatabaseConfirmTruncateTable(tbl) => {
+                self.db_explorer.modal = Some(DbModalState::new_confirm(
+                    DbModalKind::ConfirmTruncateTable(tbl),
+                ));
+                self.focus = FocusTarget::DatabaseModal;
+            }
+            HitAction::DatabaseDropColumn(tbl, col) => {
+                self.db_explorer
+                    .drop_column(&tbl, &col, self.wakeup_handle());
+            }
+            HitAction::DatabaseExportCsv => {
+                if let Some(res) = &self.db_explorer.last_result {
+                    let csv = crate::db_explorer::export_result_as_csv(res);
+                    let tbl = self
+                        .db_explorer
+                        .active_table
+                        .as_deref()
+                        .unwrap_or("query_result");
+                    let safe_name: String = tbl
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect();
+                    let out_path = self.workspace_root.join(format!("{safe_name}.csv"));
+                    if std::fs::write(&out_path, csv).is_ok() {
+                        self.status_notification = format!(
+                            "{}: {}",
+                            self.tr("已导出 CSV", "Exported CSV"),
+                            out_path.display()
+                        );
+                        self.project_tree.refresh();
+                    }
+                }
+            }
+            HitAction::DatabaseLoadSqlFile(path) => {
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    self.db_explorer.set_query_text(&content);
+                    self.db_explorer.right_tab = DbRightViewTab::SqlConsole;
+                    self.focus = FocusTarget::DatabaseQueryInput;
+                    self.touch_caret_activity();
+                }
+            }
+            HitAction::DatabaseLoadHistorySql(idx) => {
+                if let Some(sql) = self.db_explorer.query_history.get(idx).cloned() {
+                    self.db_explorer.set_query_text(&sql);
+                    self.db_explorer.right_tab = DbRightViewTab::SqlConsole;
+                    self.focus = FocusTarget::DatabaseQueryInput;
+                    self.touch_caret_activity();
+                }
+            }
+            HitAction::DatabaseModalFocusField(fid) => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    m.active_field = fid;
+                    if let DbModalKind::AddRow = m.kind {
+                        if let Some(n) = m.row_nulls.get_mut(fid) {
+                            *n = false;
+                        }
+                    }
+                    if let Some((rect, _)) =
+                        self.db_modal_field_rects.iter().find(|(_, id)| *id == fid)
+                    {
+                        let r = *rect;
+                        if let Some(inp) = m.active_input_mut() {
+                            let idx = inp.hit_test_singleline(
+                                canvas,
+                                x,
+                                r.x + 8,
+                                FontStyle::CodeMono,
+                            );
+                            inp.set_cursor_at(idx, shift);
+                        }
+                    }
+                }
+                self.focus = FocusTarget::DatabaseModal;
+                self.touch_caret_activity();
+            }
+            HitAction::DatabaseModalSetEngine(kind) => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    m.conn_kind = kind;
+                    let def = match kind {
+                        DbEngineKind::Sqlite => "./app.db",
+                        DbEngineKind::Postgres => {
+                            "postgresql://postgres:postgres@localhost:5432/postgres"
+                        }
+                        DbEngineKind::Mysql => "mysql://root@localhost:3306/app",
+                        DbEngineKind::Redis => "redis://127.0.0.1:6379/0",
+                    };
+                    m.conn_target.set_text(def);
+                }
+            }
+            HitAction::DatabaseModalToggleRowNull(idx) => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    if let Some(n) = m.row_nulls.get_mut(idx) {
+                        *n = !*n;
+                        if *n {
+                            if let Some(v) = m.row_values.get_mut(idx) {
+                                v.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            HitAction::DatabaseModalAddTableCol => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    let idx = m.new_table_cols.len() + 1;
+                    m.new_table_cols.push(crate::db_explorer::DbNewTableColumnDraft::new(
+                        &format!("col_{idx}"),
+                        "TEXT",
+                        false,
+                        false,
+                    ));
+                }
+            }
+            HitAction::DatabaseModalRemoveTableCol(idx) => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    if m.new_table_cols.len() > 1 && idx < m.new_table_cols.len() {
+                        m.new_table_cols.remove(idx);
+                    }
+                }
+            }
+            HitAction::DatabaseModalCycleTableColType(idx) => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    if let Some(c) = m.new_table_cols.get_mut(idx) {
+                        let types = ["INTEGER", "TEXT", "REAL", "BLOB", "BOOLEAN", "VARCHAR(255)", "TIMESTAMP"];
+                        let cur = types.iter().position(|&t| t == c.data_type).unwrap_or(0);
+                        c.data_type = types[(cur + 1) % types.len()].to_string();
+                    }
+                }
+            }
+            HitAction::DatabaseModalToggleTableColPk(idx) => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    if let Some(c) = m.new_table_cols.get_mut(idx) {
+                        c.is_pk = !c.is_pk;
+                    }
+                }
+            }
+            HitAction::DatabaseModalToggleTableColNull(idx) => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    if let Some(c) = m.new_table_cols.get_mut(idx) {
+                        c.not_null = !c.not_null;
+                    }
+                }
+            }
+            HitAction::DatabaseModalToggleAddColNull => {
+                if let Some(m) = self.db_explorer.modal.as_mut() {
+                    m.add_col_nullable = !m.add_col_nullable;
+                }
+            }
+            HitAction::DatabaseModalSubmit => {
+                self.submit_database_modal();
+            }
+            HitAction::DatabaseModalCancel => {
+                self.db_explorer.modal = None;
+                self.focus = FocusTarget::Editor;
+            }
+            HitAction::ServicesSelectSubTab(tab) => {
+                self.services_remote.sub_tab = tab;
+            }
+            HitAction::ServicesRefresh => {
+                self.services_remote
+                    .refresh(&self.workspace_root, self.wakeup_handle());
+            }
+            HitAction::DockerContainerAction(action, cid) => {
+                self.services_remote
+                    .run_docker_action(&action, &cid, self.wakeup_handle());
+            }
+            HitAction::RemoteOpenShell(idx) => {
+                if let Some(rt) = self.services_remote.remote_targets.get(idx).cloned() {
+                    self.bottom_tool = Some(ToolWindowId::Terminal);
+                    self.focus = FocusTarget::TerminalInput;
+                    self.terminal
+                        .active_pty_mut()
+                        .send_raw_bytes(format!("{}\r\n", rt.shell_command).as_bytes());
+                }
+            }
+            HitAction::ReplaceInFilesFocusField(fid) => {
+                self.replace_in_files_modal.active_field = fid;
+            }
+            HitAction::ReplaceInFilesToggleOption(opt) => match opt {
+                0 => self.replace_in_files_modal.case_sensitive = !self.replace_in_files_modal.case_sensitive,
+                1 => self.replace_in_files_modal.use_regex = !self.replace_in_files_modal.use_regex,
+                _ => self.replace_in_files_modal.whole_word = !self.replace_in_files_modal.whole_word,
+            },
+            HitAction::ReplaceInFilesRun(dry_run) => {
+                self.run_replace_in_files(dry_run);
+            }
+            HitAction::PluginsReload => {
+                self.plugin_registry.reload();
+                self.status_notification = format!(
+                    "{}: {}",
+                    self.tr("已重新加载插件", "Reloaded plugins"),
+                    self.plugin_registry.plugins.len()
+                );
+            }
+            HitAction::PluginsScaffoldSample => {
+                self.scaffold_and_reload_sample_plugin();
+            }
+            HitAction::PluginsToggle(pid) => {
+                self.plugin_registry.toggle_plugin(&pid);
+                self.save_global_settings();
+            }
+            HitAction::PluginsApplyTheme(tid) => {
+                if let Some(custom_theme) = self.plugin_registry.apply_custom_theme(&tid) {
+                    self.theme = custom_theme;
+                    self.plugin_registry.active_custom_theme_id = Some(tid);
+                    self.save_global_settings();
+                }
+            }
+            HitAction::OpenDebugBreakpointConditionModal => {
+                if !self.open_buffers.is_empty() {
+                    let path = self.active_buffer().path.clone();
+                    let line = self.active_buffer().cursor_line;
+                    let existing = self
+                        .dap_engine
+                        .breakpoint_spec(&path, line)
+                        .and_then(|s| s.condition.clone())
+                        .unwrap_or_default();
+                    self.modal_text_input.set_text(&existing);
+                    self.focus = FocusTarget::DebugBreakpointConditionModal;
+                    self.touch_caret_activity();
+                }
+            }
             HitAction::CloseModalOrPopup => {
                 if self.focus == FocusTarget::SettingsModal {
                     self.close_settings_modal();
                 } else {
                     self.focus = FocusTarget::Editor;
                 }
+                self.completion_popup = None;
+                self.signature_help_popup = None;
+                self.code_actions_popup = None;
+                self.local_history_modal = None;
+                self.three_way_merge_modal = None;
                 self.pending_open_workspace = None;
                 self.active_image_preview = None;
                 self.prev_focus_before_image_preview = None;
@@ -15262,6 +16808,14 @@ impl IdeApplicationState {
         self.prompt_modal_input_rect = Rect::new(0, 0, 0, 0);
         self.recent_projects_input_rect = Rect::new(0, 0, 0, 0);
         self.git_log_search_rect = Rect::new(0, 0, 0, 0);
+        self.db_left_tree_rect = Rect::new(0, 0, 0, 0);
+        self.db_grid_rect = Rect::new(0, 0, 0, 0);
+        self.db_query_input_rect = Rect::new(0, 0, 0, 0);
+        self.db_filter_input_rect = Rect::new(0, 0, 0, 0);
+        self.db_table_search_rect = Rect::new(0, 0, 0, 0);
+        self.db_cell_edit_rect = Rect::new(0, 0, 0, 0);
+        self.db_cell_rects.clear();
+        self.db_modal_field_rects.clear();
         self.git_commit_input_box_rect = Rect::new(0, 0, 0, 0);
         self.ctrl_k_input_box_rect = Rect::new(0, 0, 0, 0);
         self.editor_find_input_rect = Rect::new(0, 0, 0, 0);
@@ -15294,7 +16848,7 @@ impl IdeApplicationState {
         // 1. Islands 外围深色底板
         canvas.clear(t.window_bg);
 
-        let top_bar_h = 38;
+        let top_bar_h = 40;
         let status_bar_h = 26;
         let left_stripe_w = 42;
         let right_stripe_w = 42;
@@ -15550,12 +17104,30 @@ impl IdeApplicationState {
         if self.symbol_nav_popup.is_some() {
             self.render_symbol_nav_popup(canvas, w, h);
         }
+        if self.signature_help_popup.is_some() {
+            self.render_signature_help_popup(canvas, w);
+        }
+        if self.completion_popup.is_some() {
+            self.render_completion_popup(canvas, w, h);
+        }
+        if self.code_actions_popup.is_some() {
+            self.render_code_actions_popup(canvas, w, h);
+        }
         match self.focus {
             FocusTarget::SearchEverywhereModal => {
                 self.render_search_everywhere_modal(canvas, w, h);
             }
             FocusTarget::FindInFilesModal => {
                 self.render_find_in_files_modal(canvas, w, h);
+            }
+            FocusTarget::ReplaceInFilesModal => {
+                self.render_replace_in_files_modal(canvas, w, h);
+            }
+            FocusTarget::LocalHistoryModal => {
+                self.render_local_history_modal(canvas, w, h);
+            }
+            FocusTarget::ThreeWayMergeModal => {
+                self.render_three_way_merge_modal(canvas, w, h);
             }
             FocusTarget::NewFileModal
             | FocusTarget::NewFolderModal
@@ -15567,7 +17139,8 @@ impl IdeApplicationState {
             | FocusTarget::RenamePathModal
             | FocusTarget::RenameSymbolModal
             | FocusTarget::GoToLineModal
-            | FocusTarget::AddDebugWatchModal => {
+            | FocusTarget::AddDebugWatchModal
+            | FocusTarget::DebugBreakpointConditionModal => {
                 self.render_input_prompt_modal(canvas, w, h);
             }
             FocusTarget::GitMergeModal
@@ -15601,6 +17174,9 @@ impl IdeApplicationState {
             }
             FocusTarget::ImagePreviewModal => {
                 self.render_image_preview_modal(canvas, w, h);
+            }
+            FocusTarget::DatabaseModal => {
+                self.render_database_modal(canvas, w, h);
             }
             _ => {}
         }
@@ -15739,29 +17315,41 @@ impl IdeApplicationState {
     fn render_main_toolbar(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
+        let is_islands = t.is_islands();
         canvas.fill_rect(rect, t.main_toolbar_bg);
-        if t.kind == ThemeKind::DarculaClassic {
+        if is_islands {
+            // 对齐官方 IntelliJ IDEA 2025.3/2026 Islands 顶部项目色环境光渐变（峰值位于项目徽标处，柔和衰减至 #26282C）
+            let grad_w = rect.w.min(640);
+            let peak_alpha = if t.kind == ThemeKind::IslandsDark { 86 } else { 26 };
+            canvas.fill_project_header_gradient(
+                Rect::new(rect.x, rect.y, grad_w, rect.h),
+                0xC66E3B,
+                rect.x + 126,
+                peak_alpha,
+            );
+        } else {
             canvas.fill_rect(
                 Rect::new(rect.x, rect.y + rect.h - 1, rect.w, 1),
                 t.border_color,
             );
         }
+        let bar_hover_bg = t.stripe_hover_bg();
 
         // 1. 左侧：RI 品牌徽标 + ≡ 主菜单图标（悬停展示菜单内容，点击直接打开文件菜单）
-        self.hamburger_trigger_rect = Rect::new(10, 6, 54, 26);
-        let logo_rect = Rect::new(10, 7, 24, 24);
+        self.hamburger_trigger_rect = Rect::new(10, 7, 54, 26);
+        let logo_rect = Rect::new(10, 8, 24, 24);
         canvas.draw_ri_logo_icon(logo_rect);
         self.hit_regions
             .push((logo_rect, HitAction::OpenHamburgerFileMenu));
 
         let menu_expanded = self.hamburger_menu_expanded || self.always_show_main_menu;
-        let ham_btn = Rect::new(38, 6, 26, 26);
+        let ham_btn = Rect::new(38, 7, 26, 26);
         if menu_expanded {
             canvas.fill_rounded_rect(ham_btn, 6, t.popup_hover_bg);
         } else if ham_btn.contains(hx, hy) {
-            canvas.fill_rounded_rect(ham_btn, 6, t.panel_bg);
+            canvas.fill_rounded_rect(ham_btn, 6, bar_hover_bg);
         }
-        canvas.draw_hamburger_icon(44, 13, if menu_expanded { 0xFFFFFF } else { t.text_secondary });
+        canvas.draw_hamburger_icon(44, 14, if menu_expanded { 0xFFFFFF } else { t.text_secondary });
         self.hit_regions
             .push((ham_btn, HitAction::OpenHamburgerFileMenu));
 
@@ -15780,14 +17368,14 @@ impl IdeApplicationState {
                 if mx + item_w > menu_right_limit && mx > 68 {
                     break;
                 }
-                let item_rect = Rect::new(mx, 6, item_w, 26);
+                let item_rect = Rect::new(mx, 7, item_w, 26);
                 let active = self.active_menu_category == Some(cat);
                 let hovered = item_rect.contains(hx, hy);
                 if active || hovered {
                     canvas.fill_rounded_rect(
                         item_rect,
                         6,
-                        if active { t.popup_hover_bg } else { t.panel_bg },
+                        if active { t.popup_hover_bg } else { bar_hover_bg },
                     );
                 }
                 canvas.draw_text_centered(
@@ -15805,7 +17393,7 @@ impl IdeApplicationState {
                     .push((item_rect, HitAction::OpenMenuCategory(cat)));
                 mx += item_w + 2;
             }
-            self.menu_trigger_and_bar_rect = Rect::new(8, 0, (mx - 8 + 8).max(60), 42);
+            self.menu_trigger_and_bar_rect = Rect::new(8, 0, (mx - 8 + 8).max(60), 44);
             mx
         } else {
             self.menu_trigger_and_bar_rect = Rect::new(0, 0, 0, 0);
@@ -15815,22 +17403,22 @@ impl IdeApplicationState {
             let (ws_tw, _) = canvas.measure_text(&ws_name, FontStyle::UiBold);
             let proj_w = (ws_tw + 54).clamp(120, 224);
             let mut cur_x = 68;
-            let proj_box = Rect::new(cur_x, 5, proj_w, 28);
+            let proj_box = Rect::new(cur_x, 6, proj_w, 28);
             if self.project_popup_open || proj_box.contains(hx, hy) {
-                canvas.fill_rounded_rect(proj_box, 7, t.panel_header_bg);
+                canvas.fill_rounded_rect(proj_box, 7, bar_hover_bg);
             }
-            let badge_rect = Rect::new(cur_x + 5, 9, 20, 20);
-            canvas.fill_rounded_rect(badge_rect, 5, 0xCF6A33);
+            let badge_rect = Rect::new(cur_x + 5, 10, 20, 20);
+            canvas.fill_rounded_rect(badge_rect, 5, 0xD87A4A);
             canvas.draw_text_centered(badge_rect, &ws_badge, 0xFFFFFF, FontStyle::UiSmall);
             canvas.draw_text_styled(
                 cur_x + 31,
-                10,
+                11,
                 &ws_name,
                 t.text_primary,
                 proj_w - 50,
                 FontStyle::UiBold,
             );
-            canvas.draw_chevron_down(cur_x + proj_w - 16, 17, t.text_muted);
+            canvas.draw_chevron_down(cur_x + proj_w - 16, 18, t.text_secondary);
             self.hit_regions
                 .push((proj_box, HitAction::ToggleProjectPopup));
             cur_x += proj_w + 6;
@@ -15858,14 +17446,14 @@ impl IdeApplicationState {
                 let (btw, _) = canvas.measure_text(&branch_name, FontStyle::UiRegular);
                 let git_extra = if self.git_load_alpha > 0.02 { 16 } else { 0 };
                 let git_w = (btw + 46 + git_extra).clamp(84, 198);
-                let git_box = Rect::new(cur_x, 5, git_w, 28);
+                let git_box = Rect::new(cur_x, 6, git_w, 28);
                 if self.git_branch_popup_open || git_box.contains(hx, hy) {
-                    canvas.fill_rounded_rect(git_box, 7, t.panel_header_bg);
+                    canvas.fill_rounded_rect(git_box, 7, bar_hover_bg);
                 }
-                canvas.draw_git_branch_icon(cur_x + 8, 12, t.text_secondary);
+                canvas.draw_git_branch_icon(cur_x + 8, 13, t.text_secondary);
                 canvas.draw_text_styled(
                     cur_x + 24,
-                    10,
+                    11,
                     &branch_name,
                     t.text_primary,
                     git_w - 40 - git_extra,
@@ -15874,7 +17462,7 @@ impl IdeApplicationState {
                 if self.git_load_alpha > 0.02 {
                     canvas.draw_subtle_spinner(
                         cur_x + git_w - 25,
-                        19,
+                        20,
                         4.5,
                         self.spinner_phase(),
                         t.accent_blue,
@@ -15882,7 +17470,7 @@ impl IdeApplicationState {
                         self.git_load_alpha,
                     );
                 }
-                canvas.draw_chevron_down(cur_x + git_w - 15, 17, t.text_muted);
+                canvas.draw_chevron_down(cur_x + git_w - 15, 18, t.text_secondary);
                 self.hit_regions
                     .push((git_box, HitAction::ToggleGitBranchPopup));
                 cur_x += git_w;
@@ -15892,7 +17480,7 @@ impl IdeApplicationState {
 
         // 4. 最右侧：自定义无边框窗口控制按钮 [—] [□/❐] [×] (预留 138px)
         let cap_w = 46;
-        let cap_h = rect.h - 1;
+        let cap_h = rect.h;
         let min_rect = Rect::new(rect.w - cap_w * 3, 0, cap_w, cap_h);
         let max_rect = Rect::new(rect.w - cap_w * 2, 0, cap_w, cap_h);
         let close_rect = Rect::new(rect.w - cap_w, 0, cap_w, cap_h);
@@ -15900,9 +17488,9 @@ impl IdeApplicationState {
         let min_hot = min_rect.contains(hx, hy);
         let min_pressed = self.armed_window_control == Some(WindowControlCmd::Minimize) && min_hot;
         if min_pressed {
-            canvas.fill_rect(min_rect, blend_rgb(t.panel_bg, 0x000000, 0.28));
+            canvas.fill_rect(min_rect, blend_rgb(bar_hover_bg, 0x000000, 0.20));
         } else if min_hot {
-            canvas.fill_rect(min_rect, t.panel_bg);
+            canvas.fill_rect(min_rect, bar_hover_bg);
         }
         canvas.draw_window_minimize_icon(
             min_rect.x + cap_w / 2,
@@ -15918,9 +17506,9 @@ impl IdeApplicationState {
         let max_pressed =
             self.armed_window_control == Some(WindowControlCmd::ToggleMaximize) && max_hot;
         if max_pressed {
-            canvas.fill_rect(max_rect, blend_rgb(t.panel_bg, 0x000000, 0.28));
+            canvas.fill_rect(max_rect, blend_rgb(bar_hover_bg, 0x000000, 0.20));
         } else if max_hot {
-            canvas.fill_rect(max_rect, t.panel_bg);
+            canvas.fill_rect(max_rect, bar_hover_bg);
         }
         if self.window_maximized {
             canvas.draw_window_restore_icon(
@@ -16003,21 +17591,21 @@ impl IdeApplicationState {
             let mob_w = (mtw + 48).clamp(112, 176);
             let mob_x = cfg_x - mob_w - 6;
             if mob_x >= left_content_end_x + 8 {
-                let mob_box = Rect::new(mob_x, 5, mob_w, 28);
-                canvas.fill_rounded_rect(
-                    mob_box,
-                    6,
-                    if self.mobile_popup_open || mob_box.contains(hx, hy) {
-                        t.popup_hover_bg
-                    } else {
-                        t.panel_bg
-                    },
-                );
-                canvas.draw_mobile_phone_icon(mob_x + 7, 12, status_dot_color);
-                canvas.fill_circle(mob_x + 19, 23, 3, status_dot_color);
+                let mob_box = Rect::new(mob_x, 6, mob_w, 28);
+                if self.mobile_popup_open || mob_box.contains(hx, hy) {
+                    canvas.fill_rounded_rect(
+                        mob_box,
+                        7,
+                        if self.mobile_popup_open { t.popup_hover_bg } else { bar_hover_bg },
+                    );
+                } else if !is_islands {
+                    canvas.fill_rounded_rect(mob_box, 6, t.panel_bg);
+                }
+                canvas.draw_mobile_phone_icon(mob_x + 7, 13, status_dot_color);
+                canvas.fill_circle(mob_x + 19, 24, 3, status_dot_color);
                 canvas.draw_text_styled(
                     mob_x + 25,
-                    11,
+                    12,
                     &mob_label,
                     if missing_cnt > 0 {
                         0xF78166
@@ -16027,7 +17615,7 @@ impl IdeApplicationState {
                     mob_w - 40,
                     FontStyle::UiSmall,
                 );
-                canvas.draw_chevron_down(mob_x + mob_w - 14, 17, t.text_muted);
+                canvas.draw_chevron_down(mob_x + mob_w - 14, 18, t.text_muted);
                 self.hit_regions
                     .push((mob_box, HitAction::ToggleMobilePopup));
             }
@@ -16035,34 +17623,33 @@ impl IdeApplicationState {
 
         let active_running = self.active_run_config_is_running();
         if self.show_toolbar_run_widget && cfg_x + cfg_w + 8 <= right_actions_start_x {
-            let cfg_box = Rect::new(cfg_x, 5, cfg_w, 28);
-            canvas.fill_rounded_rect(
-                cfg_box,
-                7,
-                if self.run_config_popup_open || cfg_box.contains(hx, hy) {
-                    t.popup_hover_bg
-                } else {
-                    t.panel_bg
-                },
-            );
+            let cfg_box = Rect::new(cfg_x, 6, cfg_w, 28);
+            // 对齐官方截图：运行配置下拉默认透明无胶囊框，仅悬停或打开时高亮
+            if self.run_config_popup_open {
+                canvas.fill_rounded_rect(cfg_box, 7, t.popup_hover_bg);
+            } else if cfg_box.contains(hx, hy) {
+                canvas.fill_rounded_rect(cfg_box, 7, bar_hover_bg);
+            } else if !is_islands {
+                canvas.fill_rounded_rect(cfg_box, 7, t.panel_bg);
+            }
             if let Some(cfg) = self.run_configs.get(self.active_run_config) {
-                canvas.draw_run_config_icon(cfg_x + 8, 12, cfg);
+                canvas.draw_run_config_icon(cfg_x + 8, 13, cfg);
             } else {
                 let icon_path = self.active_buffer().path.clone();
-                canvas.draw_path_file_icon(cfg_x + 8, 12, &icon_path);
+                canvas.draw_path_file_icon(cfg_x + 8, 13, &icon_path);
             }
             if active_running {
-                canvas.fill_circle(cfg_x + 21, 24, 3, t.run_green);
+                canvas.fill_circle(cfg_x + 21, 25, 3, t.run_green);
             }
             canvas.draw_text_styled(
                 cfg_x + 26,
-                10,
+                11,
                 cfg_name,
                 t.text_primary,
                 cfg_w - 42,
                 FontStyle::UiRegular,
             );
-            canvas.draw_chevron_down(cfg_x + cfg_w - 15, 17, t.text_muted);
+            canvas.draw_chevron_down(cfg_x + cfg_w - 15, 18, t.text_secondary);
             self.hit_regions
                 .push((cfg_box, HitAction::ToggleRunConfigPopup));
         }
@@ -16071,24 +17658,24 @@ impl IdeApplicationState {
 
         if self.show_toolbar_run_widget {
             // 绑定当前选中配置：空闲显示绿色运行三角 ▷，当前配置运行中变为暂停/停止 ❚❚ (Shift+F10)
-            let run_btn = Rect::new(ix, 6, 26, 26);
+            let run_btn = Rect::new(ix, 7, 26, 26);
             if run_btn.contains(hx, hy) {
-                canvas.fill_rounded_rect(run_btn, 6, t.panel_header_bg);
+                canvas.fill_rounded_rect(run_btn, 6, bar_hover_bg);
             }
             if active_running {
-                canvas.draw_pause_icon(ix + 7, 13, 12, t.breakpoint_red);
+                canvas.draw_pause_icon(ix + 7, 14, 12, t.breakpoint_red);
             } else {
-                canvas.stroke_play_triangle(ix + 7, 13, 12, t.run_green);
+                canvas.stroke_play_triangle(ix + 7, 14, 12, t.run_green);
             }
             self.hit_regions.push((run_btn, HitAction::RunActiveConfig));
             ix += 28;
 
             // 空心绿色 Debug 虫子图标 (Shift+F9)
-            let dbg_btn = Rect::new(ix, 6, 26, 26);
+            let dbg_btn = Rect::new(ix, 7, 26, 26);
             if dbg_btn.contains(hx, hy) {
-                canvas.fill_rounded_rect(dbg_btn, 6, t.panel_header_bg);
+                canvas.fill_rounded_rect(dbg_btn, 6, bar_hover_bg);
             }
-            canvas.draw_debug_bug_outline_icon(ix + 6, 11, t.run_green);
+            canvas.draw_debug_bug_outline_icon(ix + 6, 12, t.run_green);
             self.hit_regions
                 .push((dbg_btn, HitAction::DebugActiveConfig));
             ix += 28;
@@ -16097,76 +17684,101 @@ impl IdeApplicationState {
         }
 
         // 更多操作 ⋮
-        let more_btn = Rect::new(ix, 6, 24, 26);
+        let more_btn = Rect::new(ix, 7, 24, 26);
         if self.more_menu_popup_open || more_btn.contains(hx, hy) {
-            canvas.fill_rounded_rect(more_btn, 5, t.panel_bg);
+            canvas.fill_rounded_rect(more_btn, 6, bar_hover_bg);
         }
-        canvas.draw_more_dots_icon(ix + 7, 12, t.text_muted);
+        canvas.draw_more_dots_icon(ix + 7, 13, t.text_secondary);
         self.hit_regions
             .push((more_btn, HitAction::ToggleMoreMenuPopup));
         ix += 26;
 
         // Search Everywhere 放大镜图标 🔍 (双击 Shift)
-        let search_btn = Rect::new(ix, 6, 26, 26);
+        let search_btn = Rect::new(ix, 7, 26, 26);
         if search_btn.contains(hx, hy) {
-            canvas.fill_rounded_rect(search_btn, 5, t.panel_bg);
+            canvas.fill_rounded_rect(search_btn, 6, bar_hover_bg);
         }
-        canvas.draw_search_icon(ix + 5, 11, t.text_secondary);
+        canvas.draw_search_icon(ix + 5, 12, t.text_secondary);
         self.hit_regions
             .push((search_btn, HitAction::ToggleSearchEverywhere));
         ix += 28;
 
         // 设置齿轮图标 ⚙ (Ctrl+Alt+S)
-        let gear_btn = Rect::new(ix, 6, 26, 26);
+        let gear_btn = Rect::new(ix, 7, 26, 26);
         if gear_btn.contains(hx, hy) {
-            canvas.fill_rounded_rect(gear_btn, 5, t.panel_bg);
+            canvas.fill_rounded_rect(gear_btn, 6, bar_hover_bg);
         }
-        canvas.draw_gear_icon(ix + 5, 12, t.text_secondary);
+        canvas.draw_gear_icon(ix + 5, 13, t.text_secondary);
         self.hit_regions.push((
             gear_btn,
             HitAction::ExecuteIdeAction(IdeAction::OpenSettingsModal),
         ));
 
-        // 垂直分割线分隔 IDE 工具栏与系统窗口控制区
-        canvas.fill_rect(Rect::new(min_rect.x - 4, 9, 1, 20), t.border_color);
+        if !is_islands {
+            // Darcula Classic 保留工具栏与系统窗口控制区分割线
+            canvas.fill_rect(Rect::new(min_rect.x - 4, 10, 1, 20), t.border_color);
+        }
     }
 
     fn render_left_stripe(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
+        let is_islands = t.is_islands();
         canvas.fill_rect(rect, t.tool_stripe_bg);
 
         let top_tools = [
             ToolWindowId::Project,
             ToolWindowId::Commit,
             ToolWindowId::Structure,
+            ToolWindowId::Bookmarks,
         ];
         for (idx, id) in top_tools.into_iter().enumerate() {
             let y = rect.y + 8 + (idx as i32) * 38;
-            let btn = Rect::new(rect.x + 5, y, 32, 30);
+            let btn = Rect::new(rect.x + 5, y, 32, 32);
             let active = self.left_tool == Some(id);
+            let focused = active
+                && match id {
+                    ToolWindowId::Commit => matches!(self.focus, FocusTarget::GitCommitInput),
+                    _ => false,
+                };
             let hovered = !active && btn.contains(hx, hy);
-            if active {
+            if is_islands {
+                if focused {
+                    canvas.fill_rounded_rect(btn, 7, t.stripe_focused_bg());
+                } else if active {
+                    canvas.fill_rounded_rect(btn, 7, t.stripe_open_bg());
+                } else if hovered {
+                    canvas.fill_rounded_rect(btn, 7, t.stripe_hover_bg());
+                }
+            } else if active {
                 canvas.fill_rounded_rect(btn, 6, t.panel_bg);
-                canvas.fill_rounded_rect(Rect::new(rect.x + 1, y + 6, 3, 18), 1, t.accent_blue);
+                canvas.fill_rounded_rect(Rect::new(rect.x + 1, y + 6, 3, 20), 1, t.accent_blue);
             } else if hovered {
                 canvas.fill_rounded_rect(btn, 6, t.panel_bg);
             }
-            let icon_color = if active || hovered {
+            let icon_color = if focused {
+                0xFFFFFF
+            } else if active || hovered {
                 t.text_primary
+            } else if is_islands {
+                t.text_secondary
             } else {
                 t.text_muted
             };
             let ix = btn.x + 8;
-            let iy = btn.y + 7;
+            let iy = btn.y + 8;
             match id {
                 ToolWindowId::Project => canvas.draw_folder_outline_icon(ix, iy, icon_color),
                 ToolWindowId::Commit => {
                     canvas.draw_commit_icon(ix, iy, icon_color);
                     let chg_cnt = self.git_engine.changed_files.len();
                     if chg_cnt > 0 {
-                        let badge_cutout = if active || hovered {
-                            t.panel_bg
+                        let badge_cutout = if focused {
+                            t.stripe_focused_bg()
+                        } else if active {
+                            t.stripe_open_bg()
+                        } else if hovered {
+                            t.stripe_hover_bg()
                         } else {
                             t.tool_stripe_bg
                         };
@@ -16180,6 +17792,9 @@ impl IdeApplicationState {
                     }
                 }
                 ToolWindowId::Structure => canvas.draw_structure_icon(ix, iy, icon_color),
+                ToolWindowId::Bookmarks => {
+                    canvas.draw_text_centered(btn, "★", icon_color, FontStyle::UiBold);
+                }
                 _ => {}
             }
             self.hit_regions.push((btn, HitAction::ToggleLeftTool(id)));
@@ -16191,26 +17806,55 @@ impl IdeApplicationState {
             ToolWindowId::Terminal,
             ToolWindowId::Problems,
             ToolWindowId::Debug,
+            ToolWindowId::Tests,
+            ToolWindowId::Database,
+            ToolWindowId::Services,
         ];
         let base_y = rect.y + rect.h - (bottom_tools.len() as i32) * 38 - 6;
         for (idx, id) in bottom_tools.into_iter().enumerate() {
             let y = base_y + (idx as i32) * 38;
-            let btn = Rect::new(rect.x + 5, y, 32, 30);
+            let btn = Rect::new(rect.x + 5, y, 32, 32);
             let active = self.bottom_tool == Some(id);
+            let focused = active
+                && match id {
+                    ToolWindowId::Terminal => matches!(self.focus, FocusTarget::TerminalInput),
+                    ToolWindowId::GitLog => matches!(self.focus, FocusTarget::GitLogSearchInput),
+                    ToolWindowId::Database => matches!(
+                        self.focus,
+                        FocusTarget::DatabaseQueryInput
+                            | FocusTarget::DatabaseFilterInput
+                            | FocusTarget::DatabaseTableSearchInput
+                            | FocusTarget::DatabaseCellEditInput
+                            | FocusTarget::DatabaseModal
+                    ),
+                    _ => false,
+                };
             let hovered = !active && btn.contains(hx, hy);
-            if active {
+            if is_islands {
+                if focused {
+                    canvas.fill_rounded_rect(btn, 7, t.stripe_focused_bg());
+                } else if active {
+                    canvas.fill_rounded_rect(btn, 7, t.stripe_open_bg());
+                } else if hovered {
+                    canvas.fill_rounded_rect(btn, 7, t.stripe_hover_bg());
+                }
+            } else if active {
                 canvas.fill_rounded_rect(btn, 6, t.panel_bg);
-                canvas.fill_rounded_rect(Rect::new(rect.x + 1, y + 6, 3, 18), 1, t.accent_blue);
+                canvas.fill_rounded_rect(Rect::new(rect.x + 1, y + 6, 3, 20), 1, t.accent_blue);
             } else if hovered {
                 canvas.fill_rounded_rect(btn, 6, t.panel_bg);
             }
-            let icon_color = if active || hovered {
+            let icon_color = if focused {
+                0xFFFFFF
+            } else if active || hovered {
                 t.text_primary
+            } else if is_islands {
+                t.text_secondary
             } else {
                 t.text_muted
             };
             let ix = btn.x + 8;
-            let iy = btn.y + 7;
+            let iy = btn.y + 8;
             match id {
                 ToolWindowId::GitLog => canvas.draw_git_branch_icon(ix + 2, iy + 1, icon_color),
                 ToolWindowId::Terminal => canvas.draw_terminal_icon(ix, iy, icon_color),
@@ -16219,8 +17863,12 @@ impl IdeApplicationState {
                     let (err_cnt, warn_cnt, _) = self.lsp_hub.diagnostic_counts();
                     let prob_cnt = err_cnt + warn_cnt;
                     if prob_cnt > 0 {
-                        let badge_cutout = if active || hovered {
-                            t.panel_bg
+                        let badge_cutout = if focused {
+                            t.stripe_focused_bg()
+                        } else if active {
+                            t.stripe_open_bg()
+                        } else if hovered {
+                            t.stripe_hover_bg()
                         } else {
                             t.tool_stripe_bg
                         };
@@ -16233,6 +17881,15 @@ impl IdeApplicationState {
                     }
                 }
                 ToolWindowId::Debug => canvas.draw_debug_bug_outline_icon(ix + 1, iy, icon_color),
+                ToolWindowId::Tests => {
+                    canvas.draw_text_centered(btn, "✓", icon_color, FontStyle::UiBold);
+                }
+                ToolWindowId::Database => {
+                    canvas.draw_database_icon(ix, iy, icon_color);
+                }
+                ToolWindowId::Services => {
+                    canvas.draw_text_centered(btn, "🐳", icon_color, FontStyle::UiSmall);
+                }
                 _ => {}
             }
             self.hit_regions
@@ -16243,16 +17900,33 @@ impl IdeApplicationState {
     fn render_right_stripe(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
+        let is_islands = t.is_islands();
         canvas.fill_rect(rect, t.tool_stripe_bg);
 
         // 1. AI 助手图标
-        let ai_btn = Rect::new(rect.x + 5, rect.y + 8, 32, 30);
+        let ai_btn = Rect::new(rect.x + 5, rect.y + 8, 32, 32);
         let ai_active = self.right_agent_open && self.right_panel_tab == RightPanelTab::Chat;
+        let ai_focused = ai_active
+            && matches!(
+                self.focus,
+                FocusTarget::AgentChatInput
+                    | FocusTarget::AgentChatStream
+                    | FocusTarget::AgentModelSearch
+                    | FocusTarget::AgentHistorySearch
+            );
         let ai_hovered = !ai_active && ai_btn.contains(hx, hy);
-        if ai_active {
+        if is_islands {
+            if ai_focused {
+                canvas.fill_rounded_rect(ai_btn, 7, t.stripe_focused_bg());
+            } else if ai_active {
+                canvas.fill_rounded_rect(ai_btn, 7, t.stripe_open_bg());
+            } else if ai_hovered {
+                canvas.fill_rounded_rect(ai_btn, 7, t.stripe_hover_bg());
+            }
+        } else if ai_active {
             canvas.fill_rounded_rect(ai_btn, 6, t.panel_bg);
             canvas.fill_rounded_rect(
-                Rect::new(rect.x + rect.w - 4, rect.y + 14, 3, 18),
+                Rect::new(rect.x + rect.w - 4, rect.y + 14, 3, 20),
                 1,
                 t.accent_blue,
             );
@@ -16261,11 +17935,13 @@ impl IdeApplicationState {
         }
         canvas.draw_ai_sparkle_icon(
             ai_btn.x + 9,
-            ai_btn.y + 7,
-            if ai_active {
-                t.accent_blue
-            } else if ai_hovered {
-                t.text_primary
+            ai_btn.y + 8,
+            if ai_focused {
+                0xFFFFFF
+            } else if ai_active || ai_hovered {
+                if is_islands { t.text_primary } else { t.accent_blue }
+            } else if is_islands {
+                t.text_secondary
             } else {
                 t.text_muted
             },
@@ -16280,13 +17956,19 @@ impl IdeApplicationState {
         ));
 
         // 2. 更改 / Diff 图标
-        let chg_btn = Rect::new(rect.x + 5, rect.y + 46, 32, 30);
+        let chg_btn = Rect::new(rect.x + 5, rect.y + 46, 32, 32);
         let chg_active = self.right_agent_open && self.right_panel_tab == RightPanelTab::Changes;
         let chg_hovered = !chg_active && chg_btn.contains(hx, hy);
-        if chg_active {
+        if is_islands {
+            if chg_active {
+                canvas.fill_rounded_rect(chg_btn, 7, t.stripe_open_bg());
+            } else if chg_hovered {
+                canvas.fill_rounded_rect(chg_btn, 7, t.stripe_hover_bg());
+            }
+        } else if chg_active {
             canvas.fill_rounded_rect(chg_btn, 6, t.panel_bg);
             canvas.fill_rounded_rect(
-                Rect::new(rect.x + rect.w - 4, rect.y + 52, 3, 18),
+                Rect::new(rect.x + rect.w - 4, rect.y + 52, 3, 20),
                 1,
                 t.accent_blue,
             );
@@ -16295,9 +17977,11 @@ impl IdeApplicationState {
         }
         canvas.draw_changes_diff_icon(
             chg_btn.x + 8,
-            chg_btn.y + 7,
+            chg_btn.y + 8,
             if chg_active || chg_hovered {
                 t.text_primary
+            } else if is_islands {
+                t.text_secondary
             } else {
                 t.text_muted
             },
@@ -16312,16 +17996,22 @@ impl IdeApplicationState {
         ));
 
         // 3. 设置与快捷键图标（已移除右侧主题切换按钮，仅保留系统设置中的主题切换）
-        let set_btn = Rect::new(rect.x + 5, rect.y + rect.h - 40, 32, 30);
+        let set_btn = Rect::new(rect.x + 5, rect.y + rect.h - 40, 32, 32);
         let set_hov = set_btn.contains(hx, hy);
         if set_hov {
-            canvas.fill_rounded_rect(set_btn, 6, t.panel_bg);
+            canvas.fill_rounded_rect(
+                set_btn,
+                7,
+                if is_islands { t.stripe_hover_bg() } else { t.panel_bg },
+            );
         }
         canvas.draw_gear_icon(
             set_btn.x + 9,
-            set_btn.y + 8,
+            set_btn.y + 9,
             if set_hov {
                 t.text_primary
+            } else if is_islands {
+                t.text_secondary
             } else {
                 t.text_muted
             },
@@ -16340,14 +18030,16 @@ impl IdeApplicationState {
     ) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
-        canvas.stroke_rounded_rect(rect, island_r, t.border_color, t.panel_bg);
+        let is_islands = t.is_islands();
+        let island_r = t.island_radius();
+        canvas.stroke_rounded_rect(rect, island_r, t.island_border(), t.panel_bg);
         self.arm_pane_header_drag(canvas, rect, DockPane::Project);
 
         let title = match tool {
             ToolWindowId::Project => self.project_view_scope.label_i18n(self.ui_lang),
             ToolWindowId::Commit => self.tr("Git 提交", "Commit"),
             ToolWindowId::Structure => self.tr("结构", "Structure"),
+            ToolWindowId::Bookmarks => self.tr("书签", "Bookmarks"),
             _ => self.tr("工具", "Tool"),
         };
         let (title_w, _) = canvas.measure_text(title, FontStyle::UiBold);
@@ -16495,28 +18187,36 @@ impl IdeApplicationState {
                 self.hit_regions
                     .push((opt_btn, HitAction::ToggleProjectOptionsPopup));
 
-                canvas.fill_rect(
-                    Rect::new(rect.x + 1, rect.y + 32, rect.w - 2, 1),
-                    t.border_color,
-                );
+                if !is_islands {
+                    canvas.fill_rect(
+                        Rect::new(rect.x + 1, rect.y + 32, rect.w - 2, 1),
+                        t.border_color,
+                    );
+                }
 
                 // IDEA 风格项目根节点摘要栏（Project 视图下展示工作区根名称与路径）
                 let row_h = if self.compact_mode { 20 } else { 22 };
-                let mut list_top = rect.y + 36;
+                let mut list_top = if is_islands { rect.y + 33 } else { rect.y + 36 };
                 if self.project_view_scope == ProjectViewScope::Project && rect.h >= 120 {
                     let root_row = Rect::new(rect.x + 6, list_top, (rect.w - 18).max(20), row_h);
                     let root_name = self.workspace_name();
-                    canvas.draw_folder_icon(root_row.x + 6, root_row.y + 3, t.accent_blue);
+                    if is_islands {
+                        canvas.draw_chevron_down(root_row.x + 4, root_row.y + row_h / 2 - 2, t.text_secondary);
+                        canvas.draw_folder_outline_icon(root_row.x + 16, root_row.y + (row_h - 15) / 2, t.text_secondary);
+                    } else {
+                        canvas.draw_folder_icon(root_row.x + 6, root_row.y + 3, t.accent_blue);
+                    }
+                    let root_name_x = if is_islands { root_row.x + 36 } else { root_row.x + 24 };
                     let (rw, _) = canvas.measure_text(&root_name, FontStyle::UiBold);
                     canvas.draw_text_ellipsis(
-                        root_row.x + 24,
+                        root_name_x,
                         root_row.y + 2,
                         &root_name,
                         t.text_primary,
-                        (root_row.w - 28).max(20),
+                        (root_row.x + root_row.w - root_name_x - 4).max(20),
                         FontStyle::UiBold,
                     );
-                    let root_path_x = root_row.x + 24 + rw + 6;
+                    let root_path_x = root_name_x + rw + 6;
                     let root_path_avail = root_row.x + root_row.w - root_path_x - 4;
                     if root_path_avail >= 48 {
                         let short_path = self.workspace_root.display().to_string();
@@ -16642,9 +18342,22 @@ impl IdeApplicationState {
                         || (self.project_tree.selected_path.as_ref() == Some(&entry.path));
                     let row_hovered = !is_active && row_rect.contains(hx, hy);
                     if is_active {
-                        canvas.fill_rounded_rect(row_rect, 6, t.editor_selection_bg);
+                        let sel_bg = if is_islands {
+                            t.tree_selected_unfocused_bg()
+                        } else {
+                            t.editor_selection_bg
+                        };
+                        canvas.fill_rounded_rect(row_rect, 6, sel_bg);
                     } else if row_hovered {
-                        canvas.fill_rounded_rect(row_rect, 6, t.panel_header_bg);
+                        canvas.fill_rounded_rect(
+                            row_rect,
+                            6,
+                            if is_islands {
+                                blend_rgb(t.panel_bg, t.text_primary, 0.06)
+                            } else {
+                                t.panel_header_bg
+                            },
+                        );
                     }
 
                     // IDEA 风格树形缩进引导线
@@ -16652,7 +18365,7 @@ impl IdeApplicationState {
                         && self.project_view_scope == ProjectViewScope::Project
                         && entry.depth > 0
                     {
-                        let guide_col = blend_rgb(t.panel_bg, t.border_color, 0.72);
+                        let guide_col = blend_rgb(t.panel_bg, t.border_color, 0.58);
                         for d in 0..entry.depth {
                             let gx = rect.x + 15 + (d as i32) * 14;
                             if gx < rect.x + rect.w - 20 {
@@ -16665,15 +18378,33 @@ impl IdeApplicationState {
                     let base_x = rect.x + 10 + indent;
                     let text_x = if entry.is_dir {
                         if entry.expanded {
-                            canvas.draw_chevron_down(base_x, y + row_h / 2 - 2, t.text_secondary);
+                            canvas.draw_chevron_down(base_x, y + row_h / 2 - 2, t.text_muted);
                         } else {
                             canvas.draw_chevron_right(
                                 base_x + 2,
                                 y + row_h / 2 - 4,
-                                t.text_secondary,
+                                t.text_muted,
                             );
                         }
-                        canvas.draw_folder_icon(base_x + 12, y + (row_h - 14) / 2, 0xD9A343);
+                        if is_islands {
+                            let lower_dir = entry.name.to_ascii_lowercase();
+                            let is_source_root = matches!(
+                                lower_dir.as_str(),
+                                "src" | "java" | "kotlin" | "crates" | "components" | "pages" | "app"
+                            ) || lower_dir.starts_with("src/");
+                            let dir_color = if is_source_root {
+                                t.syn_function
+                            } else {
+                                t.text_secondary
+                            };
+                            canvas.draw_folder_outline_icon(
+                                base_x + 12,
+                                y + (row_h - 15) / 2,
+                                dir_color,
+                            );
+                        } else {
+                            canvas.draw_folder_icon(base_x + 12, y + (row_h - 14) / 2, 0xD9A343);
+                        }
                         base_x + 30
                     } else {
                         canvas.draw_path_file_icon(base_x + 10, y + (row_h - 14) / 2, &entry.path);
@@ -16692,6 +18423,7 @@ impl IdeApplicationState {
                                 }
                             }
                             ide_git::GitFileStatusKind::Deleted => t.text_muted,
+                            ide_git::GitFileStatusKind::Conflicted => t.breakpoint_red,
                         })
                     } else {
                         None
@@ -16763,7 +18495,7 @@ impl IdeApplicationState {
                     self.tree_scroll,
                     visible_rows,
                     total_rows,
-                    t.border_color,
+                    t.scrollbar_thumb(),
                 );
             }
             ToolWindowId::Commit => {
@@ -17205,7 +18937,8 @@ impl IdeApplicationState {
                                 let status_color = match ch.status {
                                     ide_git::GitFileStatusKind::Added
                                     | ide_git::GitFileStatusKind::Untracked => t.run_green,
-                                    ide_git::GitFileStatusKind::Deleted => t.breakpoint_red,
+                                    ide_git::GitFileStatusKind::Deleted
+                                    | ide_git::GitFileStatusKind::Conflicted => t.breakpoint_red,
                                     ide_git::GitFileStatusKind::Modified => t.syn_function,
                                 };
                                 let right_actions_w = 88;
@@ -17596,8 +19329,12 @@ impl IdeApplicationState {
                     self.tree_scroll,
                     visible_rows,
                     total_rows,
-                    t.border_color,
+                    t.scrollbar_thumb(),
                 );
+            }
+            ToolWindowId::Bookmarks => {
+                let body_r = Rect::new(rect.x, rect.y + 32, rect.w, (rect.h - 34).max(40));
+                self.render_bookmarks_tool_window(canvas, body_r);
             }
             _ => {}
         }
@@ -17850,17 +19587,31 @@ impl IdeApplicationState {
     fn render_center_editor(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
+        let is_islands = t.is_islands();
         self.editor_locate_btn_rect = Rect::new(0, 0, 0, 0);
         self.md_preview_rect = Rect::new(0, 0, 0, 0);
         self.md_preview_scroll_info = ScrollTrackInfo::default();
-        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
-        canvas.stroke_rounded_rect(rect, island_r, t.border_color, t.editor_bg);
+        let island_r = t.island_radius();
+        // 对齐官方 Islands 编辑器岛屿：外层壳体与标签栏使用 #191A1C，下方代码区使用 #1E1F22
+        canvas.stroke_rounded_rect(
+            rect,
+            island_r,
+            t.island_border(),
+            if is_islands { t.panel_bg } else { t.editor_bg },
+        );
 
         if self.open_buffers.is_empty()
             && self.media_tabs.is_empty()
             && self.pending_file_loads.is_empty()
             && self.active_editor_diff.is_none()
         {
+            if is_islands {
+                canvas.fill_rounded_rect(
+                    Rect::new(rect.x + 1, rect.y + 1, (rect.w - 2).max(1), (rect.h - 2).max(1)),
+                    (island_r - 1).max(1),
+                    t.editor_bg,
+                );
+            }
             self.render_editor_welcome(canvas, rect);
             return;
         }
@@ -17869,15 +19620,27 @@ impl IdeApplicationState {
         self.editor_header_rect = header_rect;
         let header_hovered = header_rect.contains(hx, hy) && self.context_menu.is_none();
 
-        // 1. 顶部多文件 Editor Tabs 栏（带文件图标、悬停变为定位图标、关闭按钮 `×` 与同名文件自动区分）
-        let tab_bar = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, 34);
-        canvas.fill_rounded_rect(tab_bar, 7, t.tab_inactive_bg);
+        // 1. 顶部多文件 Editor Tabs 栏（Islands 模式下采用圆角胶囊悬浮标签，无生硬蓝色底线）
+        let tab_bar = Rect::new(rect.x + 1, rect.y + 1, (rect.w - 2).max(1), 34);
+        canvas.fill_top_rounded_rect(tab_bar, (island_r - 1).max(1), t.tab_inactive_bg);
+        let tab_sep_color = if t.kind == ThemeKind::IslandsDark {
+            t.window_bg
+        } else {
+            t.border_color
+        };
         canvas.fill_rect(
-            Rect::new(rect.x + 1, rect.y + 34, rect.w - 2, 1),
-            t.border_color,
+            Rect::new(rect.x + 1, rect.y + 35, (rect.w - 2).max(1), 1),
+            tab_sep_color,
         );
+        if is_islands && rect.h > 38 {
+            canvas.fill_bottom_rounded_rect(
+                Rect::new(rect.x + 1, rect.y + 36, (rect.w - 2).max(1), (rect.h - 37).max(1)),
+                (island_r - 1).max(1),
+                t.editor_bg,
+            );
+        }
 
-        let mut tab_x = rect.x + 4;
+        let mut tab_x = rect.x + if is_islands { 6 } else { 4 };
         let open_snapshot: Vec<(PathBuf, bool, ide_core::LanguageId)> = self
             .open_buffers
             .iter()
@@ -18056,8 +19819,12 @@ impl IdeApplicationState {
             if tab_x + item.tab_w > tabs_right_limit {
                 break;
             }
-            let tab_rect = Rect::new(tab_x, rect.y + 3, item.tab_w, 30);
-            tab_x += item.tab_w + 2;
+            let tab_rect = if is_islands {
+                Rect::new(tab_x, rect.y + 5, item.tab_w, 26)
+            } else {
+                Rect::new(tab_x, rect.y + 3, item.tab_w, 30)
+            };
+            tab_x += item.tab_w + if is_islands { 4 } else { 2 };
             visible_tabs.push((item, tab_rect));
         }
 
@@ -18076,7 +19843,11 @@ impl IdeApplicationState {
                     .clamp(124, 240)
                     .min((rect.x + rect.w - tab_x - 6).max(110));
                 let dtab_x = tab_x.min(rect.x + rect.w - dtab_w - 6);
-                let dtab_rect = Rect::new(dtab_x, rect.y + 3, dtab_w, 30);
+                let dtab_rect = if is_islands {
+                    Rect::new(dtab_x, rect.y + 5, dtab_w, 26)
+                } else {
+                    Rect::new(dtab_x, rect.y + 3, dtab_w, 30)
+                };
                 (diff_path, diff_label, dtab_rect)
             });
 
@@ -18096,14 +19867,31 @@ impl IdeApplicationState {
                 && (tab_hovered || (item.is_active && header_hovered && !hovered_any_tab));
 
             if item.is_active {
-                canvas.fill_rounded_rect(tab_rect, 6, t.tab_active_bg);
-                canvas.fill_rounded_rect(
-                    Rect::new(tab_rect.x + 10, rect.y + 31, item.tab_w - 20, 3),
-                    1,
-                    t.tab_underline_accent,
-                );
+                if is_islands {
+                    let pill_border = if t.kind == ThemeKind::IslandsDark {
+                        0x32353B
+                    } else {
+                        0xD5D8E0
+                    };
+                    canvas.stroke_rounded_rect(tab_rect, 7, pill_border, t.tab_active_bg);
+                } else {
+                    canvas.fill_rounded_rect(tab_rect, 6, t.tab_active_bg);
+                    canvas.fill_rounded_rect(
+                        Rect::new(tab_rect.x + 10, rect.y + 31, item.tab_w - 20, 3),
+                        1,
+                        t.tab_underline_accent,
+                    );
+                }
             } else if tab_hovered {
-                canvas.fill_rounded_rect(tab_rect, 6, t.panel_header_bg);
+                canvas.fill_rounded_rect(
+                    tab_rect,
+                    if is_islands { 7 } else { 6 },
+                    if is_islands {
+                        blend_rgb(t.tab_inactive_bg, t.text_primary, 0.06)
+                    } else {
+                        t.panel_header_bg
+                    },
+                );
             }
             if let Some(ratio) = item.loading_progress {
                 canvas.draw_subtle_spinner(
@@ -18172,12 +19960,21 @@ impl IdeApplicationState {
         if let Some((_diff_path, diff_label, dtab_rect)) = diff_tab_geom {
             let show_locate = self.context_menu.is_none()
                 && (dtab_rect.contains(hx, hy) || (header_hovered && !hovered_any_tab));
-            canvas.fill_rounded_rect(dtab_rect, 6, t.tab_active_bg);
-            canvas.fill_rounded_rect(
-                Rect::new(dtab_rect.x + 10, rect.y + 31, dtab_rect.w - 20, 3),
-                1,
-                t.tab_underline_accent,
-            );
+            if is_islands {
+                let pill_border = if t.kind == ThemeKind::IslandsDark {
+                    0x32353B
+                } else {
+                    0xD5D8E0
+                };
+                canvas.stroke_rounded_rect(dtab_rect, 7, pill_border, t.tab_active_bg);
+            } else {
+                canvas.fill_rounded_rect(dtab_rect, 6, t.tab_active_bg);
+                canvas.fill_rounded_rect(
+                    Rect::new(dtab_rect.x + 10, rect.y + 31, dtab_rect.w - 20, 3),
+                    1,
+                    t.tab_underline_accent,
+                );
+            }
             if !show_locate {
                 canvas.draw_changes_diff_icon(dtab_rect.x + 8, rect.y + 10, t.accent_blue);
             }
@@ -18219,11 +20016,15 @@ impl IdeApplicationState {
             || (!self.open_buffers.is_empty()
                 && self.active_buffer().language == ide_core::LanguageId::Markdown);
         if show_crumb_bar {
-            let crumb_bar = Rect::new(rect.x + 1, rect.y + 35, rect.w - 2, 24);
+            let crumb_bar = Rect::new(rect.x + 1, rect.y + 36, (rect.w - 2).max(1), 23);
             canvas.fill_rect(crumb_bar, t.editor_bg);
             canvas.fill_rect(
-                Rect::new(rect.x + 1, rect.y + 58, rect.w - 2, 1),
-                t.border_color,
+                Rect::new(rect.x + 1, rect.y + 58, (rect.w - 2).max(1), 1),
+                if is_islands {
+                    blend_rgb(t.editor_bg, t.border_color, 0.55)
+                } else {
+                    t.border_color
+                },
             );
         }
 
@@ -18745,8 +20546,36 @@ impl IdeApplicationState {
             code_top_y += bar_h + 6;
         }
 
-        // 4. 代码编辑器 Gutter (动态适配 4/5/6+ 位数行号无截断 + Git 行级修改标记 + 断点 + 运行入口)
-        let (buf_path, buf_lang, buf_rev, total_lines, cursor_line, cursor_col, sel_range) = {
+        // 外部文件修改热重载提示条 (File Watcher)
+        if self.active_buffer().external_modified_on_disk {
+            let banner = Rect::new(rect.x + 8, code_top_y, (rect.w - 16).max(80), 26);
+            canvas.fill_rounded_rect(banner, 5, blend_rgb(t.panel_bg, t.warning_yellow, 0.22));
+            canvas.draw_text_ellipsis(
+                banner.x + 10,
+                banner.y + 5,
+                self.tr(
+                    "磁盘文件已被外部程序修改，是否重新加载？",
+                    "File modified externally on disk. Reload buffer?",
+                ),
+                t.warning_yellow,
+                (banner.w - 160).max(40),
+                FontStyle::UiSmall,
+            );
+            let r_btn = Rect::new(banner.x + banner.w - 146, banner.y + 3, 72, 20);
+            let d_btn = Rect::new(banner.x + banner.w - 68, banner.y + 3, 62, 20);
+            canvas.fill_rounded_rect(r_btn, 4, t.accent_blue);
+            canvas.draw_text_centered(r_btn, self.tr("重新加载", "Reload"), 0xFFFFFF, FontStyle::UiSmall);
+            self.hit_regions
+                .push((r_btn, HitAction::ReloadExternalModifiedBuffer));
+            canvas.stroke_rounded_rect(d_btn, 4, t.border_color, t.window_bg);
+            canvas.draw_text_centered(d_btn, self.tr("忽略", "Dismiss"), t.text_muted, FontStyle::UiSmall);
+            self.hit_regions
+                .push((d_btn, HitAction::DismissExternalModifiedBanner));
+            code_top_y += 30;
+        }
+
+        // 4. 代码编辑器 Gutter (动态适配 4/5/6+ 位数行号无截断 + Git 行级修改标记 + 断点 + 运行入口 + 折叠 + 书签)
+        let (buf_path, buf_lang, buf_rev, total_lines, cursor_line, cursor_col, sel_range, secondary_cursors) = {
             let buf = self.active_buffer();
             (
                 buf.path.clone(),
@@ -18756,8 +20585,75 @@ impl IdeApplicationState {
                 buf.cursor_line,
                 buf.cursor_col,
                 buf.selection_range(),
+                buf.secondary_cursors.clone(),
             )
         };
+
+        // Sticky Scroll 顶部粘性函数/类头固定区（按 (path, rev, scroll_line) 缓存，避免 60FPS 重复全量扫描）
+        let sticky_headers: Vec<StickyHeaderLine> = if self.sticky_scroll_enabled && self.scroll_line > 0 {
+            let needs_rebuild = match &self.cached_sticky_headers {
+                Some((p, r, s, _)) => *p != buf_path || *r != buf_rev || *s != self.scroll_line,
+                None => true,
+            };
+            if needs_rebuild {
+                let computed = if self.active_buffer().is_large_file() {
+                    Vec::new()
+                } else {
+                    self.active_buffer()
+                        .compute_sticky_headers(self.scroll_line, 3)
+                };
+                self.cached_sticky_headers =
+                    Some((buf_path.clone(), buf_rev, self.scroll_line, computed));
+            }
+            self.cached_sticky_headers
+                .as_ref()
+                .map(|(_, _, _, v)| v.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !sticky_headers.is_empty() && rect.h > 140 {
+            for sh in &sticky_headers {
+                let srect = Rect::new(rect.x + 2, code_top_y, (rect.w - 4).max(40), 20);
+                canvas.fill_rect(srect, blend_rgb(t.editor_bg, t.panel_bg, 0.72));
+                canvas.draw_text_ellipsis(
+                    srect.x + 14,
+                    srect.y + 2,
+                    &format!("L{}  {}", sh.line_0 + 1, sh.text.trim()),
+                    t.syn_function,
+                    (srect.w - 24).max(20),
+                    FontStyle::CodeMono,
+                );
+                self.hit_regions
+                    .push((srect, HitAction::JumpToLine(sh.line_0)));
+                code_top_y += 20;
+            }
+            canvas.fill_rect(
+                Rect::new(rect.x + 1, code_top_y, (rect.w - 2).max(20), 1),
+                t.border_color,
+            );
+            code_top_y += 2;
+        }
+
+        let http_reqs_in_buf = http_request_lines_for_buffer(self.active_buffer());
+        // 按 (path, rev) 缓存代码折叠区域，彻底消除每帧全量扫行导致的卡顿
+        let fold_needs_rebuild = match &self.cached_fold_regions {
+            Some((p, r, _)) => *p != buf_path || *r != buf_rev,
+            None => true,
+        };
+        if fold_needs_rebuild {
+            let computed = if self.active_buffer().is_large_file() {
+                Vec::new()
+            } else {
+                self.active_buffer().compute_fold_regions()
+            };
+            self.cached_fold_regions = Some((buf_path.clone(), buf_rev, computed));
+        }
+        let fold_regions: Vec<FoldRegion> = self
+            .cached_fold_regions
+            .as_ref()
+            .map(|(_, _, v)| v.clone())
+            .unwrap_or_default();
         let md_mode = if buf_lang == ide_core::LanguageId::Markdown {
             Some(self.active_markdown_view_mode(&buf_path))
         } else {
@@ -18777,10 +20673,19 @@ impl IdeApplicationState {
             return;
         }
 
-        let editor_pane_w = if md_mode == Some(MarkdownViewMode::Split) && rect.w >= 460 {
-            ((rect.w * 48) / 100).max(220)
+        let split_right_active =
+            md_mode != Some(MarkdownViewMode::Split) && self.split_orientation == SplitOrientation::Right && rect.w >= 460;
+        let split_down_active =
+            md_mode != Some(MarkdownViewMode::Split) && self.split_orientation == SplitOrientation::Down && rect.h >= 320;
+        let editor_pane_w = if (md_mode == Some(MarkdownViewMode::Split) && rect.w >= 460) || split_right_active {
+            ((rect.w * 50) / 100).max(220)
         } else {
             rect.w
+        };
+        let editor_bottom_y = if split_down_active {
+            code_top_y + ((rect.y + rect.h - code_top_y) / 2).max(100)
+        } else {
+            rect.y + rect.h
         };
         self.ensure_runnables_cached(&buf_path, buf_rev, buf_lang);
 
@@ -18816,8 +20721,8 @@ impl IdeApplicationState {
         self.editor_scroll_x = self.editor_scroll_x.clamp(0, max_scroll_x);
         let horiz_bar_h = if has_horiz_overflow { 11 } else { 0 };
 
-        let gutter_full_h = (rect.y + rect.h - code_top_y - 2).max(24);
-        let code_area_h = (rect.y + rect.h - code_top_y - 4 - horiz_bar_h).max(24);
+        let gutter_full_h = (editor_bottom_y - code_top_y - 2).max(24);
+        let code_area_h = (editor_bottom_y - code_top_y - 4 - horiz_bar_h).max(24);
         let code_body_rect = Rect::new(
             rect.x + gutter_w + 1,
             code_top_y,
@@ -18836,10 +20741,12 @@ impl IdeApplicationState {
             Rect::new(rect.x + 1, code_top_y, gutter_w, gutter_full_h),
             t.editor_gutter_bg,
         );
-        canvas.fill_rect(
-            Rect::new(rect.x + gutter_w, code_top_y, 1, gutter_full_h),
-            t.border_color,
-        );
+        if !is_islands {
+            canvas.fill_rect(
+                Rect::new(rect.x + gutter_w, code_top_y, 1, gutter_full_h),
+                t.border_color,
+            );
+        }
 
         let line_h = 22;
         let max_visible_lines = (code_area_h / line_h).max(1) as usize;
@@ -18861,43 +20768,58 @@ impl IdeApplicationState {
 
         let visible_lines: Vec<VisibleRenderLine> = {
             let buf = self.active_buffer();
-            (0..max_visible_lines)
-                .map(|vis_idx| self.scroll_line + vis_idx)
-                .take_while(|&line_idx| line_idx < total_lines)
-                .map(|line_idx| {
-                    let total_chars = buf.line_len_chars(line_idx);
-                    if total_chars > ULTRA_LONG_LINE_CHARS {
-                        let (win_start_col, win_start_px, text) = buf.line_window_for_scroll(
-                            line_idx,
-                            self.editor_scroll_x,
-                            horiz_avail_w,
-                            char_w,
-                        );
-                        let win_char_len = text.chars().count();
-                        VisibleRenderLine {
-                            line_idx,
-                            total_chars,
-                            win_start_col,
-                            win_start_px,
-                            win_char_len,
-                            text,
-                            is_windowed: true,
-                        }
-                    } else {
-                        let text = buf.line_text(line_idx);
-                        VisibleRenderLine {
-                            line_idx,
-                            total_chars,
-                            win_start_col: 0,
-                            win_start_px: 0,
-                            win_char_len: total_chars,
-                            text,
-                            is_windowed: false,
-                        }
-                    }
-                })
-                .collect()
+            let has_folds = !buf.folded_lines.is_empty();
+            let mut list = Vec::with_capacity(max_visible_lines);
+            let mut candidate = self.scroll_line;
+            while candidate < total_lines && list.len() < max_visible_lines {
+                if has_folds
+                    && fold_regions.iter().any(|r| {
+                        buf.folded_lines.contains(&r.start_line)
+                            && candidate > r.start_line
+                            && candidate <= r.end_line
+                    })
+                {
+                    candidate += 1;
+                    continue;
+                }
+                let line_idx = candidate;
+                candidate += 1;
+                let total_chars = buf.line_len_chars(line_idx);
+                if total_chars > ULTRA_LONG_LINE_CHARS {
+                    let (win_start_col, win_start_px, text) = buf.line_window_for_scroll(
+                        line_idx,
+                        self.editor_scroll_x,
+                        horiz_avail_w,
+                        char_w,
+                    );
+                    let win_char_len = text.chars().count();
+                    list.push(VisibleRenderLine {
+                        line_idx,
+                        total_chars,
+                        win_start_col,
+                        win_start_px,
+                        win_char_len,
+                        text,
+                        is_windowed: true,
+                    });
+                } else {
+                    let text = buf.line_text(line_idx);
+                    list.push(VisibleRenderLine {
+                        line_idx,
+                        total_chars,
+                        win_start_col: 0,
+                        win_start_px: 0,
+                        win_char_len: total_chars,
+                        text,
+                        is_windowed: false,
+                    });
+                }
+            }
+            list
         };
+        if let (Some(first_v), Some(last_v)) = (visible_lines.first(), visible_lines.last()) {
+            self.ensure_inlay_hints_cached(&buf_path, buf_rev, buf_lang, first_v.line_idx, last_v.line_idx);
+        }
         let cache_input_lines: Vec<(usize, String)> = visible_lines
             .iter()
             .filter(|l| !l.is_windowed)
@@ -18944,13 +20866,17 @@ impl IdeApplicationState {
             let line_diag = self.lsp_hub.diagnostic_at_line(&buf_path, line_idx).cloned();
 
             if is_dap_paused_line {
+                let hl_x = if is_islands { rect.x + 1 } else { rect.x + gutter_w + 1 };
+                let hl_w = if is_islands { (editor_pane_w - 2).max(24) } else { code_body_rect.w };
                 canvas.fill_rect(
-                    Rect::new(rect.x + gutter_w + 1, row_y, code_body_rect.w, line_h),
+                    Rect::new(hl_x, row_y, hl_w, line_h),
                     blend_rgb(t.editor_bg, t.debug_orange, 0.24),
                 );
             } else if self.highlight_current_line && line_idx == cursor_line {
+                let hl_x = if is_islands { rect.x + 1 } else { rect.x + gutter_w + 1 };
+                let hl_w = if is_islands { (editor_pane_w - 2).max(24) } else { code_body_rect.w };
                 canvas.fill_rect(
-                    Rect::new(rect.x + gutter_w + 1, row_y, code_body_rect.w, line_h),
+                    Rect::new(hl_x, row_y, hl_w, line_h),
                     t.editor_current_line_bg,
                 );
             }
@@ -18968,9 +20894,13 @@ impl IdeApplicationState {
                     if is_dap_paused_line {
                         t.debug_orange
                     } else if line_idx == cursor_line {
-                        t.text_primary
+                        if t.kind == ThemeKind::IslandsDark {
+                            0xA1A3AB
+                        } else {
+                            t.text_primary
+                        }
                     } else {
-                        t.text_muted
+                        t.line_number_color()
                     },
                     lineno_col_w,
                     FontStyle::CodeMono,
@@ -19032,6 +20962,35 @@ impl IdeApplicationState {
                 canvas.fill_play_triangle(play_x + 2, row_y + 6, 10, t.run_green);
                 self.hit_regions
                     .push((play_rect, HitAction::RunGutterEntry(line_idx)));
+            } else if http_reqs_in_buf.iter().any(|r| r.line_0 == line_idx) {
+                let play_x = rect.x + 8 + lineno_col_w + 8;
+                let play_rect = Rect::new(play_x, row_y + 4, 14, 14);
+                canvas.fill_play_triangle(play_x + 2, row_y + 6, 10, t.run_green);
+                self.hit_regions
+                    .push((play_rect, HitAction::HttpClientSendAtLine(line_idx)));
+            } else if let Some(fr) = fold_regions.iter().find(|f| f.start_line == line_idx) {
+                let is_folded = self.active_buffer().is_line_folded_start(fr.start_line);
+                let fx = rect.x + 8 + lineno_col_w + 8;
+                let frect = Rect::new(fx, row_y + 2, 14, 18);
+                canvas.draw_text_centered(
+                    frect,
+                    if is_folded { "▸" } else { "▾" },
+                    if is_folded { t.accent_blue } else { t.text_muted },
+                    FontStyle::UiSmall,
+                );
+                self.hit_regions
+                    .push((frect, HitAction::ToggleFoldAtLine(fr.start_line)));
+            }
+
+            if self.has_bookmark_at(&buf_path, line_idx) {
+                canvas.draw_text_styled(
+                    rect.x + 2,
+                    row_y + 2,
+                    "★",
+                    t.warning_yellow,
+                    12,
+                    FontStyle::UiSmall,
+                );
             }
 
             // IDEA 风格 Gutter 右边缘 Git 实时修改指示色条
@@ -19199,6 +21158,43 @@ impl IdeApplicationState {
                         }
                     }
                 }
+                // 代码折叠占位徽标
+                if self.active_buffer().is_line_folded_start(line_idx) {
+                    if let Some(fr) = self.active_buffer().fold_region_at_start(line_idx) {
+                        let hidden_n = fr.end_line.saturating_sub(fr.start_line);
+                        if code_x + 48 < right_limit {
+                            let badge = format!(" … (+{hidden_n} lines) ");
+                            canvas.draw_text_clipped(
+                                code_x + 6,
+                                row_y + 2,
+                                &badge,
+                                t.accent_blue,
+                                code_clip_rect,
+                                FontStyle::UiSmall,
+                            );
+                        }
+                    }
+                }
+                // Inlay Hints 内联类型与参数提示
+                if self.inlay_hints_enabled && line_diag.is_none() {
+                    let line_hints = self.inlay_hints_for_line(&buf_path, line_idx);
+                    if !line_hints.is_empty() && code_x + 28 < right_limit {
+                        let hint_str = line_hints
+                            .iter()
+                            .map(|h| h.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let htxt = format!("  {hint_str}");
+                        canvas.draw_text_clipped(
+                            code_x + 8,
+                            row_y + 2,
+                            &htxt,
+                            blend_rgb(t.editor_bg, t.text_muted, 0.80),
+                            code_clip_rect,
+                            FontStyle::UiSmall,
+                        );
+                    }
+                }
                 if let Some(ref diag) = line_diag {
                     if code_x + 36 < right_limit {
                         let lens_col = match diag.severity {
@@ -19219,7 +21215,7 @@ impl IdeApplicationState {
                 }
             }
 
-            // 绘制编辑器光标 Caret 并更新 IME 候选框锚点
+            // 绘制主光标与多光标 (Multi-Cursor) Caret 并更新 IME 候选框锚点
             if line_idx == cursor_line && self.focus == FocusTarget::Editor {
                 let caret_x = col_to_screen_x(canvas, cursor_col);
                 if self.caret_visible && caret_x >= code_body_rect.x && caret_x < right_limit - 1 {
@@ -19230,6 +21226,31 @@ impl IdeApplicationState {
                     caret_x.clamp(code_body_rect.x, max_ime_x),
                     row_y + line_h,
                 );
+            }
+            if self.focus == FocusTarget::Editor {
+                for sc in &secondary_cursors {
+                    if let Some((al, ac)) = sc.anchor {
+                        if al == line_idx && sc.line == line_idx && ac != sc.col {
+                            let sx0 = col_to_screen_x(canvas, ac.min(sc.col))
+                                .clamp(code_body_rect.x, clamp_right);
+                            let sx1 = col_to_screen_x(canvas, ac.max(sc.col))
+                                .clamp(code_body_rect.x, clamp_right);
+                            if sx1 > sx0 {
+                                canvas.fill_rect_alpha(
+                                    Rect::new(sx0, row_y + 1, sx1 - sx0, line_h - 2),
+                                    t.editor_selection_bg,
+                                    180,
+                                );
+                            }
+                        }
+                    }
+                    if sc.line == line_idx && self.caret_visible {
+                        let scx = col_to_screen_x(canvas, sc.col);
+                        if scx >= code_body_rect.x && scx < right_limit - 1 {
+                            canvas.fill_rect(Rect::new(scx, row_y + 3, 2, 17), t.debug_orange);
+                        }
+                    }
+                }
             }
         }
 
@@ -19284,7 +21305,7 @@ impl IdeApplicationState {
             self.scroll_line,
             max_visible_lines,
             total_lines,
-            t.border_color,
+            t.scrollbar_thumb(),
         );
 
         // 编辑器水平滚动条（当存在超长行超出可视区时显示）
@@ -19324,6 +21345,23 @@ impl IdeApplicationState {
                 (rect.y + rect.h - code_top_y - 2).max(24),
             );
             self.render_markdown_preview_pane(canvas, &buf_path, buf_rev, preview_rect);
+        } else if split_right_active {
+            let split_x = rect.x + editor_pane_w;
+            let secondary_rect = Rect::new(
+                split_x + 1,
+                code_top_y,
+                (rect.w - editor_pane_w - 2).max(80),
+                (rect.y + rect.h - code_top_y - 2).max(24),
+            );
+            self.render_secondary_split_editor(canvas, secondary_rect);
+        } else if split_down_active {
+            let secondary_rect = Rect::new(
+                rect.x + 1,
+                editor_bottom_y + 1,
+                (rect.w - 2).max(80),
+                (rect.y + rect.h - editor_bottom_y - 2).max(40),
+            );
+            self.render_secondary_split_editor(canvas, secondary_rect);
         }
     }
 
@@ -19943,10 +21981,12 @@ impl IdeApplicationState {
             Rect::new(rect.x + 1, code_top_y, gutter_w, gutter_full_h),
             t.editor_gutter_bg,
         );
-        canvas.fill_rect(
-            Rect::new(rect.x + gutter_w, code_top_y, 1, gutter_full_h),
-            t.border_color,
-        );
+        if !t.is_islands() {
+            canvas.fill_rect(
+                Rect::new(rect.x + gutter_w, code_top_y, 1, gutter_full_h),
+                t.border_color,
+            );
+        }
 
         let line_h = 22;
         let max_visible_lines = (code_area_h / line_h).max(1) as usize;
@@ -20111,9 +22151,11 @@ impl IdeApplicationState {
     ) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let island_r = if t.kind == ThemeKind::DarculaClassic { 8 } else { 10 };
-        canvas.stroke_rounded_rect(rect, island_r, t.border_color, t.panel_bg);
+        let is_islands = t.is_islands();
+        let island_r = t.island_radius();
+        canvas.stroke_rounded_rect(rect, island_r, t.island_border(), t.panel_bg);
         self.arm_pane_header_drag(canvas, rect, DockPane::Tooling);
+        let term_focused = self.focus == FocusTarget::TerminalInput;
 
         // 顶部标题栏：1:1 对齐截图终端头部 -> `终端`  `本地 ×`  `+`  `▾`   右侧切换其他底部面板
         let mut tx = rect.x + 22;
@@ -20146,14 +22188,32 @@ impl IdeApplicationState {
                 let pill = Rect::new(tx, rect.y + 4, pill_w, 24);
                 let pill_hov = !is_sel && pill.contains(hx, hy);
                 if is_sel {
-                    canvas.fill_rounded_rect(pill, 5, t.editor_bg);
-                    canvas.fill_rounded_rect(
-                        Rect::new(tx + 8, rect.y + 27, pill_w - 16, 2),
-                        1,
-                        t.accent_blue,
-                    );
+                    if is_islands {
+                        let pill_bg = t.terminal_active_tab_bg(term_focused);
+                        let pill_border = if term_focused {
+                            if t.kind == ThemeKind::IslandsDark { 0x2E436E } else { 0xB8CEFA }
+                        } else {
+                            t.border_color
+                        };
+                        canvas.stroke_rounded_rect(pill, 6, pill_border, pill_bg);
+                    } else {
+                        canvas.fill_rounded_rect(pill, 5, t.editor_bg);
+                        canvas.fill_rounded_rect(
+                            Rect::new(tx + 8, rect.y + 27, pill_w - 16, 2),
+                            1,
+                            t.accent_blue,
+                        );
+                    }
                 } else if pill_hov {
-                    canvas.fill_rounded_rect(pill, 5, t.panel_header_bg);
+                    canvas.fill_rounded_rect(
+                        pill,
+                        6,
+                        if is_islands {
+                            blend_rgb(t.panel_bg, t.text_primary, 0.06)
+                        } else {
+                            t.panel_header_bg
+                        },
+                    );
                 }
                 canvas.draw_text_styled(
                     tx + 9,
@@ -20215,6 +22275,11 @@ impl IdeApplicationState {
             let label = match active_tool {
                 ToolWindowId::Problems => self.tr("问题诊断", "Problems"),
                 ToolWindowId::Debug => self.tr("调试器", "Debugger"),
+                ToolWindowId::Tests => self.tr("测试运行器", "Test Runner"),
+                ToolWindowId::Todo => self.tr("TODO 待办", "TODO"),
+                ToolWindowId::HttpClient => self.tr("HTTP 客户端", "HTTP Client"),
+                ToolWindowId::Database => self.tr("数据库浏览器", "Database"),
+                ToolWindowId::Services => self.tr("Docker 与远程服务", "Services & Remote"),
                 ToolWindowId::GitLog => self.tr("Git 提交日志", "Git Log"),
                 _ => self.tr("面板", "Panel"),
             };
@@ -20228,28 +22293,54 @@ impl IdeApplicationState {
             );
         }
 
-        // 右侧底部工具快捷切换按钮
+        // 右侧底部工具快捷切换按钮（全能工具窗一览切换）
         let right_tabs = [
             (self.tr("终端", "Term"), ToolWindowId::Terminal),
             (self.tr("问题", "Prob"), ToolWindowId::Problems),
             (self.tr("调试", "Debug"), ToolWindowId::Debug),
+            (self.tr("测试", "Tests"), ToolWindowId::Tests),
+            ("TODO", ToolWindowId::Todo),
+            ("HTTP", ToolWindowId::HttpClient),
+            ("DB", ToolWindowId::Database),
+            (self.tr("服务", "Svc"), ToolWindowId::Services),
             (self.tr("日志", "Git"), ToolWindowId::GitLog),
         ];
-        let mut rx = rect.x + rect.w - 260;
+        let tab_w = 48;
+        let total_tabs_w = (right_tabs.len() as i32) * (tab_w + 4);
+        let mut rx = (rect.x + rect.w - total_tabs_w - 6).max(rect.x + 150);
         for (name, id) in right_tabs {
-            let b = Rect::new(rx, rect.y + 5, 58, 22);
+            if rx + tab_w > rect.x + rect.w - 2 {
+                break;
+            }
+            let b = Rect::new(rx, rect.y + 5, tab_w, 22);
             let sel = id == active_tool;
             let hov = !sel && b.contains(hx, hy);
             if sel {
-                canvas.fill_rounded_rect(b, 5, t.editor_bg);
+                canvas.fill_rounded_rect(
+                    b,
+                    5,
+                    if is_islands {
+                        t.terminal_active_tab_bg(false)
+                    } else {
+                        t.editor_bg
+                    },
+                );
             } else if hov {
-                canvas.fill_rounded_rect(b, 5, t.panel_header_bg);
+                canvas.fill_rounded_rect(
+                    b,
+                    5,
+                    if is_islands {
+                        blend_rgb(t.panel_bg, t.text_primary, 0.06)
+                    } else {
+                        t.panel_header_bg
+                    },
+                );
             }
             canvas.draw_text_centered(
                 b,
                 name,
                 if sel {
-                    t.accent_blue
+                    if is_islands { t.text_primary } else { t.accent_blue }
                 } else if hov {
                     t.text_primary
                 } else {
@@ -20258,16 +22349,23 @@ impl IdeApplicationState {
                 FontStyle::UiSmall,
             );
             self.hit_regions.push((b, HitAction::SelectBottomTool(id)));
-            rx += 62;
+            rx += tab_w + 4;
         }
 
-        canvas.fill_rect(
-            Rect::new(rect.x + 1, rect.y + 31, rect.w - 2, 1),
-            t.border_color,
-        );
+        if !is_islands {
+            canvas.fill_rect(
+                Rect::new(rect.x + 1, rect.y + 31, rect.w - 2, 1),
+                t.border_color,
+            );
+        }
 
-        let content_rect = Rect::new(rect.x + 2, rect.y + 32, rect.w - 4, rect.h - 34);
-        canvas.fill_rounded_rect(content_rect, 6, t.editor_bg);
+        let content_rect = Rect::new(
+            rect.x + 1,
+            rect.y + 32,
+            (rect.w - 2).max(1),
+            (rect.h - 33).max(1),
+        );
+        canvas.fill_bottom_rounded_rect(content_rect, (island_r - 1).max(1), t.editor_bg);
 
         let mut y = content_rect.y + 8;
         match active_tool {
@@ -20715,6 +22813,12 @@ impl IdeApplicationState {
                         t.syn_function,
                     ),
                     (
+                        self.tr("● 条件断点", "● Cond BP"),
+                        78,
+                        HitAction::OpenDebugBreakpointConditionModal,
+                        t.warning_yellow,
+                    ),
+                    (
                         self.tr("✨ AI 分析断点", "✨ AI Analyze"),
                         106,
                         HitAction::SendDebugContextToAgent,
@@ -20953,6 +23057,14 @@ impl IdeApplicationState {
 
                 if self.git_engine.has_loaded_snapshot && !self.git_engine.git_installed {
                     self.git_log_search_rect = Rect::new(0, 0, 0, 0);
+        self.db_left_tree_rect = Rect::new(0, 0, 0, 0);
+        self.db_grid_rect = Rect::new(0, 0, 0, 0);
+        self.db_query_input_rect = Rect::new(0, 0, 0, 0);
+        self.db_filter_input_rect = Rect::new(0, 0, 0, 0);
+        self.db_table_search_rect = Rect::new(0, 0, 0, 0);
+        self.db_cell_edit_rect = Rect::new(0, 0, 0, 0);
+        self.db_cell_rects.clear();
+        self.db_modal_field_rects.clear();
                     let card = Rect::new(
                         content_rect.x + 12,
                         content_rect.y + 10,
@@ -20964,6 +23076,14 @@ impl IdeApplicationState {
                 }
                 if self.git_engine.has_loaded_snapshot && !self.git_engine.is_git_repo {
                     self.git_log_search_rect = Rect::new(0, 0, 0, 0);
+        self.db_left_tree_rect = Rect::new(0, 0, 0, 0);
+        self.db_grid_rect = Rect::new(0, 0, 0, 0);
+        self.db_query_input_rect = Rect::new(0, 0, 0, 0);
+        self.db_filter_input_rect = Rect::new(0, 0, 0, 0);
+        self.db_table_search_rect = Rect::new(0, 0, 0, 0);
+        self.db_cell_edit_rect = Rect::new(0, 0, 0, 0);
+        self.db_cell_rects.clear();
+        self.db_modal_field_rects.clear();
                     let card = Rect::new(
                         content_rect.x + 12,
                         content_rect.y + 10,
@@ -21859,14 +23979,30 @@ impl IdeApplicationState {
                     );
                 }
             }
+            ToolWindowId::Tests => {
+                self.render_tests_tool_window(canvas, content_rect);
+            }
+            ToolWindowId::Todo => {
+                self.render_todo_tool_window(canvas, content_rect);
+            }
+            ToolWindowId::HttpClient => {
+                self.render_http_client_tool_window(canvas, content_rect);
+            }
+            ToolWindowId::Database => {
+                self.render_database_tool_window(canvas, content_rect);
+            }
+            ToolWindowId::Services => {
+                self.render_services_tool_window(canvas, content_rect);
+            }
             _ => {}
         }
     }
 
     fn render_status_bar(&mut self, canvas: &mut SurfaceCanvas, rect: Rect) {
         let t = self.theme;
+        let is_islands = t.is_islands();
         canvas.fill_rect(rect, t.status_bar_bg);
-        if t.kind == ThemeKind::DarculaClassic {
+        if !is_islands {
             canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w, 1), t.border_color);
         }
 
@@ -21878,7 +24014,24 @@ impl IdeApplicationState {
             self.tr("未打开文件", "No file").to_string()
         };
         let dpi_pct = (self.effective_scale() * 100.0).round() as i32;
-        let right_info = if editor_open {
+        let indent_label = match self.ui_lang {
+            UiLanguage::ZhCn => format!("{} 个空格", self.tab_size),
+            UiLanguage::EnUs => format!("{} spaces", self.tab_size),
+        };
+        let right_info = if is_islands {
+            if editor_open {
+                format!(
+                    "{}:{}    CRLF    UTF-8    {}    {}    {}%",
+                    buf.cursor_line + 1,
+                    buf.cursor_col + 1,
+                    indent_label,
+                    lsp_status,
+                    dpi_pct,
+                )
+            } else {
+                format!("{}    {}%    {}", lsp_status, dpi_pct, t.kind.display_name())
+            }
+        } else if editor_open {
             format!(
                 "Ln {}, Col {}   |   UTF-8   |   DPI {}%   |   {}   |   {}",
                 buf.cursor_line + 1,
@@ -21923,12 +24076,39 @@ impl IdeApplicationState {
                 .unwrap_or(&buf.path)
                 .to_string_lossy()
                 .replace('\\', "  ›  ");
-            format!(
-                "{}  ›  {}   |   {}",
-                self.workspace_name(),
-                rel_path,
-                self.status_notification
-            )
+            if is_islands {
+                if self.status_notification.trim().is_empty() {
+                    format!("{}  ›  {}", self.workspace_name(), rel_path)
+                } else {
+                    format!(
+                        "{}  ›  {}    ·    {}",
+                        self.workspace_name(),
+                        rel_path,
+                        self.status_notification
+                    )
+                }
+            } else {
+                format!(
+                    "{}  ›  {}   |   {}",
+                    self.workspace_name(),
+                    rel_path,
+                    self.status_notification
+                )
+            }
+        } else if is_islands {
+            if self.status_notification.trim().is_empty() {
+                format!(
+                    "{}    ·    {}",
+                    self.workspace_name(),
+                    self.tr("没有打开的文件", "No file open")
+                )
+            } else {
+                format!(
+                    "{}    ·    {}",
+                    self.workspace_name(),
+                    self.status_notification
+                )
+            }
         } else {
             format!(
                 "{}   |   {}   |   {}",
@@ -21960,7 +24140,11 @@ impl IdeApplicationState {
             left_text_x,
             rect.y + 5,
             &left_info,
-            t.text_muted,
+            if is_islands {
+                t.text_secondary
+            } else {
+                t.text_muted
+            },
             (left_max_right - left_text_x).max(24),
             FontStyle::UiSmall,
         );
@@ -25727,6 +27911,17 @@ impl IdeApplicationState {
                     "Enter variable or expression then press Enter to watch, Esc to cancel",
                 ),
             ),
+            FocusTarget::DebugBreakpointConditionModal => (
+                self.tr(
+                    "设置条件断点表达式 (Conditional Breakpoint)",
+                    "Set Conditional Breakpoint Expression",
+                )
+                .to_string(),
+                self.tr(
+                    "输入暂停条件（留空则恢复为普通断点），按 Enter 确认",
+                    "Enter condition expression (leave empty for unconditional), press Enter",
+                ),
+            ),
             _ => (
                 String::new(),
                 self.tr(
@@ -26296,7 +28491,7 @@ impl IdeApplicationState {
         }
     }
 
-    fn settings_note(
+    pub(crate) fn settings_note(
         &mut self,
         canvas: &mut SurfaceCanvas,
         flow: &mut SettingsFlow,
@@ -26309,7 +28504,7 @@ impl IdeApplicationState {
         }
     }
 
-    fn settings_section(
+    pub(crate) fn settings_section(
         &mut self,
         canvas: &mut SurfaceCanvas,
         flow: &mut SettingsFlow,
@@ -27414,45 +29609,7 @@ impl IdeApplicationState {
         x: i32,
         w: i32,
     ) {
-        let intro = self.tr(
-            "已捆绑的语言服务与工具窗口。",
-            "Bundled language servers and tool windows.",
-        );
-        self.settings_note(canvas, flow, x, w, intro);
-        let installed = self.tr("已安装", "Installed");
-        self.settings_section(canvas, flow, x, w, installed);
-        let servers: Vec<(String, bool)> = self
-            .lsp_hub
-            .servers
-            .iter()
-            .map(|server| {
-                (
-                    format!(
-                        "{}   {}",
-                        server.language.display_name(),
-                        server.binary_name
-                    ),
-                    server.resolved_path.is_some(),
-                )
-            })
-            .collect();
-        for (label, ready) in &servers {
-            self.settings_status(canvas, flow, x, w, label, *ready);
-        }
-        let bundled = self.tr("已捆绑", "Bundled");
-        self.settings_section(canvas, flow, x, w, bundled);
-        let items = [
-            self.tr("Git 集成", "Git Integration"),
-            self.tr("终端 (ConPTY)", "Terminal (ConPTY)"),
-            self.tr(
-                "调试器 (codelldb / js-debug / debugpy / java-debug)",
-                "Debugger (codelldb / js-debug / debugpy / java-debug)",
-            ),
-            self.tr("中文语言包", "Chinese Language Pack"),
-        ];
-        for label in items {
-            self.settings_status(canvas, flow, x, w, label, true);
-        }
+        self.render_settings_plugins_upgraded(canvas, flow, x, w);
     }
 
     fn render_settings_git(
@@ -33573,7 +35730,16 @@ function increment() {
         state.restore_from_persistence_dir(persist_dir.clone());
         let mut canvas = SurfaceCanvas::new(1500, 920);
 
-        // 1. Islands Dark palette floats islands distinctly over darker outer canvas
+        // 1. Islands Dark palette matches official IntelliJ IDEA 2025.3/2026 Islands Dark hierarchy:
+        //    outer frame/toolbar/stripes/status (#26282C) > editor/terminal body (#1E1F22) > obsidian islands (#191A1C)
+        assert_eq!(state.theme.window_bg, 0x26282C);
+        assert_eq!(state.theme.panel_bg, 0x191A1C);
+        assert_eq!(state.theme.editor_bg, 0x1E1F22);
+        assert_eq!(state.theme.tab_active_bg, 0x26282C);
+        assert_eq!(state.theme.tab_inactive_bg, 0x191A1C);
+        assert_eq!(state.theme.stripe_focused_bg(), 0x3871E1);
+        assert_eq!(state.theme.stripe_open_bg(), 0x45474D);
+        assert_eq!(state.theme.terminal_active_tab_bg(true), 0x233558);
         assert_ne!(state.theme.window_bg, state.theme.editor_bg);
         assert_ne!(state.theme.window_bg, state.theme.panel_bg);
 

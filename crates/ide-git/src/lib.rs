@@ -1,3 +1,9 @@
+mod merge;
+
+pub use merge::{
+    parse_conflict_markers, ConflictHunk, ConflictResolution, ThreeWayMergeState,
+};
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
@@ -14,6 +20,7 @@ pub enum GitFileStatusKind {
     Added,
     Deleted,
     Untracked,
+    Conflicted,
 }
 
 impl GitFileStatusKind {
@@ -23,6 +30,7 @@ impl GitFileStatusKind {
             Self::Added => "A",
             Self::Deleted => "D",
             Self::Untracked => "U",
+            Self::Conflicted => "U",
         }
     }
 
@@ -32,6 +40,7 @@ impl GitFileStatusKind {
             Self::Added => "新增",
             Self::Deleted => "已删除",
             Self::Untracked => "未跟踪",
+            Self::Conflicted => "冲突",
         }
     }
 
@@ -41,6 +50,7 @@ impl GitFileStatusKind {
             Self::Added => "Added",
             Self::Deleted => "Deleted",
             Self::Untracked => "Untracked",
+            Self::Conflicted => "Conflicted",
         }
     }
 }
@@ -157,6 +167,7 @@ struct GitSnapshot {
     in_rebase: bool,
     in_merge: bool,
     changed_files: Vec<GitChangedFile>,
+    pub conflicted_files: Vec<PathBuf>,
     working_diffs: HashMap<PathBuf, Vec<DiffLine>>,
     recent_commits: Vec<GitLogEntry>,
     head_detail: Option<GitCommitDetail>,
@@ -287,6 +298,7 @@ pub struct GitEngine {
     pub in_rebase: bool,
     pub in_merge: bool,
     pub changed_files: Vec<GitChangedFile>,
+    pub conflicted_files: Vec<PathBuf>,
     pub commit_checked_files: HashSet<PathBuf>,
     known_changed_files: HashSet<PathBuf>,
     pub working_diffs: HashMap<PathBuf, Vec<DiffLine>>,
@@ -1011,6 +1023,7 @@ fn collect_snapshot(root: &Path) -> GitSnapshot {
             in_rebase: false,
             in_merge: false,
             changed_files: Vec::new(),
+            conflicted_files: Vec::new(),
             working_diffs: HashMap::new(),
             recent_commits: Vec::new(),
             head_detail: None,
@@ -1043,6 +1056,7 @@ fn collect_snapshot(root: &Path) -> GitSnapshot {
             in_rebase: false,
             in_merge: false,
             changed_files: Vec::new(),
+            conflicted_files: Vec::new(),
             working_diffs: HashMap::new(),
             recent_commits: Vec::new(),
             head_detail: None,
@@ -1154,6 +1168,7 @@ fn collect_snapshot(root: &Path) -> GitSnapshot {
 
         let h_status = s.spawn(|| {
             let mut changed_files = Vec::new();
+            let mut conflicted_files = Vec::new();
             if let Ok(output) = git_command(root)
                 .args(["-c", "core.quotePath=false", "status", "--porcelain"])
                 .output()
@@ -1166,22 +1181,32 @@ fn collect_snapshot(root: &Path) -> GitSnapshot {
                         }
                         let xy = &line[0..2];
                         let rel = line[3..].trim().trim_matches('"');
-                        let status = match xy {
-                            "??" => GitFileStatusKind::Untracked,
-                            s if s.contains('A') => GitFileStatusKind::Added,
-                            s if s.contains('D') => GitFileStatusKind::Deleted,
-                            _ => GitFileStatusKind::Modified,
+                        let is_conflicted =
+                            matches!(xy, "UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD");
+                        let status = if is_conflicted {
+                            GitFileStatusKind::Conflicted
+                        } else {
+                            match xy {
+                                "??" => GitFileStatusKind::Untracked,
+                                s if s.contains('A') => GitFileStatusKind::Added,
+                                s if s.contains('D') => GitFileStatusKind::Deleted,
+                                _ => GitFileStatusKind::Modified,
+                            }
                         };
-                        let staged = !xy.starts_with(' ') && !xy.starts_with('?');
+                        let staged = !is_conflicted && !xy.starts_with(' ') && !xy.starts_with('?');
+                        let full_path = root.join(rel);
+                        if is_conflicted {
+                            conflicted_files.push(full_path.clone());
+                        }
                         changed_files.push(GitChangedFile {
-                            path: root.join(rel),
+                            path: full_path,
                             status,
                             staged,
                         });
                     }
                 }
             }
-            changed_files
+            (changed_files, conflicted_files)
         });
 
         let h_log = s.spawn(|| {
@@ -1244,8 +1269,9 @@ fn collect_snapshot(root: &Path) -> GitSnapshot {
         )
     });
 
+    let (changed_files, conflicted_files) = status_res;
     let mut working_diffs = diff_res;
-    for ch in &status_res {
+    for ch in &changed_files {
         if ch.status == GitFileStatusKind::Untracked && !working_diffs.contains_key(&ch.path) {
             let file_ok = std::fs::metadata(&ch.path)
                 .map(|m| m.is_file() && m.len() <= MAX_UNTRACKED_DIFF_FILE_BYTES)
@@ -1286,7 +1312,8 @@ fn collect_snapshot(root: &Path) -> GitSnapshot {
         remotes,
         in_rebase,
         in_merge,
-        changed_files: status_res,
+        changed_files,
+        conflicted_files,
         working_diffs,
         recent_commits: log_res.0,
         head_detail: log_res.1,
@@ -2589,6 +2616,7 @@ impl GitEngine {
             in_rebase: false,
             in_merge: false,
             changed_files: Vec::new(),
+            conflicted_files: Vec::new(),
             commit_checked_files: HashSet::new(),
             known_changed_files: HashSet::new(),
             working_diffs: HashMap::new(),
@@ -2638,13 +2666,17 @@ impl GitEngine {
             .retain(|p| current_paths.contains(p));
         for ch in &snapshot.changed_files {
             if self.known_changed_files.insert(ch.path.clone())
-                && ch.status != GitFileStatusKind::Untracked
+                && !matches!(
+                    ch.status,
+                    GitFileStatusKind::Untracked | GitFileStatusKind::Conflicted
+                )
             {
                 self.commit_checked_files.insert(ch.path.clone());
             }
         }
 
         self.changed_files = snapshot.changed_files;
+        self.conflicted_files = snapshot.conflicted_files;
         self.working_diffs = snapshot.working_diffs;
         self.recent_commits = snapshot.recent_commits;
         self.has_loaded_snapshot = true;
@@ -2883,6 +2915,112 @@ impl GitEngine {
                 .cmd_tx
                 .send(GitWorkerCmd::DeleteTag(name.to_string()));
         }
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicted_files.is_empty()
+            || self
+                .changed_files
+                .iter()
+                .any(|f| f.status == GitFileStatusKind::Conflicted)
+    }
+
+    pub fn load_three_way_merge(&self, rel_path: &Path) -> Result<ThreeWayMergeState> {
+        let relative_path = rel_git_path(&self.root, rel_path);
+        let full_path = self.root.join(&relative_path);
+        let git_rel = relative_path.to_string_lossy().replace('\\', "/");
+
+        let show_stage = |stage: u8| -> Option<String> {
+            let spec = format!(":{stage}:{git_rel}");
+            git_command(&self.root)
+                .args(["show", &spec])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+
+        let base_opt = show_stage(1);
+        let ours_opt = show_stage(2);
+        let theirs_opt = show_stage(3);
+
+        let base_text = base_opt.clone().unwrap_or_default();
+        let ours_text = ours_opt.clone().unwrap_or_default();
+        let theirs_text = theirs_opt.clone().unwrap_or_default();
+
+        let working_text = match std::fs::read_to_string(&full_path) {
+            Ok(s) => s,
+            Err(err) => {
+                if base_opt.is_some() || ours_opt.is_some() || theirs_opt.is_some() {
+                    String::new()
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "Failed to read '{}' and no git merge stages found: {}",
+                        full_path.display(),
+                        err
+                    ));
+                }
+            }
+        };
+
+        let mut hunks = parse_conflict_markers(&working_text);
+        let stages_differ = (ours_opt.is_some() || theirs_opt.is_some())
+            && (ours_text != theirs_text
+                || (base_opt.is_some() && (base_text != ours_text || base_text != theirs_text)));
+        if hunks.is_empty() && stages_differ {
+            let end_line = working_text.lines().count().saturating_sub(1);
+            hunks.push(ConflictHunk {
+                id: 0,
+                start_line: 0,
+                end_line,
+                ours_label: "HEAD (Ours)".to_string(),
+                theirs_label: "Incoming (Theirs)".to_string(),
+                base_lines: base_text.lines().map(ToOwned::to_owned).collect(),
+                ours_lines: ours_text.lines().map(ToOwned::to_owned).collect(),
+                theirs_lines: theirs_text.lines().map(ToOwned::to_owned).collect(),
+                resolution: ConflictResolution::Unresolved,
+            });
+        }
+
+        Ok(ThreeWayMergeState {
+            relative_path,
+            full_path,
+            base_text,
+            ours_text,
+            theirs_text,
+            working_text,
+            hunks,
+        })
+    }
+
+    pub fn apply_three_way_merge_resolution(
+        &mut self,
+        rel_path: &Path,
+        merged_content: &str,
+        stage_after: bool,
+    ) -> Result<()> {
+        let relative_path = rel_git_path(&self.root, rel_path);
+        let full_path = self.root.join(&relative_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&full_path, merged_content)?;
+        if stage_after {
+            let out = git_command(&self.root)
+                .args(["add", "--"])
+                .arg(&relative_path)
+                .output()?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                anyhow::bail!(
+                    "git add failed for '{}': {}",
+                    relative_path.display(),
+                    stderr
+                );
+            }
+        }
+        self.request_refresh();
+        Ok(())
     }
 
     pub fn request_merge_branch(&self, branch: &str) {
@@ -3314,6 +3452,7 @@ fn empty_git_snapshot() -> GitSnapshot {
         in_rebase: false,
         in_merge: false,
         changed_files: Vec::new(),
+        conflicted_files: Vec::new(),
         working_diffs: HashMap::new(),
         recent_commits: Vec::new(),
         head_detail: None,
@@ -4362,6 +4501,282 @@ mod tests {
             .changed_files
             .iter()
             .any(|f| f.path.file_name().and_then(|n| n.to_str()) == Some("main.rs")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_conflict_markers_2way_diff3_and_output_reconstruction() {
+        assert_eq!(GitFileStatusKind::Conflicted.badge_str(), "U");
+        assert_eq!(GitFileStatusKind::Conflicted.label_zh(), "冲突");
+        assert_eq!(GitFileStatusKind::Conflicted.label_en(), "Conflicted");
+
+        // 1. Standard 2-way conflict with multiple hunks
+        let working_2way = "\
+header
+<<<<<<< HEAD
+let a = 1;
+=======
+let a = 2;
+>>>>>>> feature/a
+middle
+<<<<<<< HEAD
+let b = \"ours\";
+=======
+let b = \"theirs\";
+>>>>>>> feature/a
+footer
+";
+        let hunks = parse_conflict_markers(working_2way);
+        assert_eq!(hunks.len(), 2);
+
+        assert_eq!(hunks[0].id, 0);
+        assert_eq!(hunks[0].start_line, 1);
+        assert_eq!(hunks[0].end_line, 5);
+        assert_eq!(hunks[0].ours_label, "HEAD");
+        assert_eq!(hunks[0].theirs_label, "feature/a");
+        assert!(hunks[0].base_lines.is_empty());
+        assert_eq!(hunks[0].ours_lines, vec!["let a = 1;"]);
+        assert_eq!(hunks[0].theirs_lines, vec!["let a = 2;"]);
+        assert_eq!(hunks[0].resolution, ConflictResolution::Unresolved);
+
+        assert_eq!(hunks[1].id, 1);
+        assert_eq!(hunks[1].start_line, 7);
+        assert_eq!(hunks[1].end_line, 11);
+        assert_eq!(hunks[1].ours_lines, vec!["let b = \"ours\";"]);
+        assert_eq!(hunks[1].theirs_lines, vec!["let b = \"theirs\";"]);
+
+        let mut state = ThreeWayMergeState {
+            relative_path: PathBuf::from("demo.rs"),
+            full_path: PathBuf::from("/repo/demo.rs"),
+            base_text: String::new(),
+            ours_text: String::new(),
+            theirs_text: String::new(),
+            working_text: working_2way.to_string(),
+            hunks,
+        };
+        assert_eq!(state.unresolved_count(), 2);
+        // Unresolved preserves original file verbatim
+        assert_eq!(state.build_merged_output(), working_2way);
+
+        // Resolve only hunk 0 (AcceptOurs); hunk 1 remains with markers
+        state.set_hunk_resolution(0, ConflictResolution::AcceptOurs);
+        assert_eq!(state.unresolved_count(), 1);
+        let partial = state.build_merged_output();
+        assert!(partial.contains("header\nlet a = 1;\nmiddle\n"));
+        assert!(partial.contains("<<<<<<< HEAD\nlet b = \"ours\";\n=======\nlet b = \"theirs\";\n>>>>>>> feature/a\n"));
+
+        // Resolve hunk 1 with AcceptTheirs
+        state.set_hunk_resolution(1, ConflictResolution::AcceptTheirs);
+        assert_eq!(state.unresolved_count(), 0);
+        assert_eq!(
+            state.build_merged_output(),
+            "header\nlet a = 1;\nmiddle\nlet b = \"theirs\";\nfooter\n"
+        );
+
+        // AcceptBoth on all hunks
+        state.accept_all(ConflictResolution::AcceptBoth);
+        assert_eq!(state.unresolved_count(), 0);
+        assert_eq!(
+            state.build_merged_output(),
+            "header\nlet a = 1;\nlet a = 2;\nmiddle\nlet b = \"ours\";\nlet b = \"theirs\";\nfooter\n"
+        );
+
+        // 2. Diff3 style conflict markers
+        let working_diff3 = "\
+fn greet() {
+<<<<<<< HEAD
+    println!(\"hello ours\");
+||||||| merged common ancestors
+    println!(\"hello base\");
+=======
+    println!(\"hello theirs\");
+>>>>>>> incoming
+}
+";
+        let diff3_hunks = parse_conflict_markers(working_diff3);
+        assert_eq!(diff3_hunks.len(), 1);
+        assert_eq!(diff3_hunks[0].start_line, 1);
+        assert_eq!(diff3_hunks[0].end_line, 7);
+        assert_eq!(diff3_hunks[0].ours_label, "HEAD");
+        assert_eq!(diff3_hunks[0].theirs_label, "incoming");
+        assert_eq!(diff3_hunks[0].base_lines, vec!["    println!(\"hello base\");"]);
+        assert_eq!(diff3_hunks[0].ours_lines, vec!["    println!(\"hello ours\");"]);
+        assert_eq!(
+            diff3_hunks[0].theirs_lines,
+            vec!["    println!(\"hello theirs\");"]
+        );
+
+        let mut diff3_state = ThreeWayMergeState {
+            relative_path: PathBuf::from("greet.rs"),
+            full_path: PathBuf::from("/repo/greet.rs"),
+            base_text: String::new(),
+            ours_text: String::new(),
+            theirs_text: String::new(),
+            working_text: working_diff3.to_string(),
+            hunks: diff3_hunks,
+        };
+        diff3_state.set_hunk_resolution(0, ConflictResolution::AcceptTheirs);
+        assert_eq!(
+            diff3_state.build_merged_output(),
+            "fn greet() {\n    println!(\"hello theirs\");\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_real_git_merge_conflict_three_way_load_and_resolve() {
+        if detect_git_executable().is_none() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "rust_ai_ide_3way_merge_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let init_out = git_command(&tmp).args(["init"]).output().unwrap();
+        assert!(init_out.status.success());
+        ensure_git_identity(&tmp);
+
+        let file_rel = Path::new("src/app.rs");
+        let file_abs = tmp.join(file_rel);
+
+        let base_content = "fn value() -> &'static str {\n    \"base\"\n}\n";
+        let ours_content = "fn value() -> &'static str {\n    \"ours\"\n}\n";
+        let theirs_content = "fn value() -> &'static str {\n    \"theirs\"\n}\n";
+
+        fs::write(&file_abs, base_content).unwrap();
+        assert!(git_command(&tmp).args(["add", "-A"]).output().unwrap().status.success());
+        assert!(git_command(&tmp)
+            .args(["commit", "-m", "base commit"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        // Record default branch name (main or master depending on git config)
+        let base_branch = String::from_utf8_lossy(
+            &git_command(&tmp)
+                .args(["branch", "--show-current"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(!base_branch.is_empty());
+
+        // Branch feature modifies src/app.rs
+        assert!(git_command(&tmp)
+            .args(["checkout", "-b", "feature"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(&file_abs, theirs_content).unwrap();
+        assert!(git_command(&tmp).args(["add", "-A"]).output().unwrap().status.success());
+        assert!(git_command(&tmp)
+            .args(["commit", "-m", "feature change"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        // Switch back to base branch and make conflicting change
+        assert!(git_command(&tmp)
+            .args(["checkout", &base_branch])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(&file_abs, ours_content).unwrap();
+        assert!(git_command(&tmp).args(["add", "-A"]).output().unwrap().status.success());
+        assert!(git_command(&tmp)
+            .args(["commit", "-m", "ours change"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        // Trigger genuine merge conflict
+        let merge_out = git_command(&tmp).args(["merge", "feature"]).output().unwrap();
+        assert!(
+            !merge_out.status.success(),
+            "expected git merge to fail with conflict"
+        );
+
+        let mut engine = GitEngine::open(&tmp);
+        assert!(engine.in_merge);
+        assert!(engine.has_conflicts());
+        assert_eq!(engine.conflicted_files.len(), 1);
+        assert_eq!(
+            engine.conflicted_files[0].strip_prefix(&tmp).unwrap(),
+            file_rel
+        );
+        let conflicted_entry = engine
+            .changed_files
+            .iter()
+            .find(|f| f.path.strip_prefix(&tmp).ok() == Some(file_rel))
+            .expect("conflicted file should appear in changed_files");
+        assert_eq!(conflicted_entry.status, GitFileStatusKind::Conflicted);
+        assert!(!conflicted_entry.staged);
+
+        // Load 3-way merge state
+        let mut merge_state = engine.load_three_way_merge(file_rel).unwrap();
+        assert_eq!(merge_state.relative_path, file_rel);
+        assert_eq!(merge_state.base_text, base_content);
+        assert_eq!(merge_state.ours_text, ours_content);
+        assert_eq!(merge_state.theirs_text, theirs_content);
+        assert_eq!(merge_state.hunks.len(), 1);
+        assert_eq!(merge_state.unresolved_count(), 1);
+
+        // Verify fallback synthesized hunk when working file has no conflict markers but stages differ
+        let orig_working = fs::read_to_string(&file_abs).unwrap();
+        fs::write(&file_abs, "fn value() -> &'static str {\n    \"custom\"\n}\n").unwrap();
+        let synth_state = engine.load_three_way_merge(file_rel).unwrap();
+        assert_eq!(synth_state.hunks.len(), 1);
+        assert_eq!(synth_state.hunks[0].ours_lines.join("\n"), ours_content.trim_end());
+        assert_eq!(
+            synth_state.hunks[0].theirs_lines.join("\n"),
+            theirs_content.trim_end()
+        );
+        fs::write(&file_abs, &orig_working).unwrap();
+
+        // Resolve conflict by accepting theirs and staging
+        merge_state.set_hunk_resolution(0, ConflictResolution::AcceptTheirs);
+        assert_eq!(merge_state.unresolved_count(), 0);
+        let merged = merge_state.build_merged_output();
+        assert_eq!(merged.replace("\r\n", "\n"), theirs_content);
+        assert!(!merged.contains("<<<<<<<"));
+
+        engine
+            .apply_three_way_merge_resolution(file_rel, &merged, true)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && engine.has_conflicts() {
+            engine.poll_updates();
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(!engine.has_conflicts());
+        assert!(engine.conflicted_files.is_empty());
+        assert_eq!(
+            fs::read_to_string(&file_abs).unwrap().replace("\r\n", "\n"),
+            theirs_content
+        );
+        let staged_entry = engine
+            .changed_files
+            .iter()
+            .find(|f| f.path.strip_prefix(&tmp).ok() == Some(file_rel))
+            .expect("resolved file should still be staged in changed_files");
+        assert_ne!(staged_entry.status, GitFileStatusKind::Conflicted);
+        assert!(staged_entry.staged);
 
         let _ = fs::remove_dir_all(&tmp);
     }

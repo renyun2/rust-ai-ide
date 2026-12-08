@@ -1011,6 +1011,70 @@ impl SurfaceCanvas {
         self.fill_phys_rect(x0, y0, x1, y1, color, alpha);
     }
 
+    /// 绘制 IntelliJ IDEA 2025/2026 Islands 顶部主工具栏项目色环境光渐变（峰值位于项目徽标附近并柔和衰减）
+    pub fn fill_project_header_gradient(
+        &mut self,
+        rect: Rect,
+        accent_color: u32,
+        peak_x: i32,
+        peak_alpha: u8,
+    ) {
+        if rect.w <= 0 || rect.h <= 0 || peak_alpha == 0 {
+            return;
+        }
+        let s = self.scale_factor;
+        let pw = self.phys_width as i32;
+        let ph = self.phys_height as i32;
+        let x0 = ((rect.x as f32 * s).round() as i32).clamp(0, pw);
+        let y0 = ((rect.y as f32 * s).round() as i32).clamp(0, ph);
+        let x1 = (((rect.x + rect.w) as f32 * s).round() as i32).clamp(0, pw);
+        let y1 = (((rect.y + rect.h) as f32 * s).round() as i32).clamp(0, ph);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let peak_phys = (peak_x as f32 * s).clamp(x0 as f32 + 1.0, (x1 - 1).max(x0 + 1) as f32);
+        let left_span = (peak_phys - x0 as f32).max(1.0);
+        let right_span = (x1 as f32 - peak_phys).max(1.0);
+        let col_count = (x1 - x0) as usize;
+        let mut col_alphas = Vec::with_capacity(col_count);
+        let max_a = peak_alpha as f32;
+        for px_x in x0..x1 {
+            let xf = px_x as f32;
+            let weight = if xf <= peak_phys {
+                let t = ((xf - x0 as f32) / left_span).clamp(0.0, 1.0);
+                // 左侧从 18% 平滑抬升至峰值 100%
+                0.18 + 0.82 * (t * t * (3.0 - 2.0 * t))
+            } else {
+                let t = (1.0 - (xf - peak_phys) / right_span).clamp(0.0, 1.0);
+                // 右侧平滑衰减至 0%
+                t * t * (3.0 - 2.0 * t)
+            };
+            col_alphas.push((weight * max_a).round() as u32);
+        }
+
+        let cr = ((accent_color >> 16) & 0xFF) as u32;
+        let cg = ((accent_color >> 8) & 0xFF) as u32;
+        let cb = (accent_color & 0xFF) as u32;
+        let pw_usize = self.phys_width;
+        let px = self.pixmap.pixels_mut();
+        for py in y0..y1 {
+            let row_base = (py as usize) * pw_usize;
+            for (offset, &a) in col_alphas.iter().enumerate() {
+                if a == 0 {
+                    continue;
+                }
+                let inv = 255 - a;
+                let dst = &mut px[row_base + (x0 as usize) + offset];
+                let nr = ((dst.red() as u32 * inv + cr * a + 127) / 255) as u8;
+                let ng = ((dst.green() as u32 * inv + cg * a + 127) / 255) as u8;
+                let nb = ((dst.blue() as u32 * inv + cb * a + 127) / 255) as u8;
+                if let Some(p) = PremultipliedColorU8::from_rgba(nr, ng, nb, 255) {
+                    *dst = p;
+                }
+            }
+        }
+    }
+
     /// 使用扫描线硬件 `slice.fill` + 四角 SDF 抗锯齿绘制极速圆角矩形
     pub fn fill_rounded_rect(&mut self, rect: Rect, radius: i32, color: u32) {
         self.fill_rounded_rect_alpha(rect, radius, color, 255);
@@ -1730,6 +1794,31 @@ impl SurfaceCanvas {
             1.5,
             color,
         );
+    }
+
+    /// 绘制 IDEA Database 圆柱体图标
+    pub fn draw_database_icon(&mut self, x: i32, y: i32, color: u32) {
+        let fx = x as f32 + 0.5;
+        let fy = y as f32 + 0.5;
+        // 顶部椭圆
+        let mut top = PathBuilder::new();
+        top.move_to(fx + 2.5, fy + 4.0);
+        top.quad_to(fx + 7.5, fy + 1.5, fx + 12.5, fy + 4.0);
+        top.quad_to(fx + 7.5, fy + 6.5, fx + 2.5, fy + 4.0);
+        if let Some(p) = top.finish() {
+            self.stroke_path_round(&p, 1.35, color);
+        }
+        // 两侧竖边与中/底弧线
+        let mut body = PathBuilder::new();
+        body.move_to(fx + 2.5, fy + 4.0);
+        body.line_to(fx + 2.5, fy + 12.0);
+        body.quad_to(fx + 7.5, fy + 14.5, fx + 12.5, fy + 12.0);
+        body.line_to(fx + 12.5, fy + 4.0);
+        body.move_to(fx + 2.5, fy + 8.0);
+        body.quad_to(fx + 7.5, fy + 10.5, fx + 12.5, fy + 8.0);
+        if let Some(p) = body.finish() {
+            self.stroke_path_round(&p, 1.35, color);
+        }
     }
 
     /// 绘制 IDEA Problems 感叹号圆环图标

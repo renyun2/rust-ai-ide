@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod mobile;
+mod plugins;
 mod run_config;
 pub use mobile::*;
+pub use plugins::*;
 pub use run_config::{parse_shell_command_parts, RunConfigSource, RunConfiguration};
 
 /// 支持三大官方主题切换（可通过 `Ctrl+Alt+S` 设置或 `Ctrl+\`` 快速切换）
@@ -96,24 +98,26 @@ impl IdeaTheme {
     }
 
     pub const fn jetbrains_islands_dark() -> Self {
+        // 像素级对齐 JetBrains IntelliJ IDEA 2025.3/2026 官方 Islands Dark：
+        // 外围框架/工具栏/侧边条/状态栏为浅炭灰 #26282C，悬浮工具岛/标签栏为深曜黑 #191A1C，代码编辑器/终端主体/卡片为 #1E1F22
         Self {
             kind: ThemeKind::IslandsDark,
-            window_bg: 0x16171A,
-            main_toolbar_bg: 0x16171A,
-            tool_stripe_bg: 0x16171A,
-            panel_bg: 0x202226,
-            panel_header_bg: 0x27292F,
+            window_bg: 0x26282C,
+            main_toolbar_bg: 0x26282C,
+            tool_stripe_bg: 0x26282C,
+            panel_bg: 0x191A1C,
+            panel_header_bg: 0x2D3036,
             editor_bg: 0x1E1F22,
             editor_gutter_bg: 0x1E1F22,
             editor_current_line_bg: 0x26282E,
             editor_selection_bg: 0x214283,
-            tab_active_bg: 0x2A2D33,
-            tab_inactive_bg: 0x1E1F22,
+            tab_active_bg: 0x26282C,
+            tab_inactive_bg: 0x191A1C,
             tab_underline_accent: 0x3574F0,
-            border_color: 0x2E3138,
+            border_color: 0x2B2D32,
             splitter_hover_color: 0x3574F0,
-            status_bar_bg: 0x16171A,
-            popup_bg: 0x25272D,
+            status_bar_bg: 0x26282C,
+            popup_bg: 0x25272C,
             popup_hover_bg: 0x2E436E,
             text_primary: 0xDFE1E5,
             text_secondary: 0xB4B8BF,
@@ -187,16 +191,16 @@ impl IdeaTheme {
             window_bg: 0xE7E9EE,
             main_toolbar_bg: 0xE7E9EE,
             tool_stripe_bg: 0xE7E9EE,
-            panel_bg: 0xF7F8FA,
-            panel_header_bg: 0xEEF0F5,
+            panel_bg: 0xFFFFFF,
+            panel_header_bg: 0xEFF1F5,
             editor_bg: 0xFFFFFF,
             editor_gutter_bg: 0xFFFFFF,
             editor_current_line_bg: 0xF5F8FE,
             editor_selection_bg: 0xD4E2FF,
-            tab_active_bg: 0xEEF1F7,
+            tab_active_bg: 0xEAECEF,
             tab_inactive_bg: 0xFFFFFF,
             tab_underline_accent: 0x3574F0,
-            border_color: 0xD4D7E0,
+            border_color: 0xDCDEE5,
             splitter_hover_color: 0x3574F0,
             status_bar_bg: 0xE7E9EE,
             popup_bg: 0xFFFFFF,
@@ -221,6 +225,102 @@ impl IdeaTheme {
             syn_comment: 0x8C8C8C,
             syn_macro_or_decorator: 0x9E880D,
             syn_field_or_property: 0x871094,
+        }
+    }
+
+    /// 是否启用 IntelliJ IDEA 2025/2026 Islands 悬浮岛屿视觉语言
+    pub const fn is_islands(&self) -> bool {
+        !matches!(self.kind, ThemeKind::DarculaClassic)
+    }
+
+    /// 悬浮岛屿外缘柔和描边色（对齐官方 Islands Dark 的 #24262A 过渡边缘）
+    pub const fn island_border(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x24262A,
+            ThemeKind::IslandsLight => 0xD5D8E0,
+            ThemeKind::DarculaClassic => self.border_color,
+        }
+    }
+
+    /// 悬浮岛屿圆角半径
+    pub const fn island_radius(&self) -> i32 {
+        match self.kind {
+            ThemeKind::DarculaClassic => 8,
+            ThemeKind::IslandsDark | ThemeKind::IslandsLight => 11,
+        }
+    }
+
+    /// 左右 Tool Stripe 已打开但未获焦工具按钮底色（对齐官方 #45474D 灰底圆角方块）
+    pub const fn stripe_open_bg(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x45474D,
+            ThemeKind::IslandsLight => 0xD4D7E0,
+            ThemeKind::DarculaClassic => self.panel_bg,
+        }
+    }
+
+    /// 左右 Tool Stripe 已打开且获焦工具按钮底色（对齐官方 #3871E1 实心蓝方块）
+    pub const fn stripe_focused_bg(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x3871E1,
+            ThemeKind::IslandsLight => 0x3574F0,
+            ThemeKind::DarculaClassic => self.accent_blue,
+        }
+    }
+
+    /// 工具栏/侧边条悬停圆角底色
+    pub const fn stripe_hover_bg(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x33363C,
+            ThemeKind::IslandsLight => 0xDADCE4,
+            ThemeKind::DarculaClassic => 0x4C5052,
+        }
+    }
+
+    /// 岛屿内部卡片/输入框表面色（对齐官方 AI 面板内 #1E1F22 卡片浮于 #191A1C 岛屿之上）
+    pub const fn inner_card_bg(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x1E1F22,
+            ThemeKind::IslandsLight => 0xF7F8FA,
+            ThemeKind::DarculaClassic => self.editor_bg,
+        }
+    }
+
+    /// 项目树未获焦选中行底色（对齐官方 #33353B 圆角胶囊）
+    pub const fn tree_selected_unfocused_bg(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x33353B,
+            ThemeKind::IslandsLight => 0xE2E5EE,
+            ThemeKind::DarculaClassic => 0x0D293E,
+        }
+    }
+
+    /// 底部终端活动标签胶囊底色（获焦时对齐官方深海蓝 #233558，失焦时为柔和炭灰）
+    pub const fn terminal_active_tab_bg(&self, focused: bool) -> u32 {
+        match (self.kind, focused) {
+            (ThemeKind::IslandsDark, true) => 0x233558,
+            (ThemeKind::IslandsDark, false) => 0x2A2D33,
+            (ThemeKind::IslandsLight, true) => 0xD4E2FF,
+            (ThemeKind::IslandsLight, false) => 0xEAECEF,
+            (ThemeKind::DarculaClassic, _) => self.editor_bg,
+        }
+    }
+
+    /// 编辑器行号静默颜色（更克制的低对比度）
+    pub const fn line_number_color(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x4E5157,
+            ThemeKind::IslandsLight => 0xAEB3C2,
+            ThemeKind::DarculaClassic => self.text_muted,
+        }
+    }
+
+    /// 滚动条滑块颜色
+    pub const fn scrollbar_thumb(&self) -> u32 {
+        match self.kind {
+            ThemeKind::IslandsDark => 0x3D4047,
+            ThemeKind::IslandsLight => 0xC6C9D4,
+            ThemeKind::DarculaClassic => self.border_color,
         }
     }
 }
@@ -596,10 +696,16 @@ pub enum ToolWindowId {
     Project,
     Commit,
     Structure,
+    Bookmarks,
     AgentHub,
     Terminal,
     Problems,
     Debug,
+    Tests,
+    Todo,
+    HttpClient,
+    Database,
+    Services,
     GitLog,
 }
 
@@ -743,7 +849,9 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::FindInActiveFile),
                 MenuEntry::Action(IdeAction::ReplaceInActiveFile),
                 MenuEntry::Action(IdeAction::FindInFiles),
+                MenuEntry::Action(IdeAction::ReplaceInFiles),
                 MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::AddNextOccurrence),
                 MenuEntry::Action(IdeAction::DuplicateLine),
                 MenuEntry::Action(IdeAction::DeleteLine),
             ],
@@ -751,11 +859,21 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::ToggleProjectWindow),
                 MenuEntry::Action(IdeAction::ToggleCommitWindow),
                 MenuEntry::Action(IdeAction::ToggleStructureWindow),
+                MenuEntry::Action(IdeAction::ToggleBookmarksWindow),
                 MenuEntry::Action(IdeAction::ToggleAgentHubWindow),
                 MenuEntry::Action(IdeAction::ToggleTerminalWindow),
                 MenuEntry::Action(IdeAction::ToggleProblemsWindow),
                 MenuEntry::Action(IdeAction::ToggleDebugWindow),
+                MenuEntry::Action(IdeAction::ToggleTestsWindow),
+                MenuEntry::Action(IdeAction::ToggleTodoWindow),
+                MenuEntry::Action(IdeAction::ToggleHttpClientWindow),
+                MenuEntry::Action(IdeAction::ToggleDatabaseWindow),
+                MenuEntry::Action(IdeAction::ToggleServicesWindow),
                 MenuEntry::Action(IdeAction::GitShowLog),
+                MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::ToggleSoftWrap),
+                MenuEntry::Action(IdeAction::ToggleInlayHints),
+                MenuEntry::Action(IdeAction::ToggleStickyScroll),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::ToggleMainMenuBar),
                 MenuEntry::Action(IdeAction::ZoomInUi),
@@ -775,10 +893,17 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::NavigateForward),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::GoToDeclaration),
+                MenuEntry::Action(IdeAction::ToggleBookmark),
                 MenuEntry::Action(IdeAction::LocateInProjectView),
             ],
             Self::Code => vec![
+                MenuEntry::Action(IdeAction::TriggerCompletion),
+                MenuEntry::Action(IdeAction::TriggerSignatureHelp),
                 MenuEntry::Action(IdeAction::ShowIntentionActions),
+                MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::ToggleCodeFold),
+                MenuEntry::Action(IdeAction::FoldAll),
+                MenuEntry::Action(IdeAction::UnfoldAll),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::ToggleLineComment),
                 MenuEntry::Action(IdeAction::ReformatCode),
@@ -798,8 +923,12 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::RunCurrentFile),
                 MenuEntry::Action(IdeAction::DebugActiveConfig),
                 MenuEntry::Separator,
+                MenuEntry::Action(IdeAction::RunAllTests),
+                MenuEntry::Action(IdeAction::RerunFailedTests),
+                MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::ToggleBreakpoint),
                 MenuEntry::Action(IdeAction::ToggleDebugWindow),
+                MenuEntry::Action(IdeAction::ToggleTestsWindow),
             ],
             Self::Git => vec![
                 MenuEntry::Action(IdeAction::GitCommitPopup),
@@ -808,6 +937,7 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::GitFetch),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::GitMerge),
+                MenuEntry::Action(IdeAction::OpenThreeWayMerge),
                 MenuEntry::Action(IdeAction::GitRebase),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::GitBranches),
@@ -828,7 +958,12 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::GitManageRemotes),
             ],
             Self::Tools => vec![
+                MenuEntry::Action(IdeAction::ShowLocalHistory),
+                MenuEntry::Action(IdeAction::ToggleHttpClientWindow),
+                MenuEntry::Action(IdeAction::ToggleDatabaseWindow),
+                MenuEntry::Action(IdeAction::ToggleServicesWindow),
                 MenuEntry::Action(IdeAction::CheckMobileDevicesAndSdk),
+                MenuEntry::Action(IdeAction::OpenPluginsSettings),
                 MenuEntry::Action(IdeAction::ToggleTerminalWindow),
                 MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::SwitchToAntigravity),
@@ -838,6 +973,10 @@ impl MainMenuCategory {
                 MenuEntry::Action(IdeAction::RevertLastCheckpoint),
             ],
             Self::Window => vec![
+                MenuEntry::Action(IdeAction::SplitEditorRight),
+                MenuEntry::Action(IdeAction::SplitEditorDown),
+                MenuEntry::Action(IdeAction::CloseSplitEditor),
+                MenuEntry::Separator,
                 MenuEntry::Action(IdeAction::WidenLeftPanel),
                 MenuEntry::Action(IdeAction::NarrowLeftPanel),
                 MenuEntry::Action(IdeAction::WidenRightPanel),
@@ -872,10 +1011,12 @@ pub enum IdeAction {
     FindInActiveFile,        // Ctrl+F
     ReplaceInActiveFile,     // Ctrl+R
     FindInFiles,             // Ctrl+Shift+F
+    ReplaceInFiles,          // Ctrl+Shift+R
     GoToLine,                // Ctrl+G
     NavigateBack,            // Ctrl+Alt+Left
     NavigateForward,         // Ctrl+Alt+Right
     GoToDeclaration,         // Ctrl+B
+    ToggleBookmark,          // F11
     LocateInProjectView,     // Alt+F1
     // 文件与工作区/项目树操作
     OpenFolder,              // Ctrl+O
@@ -895,6 +1036,19 @@ pub enum IdeAction {
     ReformatCode,            // Ctrl+Alt+L (IDEA 格式化代码)
     RenameSymbol,            // Shift+F6
     ShowIntentionActions,    // Alt+Enter
+    TriggerCompletion,       // Ctrl+Space
+    TriggerSignatureHelp,    // Ctrl+P
+    AddNextOccurrence,       // Alt+J
+    ToggleCodeFold,          // Ctrl+NumMinus / Ctrl+Shift+-
+    FoldAll,
+    UnfoldAll,
+    ToggleSoftWrap,
+    ToggleInlayHints,
+    ToggleStickyScroll,
+    ShowLocalHistory,
+    SplitEditorRight,
+    SplitEditorDown,
+    CloseSplitEditor,
     // AI / Multi-Agent 快捷键
     InlineAiEdit,            // Ctrl+K
     SendSelectionToAgent,    // Alt+L
@@ -909,14 +1063,18 @@ pub enum IdeAction {
     RunActiveConfig,         // Shift+F10
     RunCurrentFile,          // Ctrl+Shift+F10
     DebugActiveConfig,       // Shift+F9
+    RunAllTests,
+    RerunFailedTests,
     ToggleBreakpoint,        // Ctrl+F8
     CheckMobileDevicesAndSdk,
+    OpenPluginsSettings,
     // Git 操作 (VCS — 对齐 IntelliJ IDEA 全套 Git 菜单)
     GitCommitPopup,          // Alt+0
     GitPull,                 // Ctrl+T
     GitPush,                 // Ctrl+Shift+K
     GitFetch,
     GitMerge,
+    OpenThreeWayMerge,
     GitRebase,
     GitBranches,             // Ctrl+Shift+G
     GitNewBranch,            // Ctrl+Alt+B
@@ -935,10 +1093,16 @@ pub enum IdeAction {
     ToggleProjectWindow,     // Alt+1
     ToggleCommitWindow,      // Alt+0
     ToggleStructureWindow,   // Alt+7
+    ToggleBookmarksWindow,   // Alt+2
     ToggleAgentHubWindow,    // Alt+8
     ToggleTerminalWindow,    // Alt+F12
     ToggleProblemsWindow,    // Alt+6
     ToggleDebugWindow,       // Alt+5
+    ToggleTestsWindow,       // Alt+4
+    ToggleTodoWindow,
+    ToggleHttpClientWindow,
+    ToggleDatabaseWindow,
+    ToggleServicesWindow,
     ToggleMainMenuBar,
     OpenSettingsModal,       // Ctrl+Alt+S
     OpenKeymapSettings,
@@ -966,10 +1130,12 @@ impl IdeAction {
             Self::FindInActiveFile,
             Self::ReplaceInActiveFile,
             Self::FindInFiles,
+            Self::ReplaceInFiles,
             Self::GoToLine,
             Self::NavigateBack,
             Self::NavigateForward,
             Self::GoToDeclaration,
+            Self::ToggleBookmark,
             Self::LocateInProjectView,
             Self::NewFileInProject,
             Self::NewFolderInProject,
@@ -983,6 +1149,19 @@ impl IdeAction {
             Self::ReformatCode,
             Self::RenameSymbol,
             Self::ShowIntentionActions,
+            Self::TriggerCompletion,
+            Self::TriggerSignatureHelp,
+            Self::AddNextOccurrence,
+            Self::ToggleCodeFold,
+            Self::FoldAll,
+            Self::UnfoldAll,
+            Self::ToggleSoftWrap,
+            Self::ToggleInlayHints,
+            Self::ToggleStickyScroll,
+            Self::ShowLocalHistory,
+            Self::SplitEditorRight,
+            Self::SplitEditorDown,
+            Self::CloseSplitEditor,
             Self::InlineAiEdit,
             Self::SendSelectionToAgent,
             Self::AcceptInlineDiff,
@@ -995,13 +1174,17 @@ impl IdeAction {
             Self::RunActiveConfig,
             Self::RunCurrentFile,
             Self::DebugActiveConfig,
+            Self::RunAllTests,
+            Self::RerunFailedTests,
             Self::ToggleBreakpoint,
             Self::CheckMobileDevicesAndSdk,
+            Self::OpenPluginsSettings,
             Self::GitCommitPopup,
             Self::GitPull,
             Self::GitPush,
             Self::GitFetch,
             Self::GitMerge,
+            Self::OpenThreeWayMerge,
             Self::GitRebase,
             Self::GitBranches,
             Self::GitNewBranch,
@@ -1019,10 +1202,16 @@ impl IdeAction {
             Self::ToggleProjectWindow,
             Self::ToggleCommitWindow,
             Self::ToggleStructureWindow,
+            Self::ToggleBookmarksWindow,
             Self::ToggleAgentHubWindow,
             Self::ToggleTerminalWindow,
             Self::ToggleProblemsWindow,
             Self::ToggleDebugWindow,
+            Self::ToggleTestsWindow,
+            Self::ToggleTodoWindow,
+            Self::ToggleHttpClientWindow,
+            Self::ToggleDatabaseWindow,
+            Self::ToggleServicesWindow,
             Self::ToggleMainMenuBar,
             Self::OpenSettingsModal,
             Self::OpenKeymapSettings,
@@ -1048,10 +1237,12 @@ impl IdeAction {
                 Self::FindInActiveFile => "Ctrl+F",
                 Self::ReplaceInActiveFile => "Ctrl+R",
                 Self::FindInFiles => "Ctrl+Shift+F",
+                Self::ReplaceInFiles => "Ctrl+Shift+R",
                 Self::GoToLine => "Ctrl+G",
                 Self::NavigateBack => "Ctrl+Alt+←",
                 Self::NavigateForward => "Ctrl+Alt+→",
                 Self::GoToDeclaration => "Ctrl+B",
+                Self::ToggleBookmark => "F11",
                 Self::LocateInProjectView => "Alt+F1",
                 Self::OpenFolder => "Ctrl+O",
                 Self::OpenFromGitRepo => "",
@@ -1069,6 +1260,19 @@ impl IdeAction {
                 Self::ReformatCode => "Ctrl+Alt+L",
                 Self::RenameSymbol => "Shift+F6",
                 Self::ShowIntentionActions => "Alt+Enter",
+                Self::TriggerCompletion => "Ctrl+Space",
+                Self::TriggerSignatureHelp => "Ctrl+P",
+                Self::AddNextOccurrence => "Alt+J",
+                Self::ToggleCodeFold => "Ctrl+Shift+-",
+                Self::FoldAll => "",
+                Self::UnfoldAll => "",
+                Self::ToggleSoftWrap => "",
+                Self::ToggleInlayHints => "",
+                Self::ToggleStickyScroll => "",
+                Self::ShowLocalHistory => "",
+                Self::SplitEditorRight => "",
+                Self::SplitEditorDown => "",
+                Self::CloseSplitEditor => "",
                 Self::InlineAiEdit => "Ctrl+K",
                 Self::SendSelectionToAgent => "Alt+L",
                 Self::AcceptInlineDiff => "Tab",
@@ -1081,13 +1285,17 @@ impl IdeAction {
                 Self::RunActiveConfig => "Shift+F10",
                 Self::RunCurrentFile => "Ctrl+Shift+F10",
                 Self::DebugActiveConfig => "Shift+F9",
+                Self::RunAllTests => "",
+                Self::RerunFailedTests => "",
                 Self::ToggleBreakpoint => "Ctrl+F8",
                 Self::CheckMobileDevicesAndSdk => "",
+                Self::OpenPluginsSettings => "",
                 Self::GitCommitPopup => "Alt+0",
                 Self::GitPull => "Ctrl+T",
                 Self::GitPush => "Ctrl+Shift+K",
                 Self::GitFetch => "",
                 Self::GitMerge => "",
+                Self::OpenThreeWayMerge => "",
                 Self::GitRebase => "",
                 Self::GitBranches => "Ctrl+Shift+G",
                 Self::GitNewBranch => "Ctrl+Alt+B",
@@ -1105,10 +1313,16 @@ impl IdeAction {
                 Self::ToggleProjectWindow => "Alt+1",
                 Self::ToggleCommitWindow => "Alt+0",
                 Self::ToggleStructureWindow => "Alt+7",
+                Self::ToggleBookmarksWindow => "Alt+2",
                 Self::ToggleAgentHubWindow => "Alt+8",
                 Self::ToggleTerminalWindow => "Alt+F12",
                 Self::ToggleProblemsWindow => "Alt+6",
                 Self::ToggleDebugWindow => "Alt+5",
+                Self::ToggleTestsWindow => "Alt+4",
+                Self::ToggleTodoWindow => "",
+                Self::ToggleHttpClientWindow => "",
+                Self::ToggleDatabaseWindow => "",
+                Self::ToggleServicesWindow => "",
                 Self::ToggleMainMenuBar => "",
                 Self::OpenSettingsModal => "Ctrl+Alt+S",
                 Self::OpenKeymapSettings => "",
@@ -1130,10 +1344,12 @@ impl IdeAction {
                 Self::FindInActiveFile => "Ctrl+F",
                 Self::ReplaceInActiveFile => "Ctrl+F",
                 Self::FindInFiles => "Ctrl+H",
+                Self::ReplaceInFiles => "Ctrl+Shift+H",
                 Self::GoToLine => "Ctrl+L",
                 Self::NavigateBack => "Alt+←",
                 Self::NavigateForward => "Alt+→",
                 Self::GoToDeclaration => "F3",
+                Self::ToggleBookmark => "F11",
                 Self::LocateInProjectView => "Alt+Shift+W",
                 Self::OpenFolder => "Ctrl+O",
                 Self::OpenFromGitRepo => "",
@@ -1151,6 +1367,19 @@ impl IdeAction {
                 Self::ReformatCode => "Ctrl+Shift+F",
                 Self::RenameSymbol => "Alt+Shift+R",
                 Self::ShowIntentionActions => "Ctrl+1",
+                Self::TriggerCompletion => "Ctrl+Space",
+                Self::TriggerSignatureHelp => "Ctrl+Shift+Space",
+                Self::AddNextOccurrence => "Alt+J",
+                Self::ToggleCodeFold => "Ctrl+Shift+-",
+                Self::FoldAll => "",
+                Self::UnfoldAll => "",
+                Self::ToggleSoftWrap => "",
+                Self::ToggleInlayHints => "",
+                Self::ToggleStickyScroll => "",
+                Self::ShowLocalHistory => "",
+                Self::SplitEditorRight => "",
+                Self::SplitEditorDown => "",
+                Self::CloseSplitEditor => "",
                 Self::InlineAiEdit => "Ctrl+K",
                 Self::SendSelectionToAgent => "Alt+L",
                 Self::AcceptInlineDiff => "Tab",
@@ -1163,13 +1392,17 @@ impl IdeAction {
                 Self::RunActiveConfig => "Ctrl+F11",
                 Self::RunCurrentFile => "Alt+Shift+X",
                 Self::DebugActiveConfig => "F11",
+                Self::RunAllTests => "",
+                Self::RerunFailedTests => "",
                 Self::ToggleBreakpoint => "Ctrl+Shift+B",
                 Self::CheckMobileDevicesAndSdk => "",
+                Self::OpenPluginsSettings => "",
                 Self::GitCommitPopup => "Alt+0",
                 Self::GitPull => "Ctrl+T",
                 Self::GitPush => "Ctrl+Shift+K",
                 Self::GitFetch => "",
                 Self::GitMerge => "",
+                Self::OpenThreeWayMerge => "",
                 Self::GitRebase => "",
                 Self::GitBranches => "Ctrl+Shift+G",
                 Self::GitNewBranch => "Ctrl+Alt+B",
@@ -1187,10 +1420,16 @@ impl IdeAction {
                 Self::ToggleProjectWindow => "Alt+1",
                 Self::ToggleCommitWindow => "Alt+0",
                 Self::ToggleStructureWindow => "Alt+7",
+                Self::ToggleBookmarksWindow => "Alt+2",
                 Self::ToggleAgentHubWindow => "Alt+8",
                 Self::ToggleTerminalWindow => "Alt+F12",
                 Self::ToggleProblemsWindow => "Alt+6",
                 Self::ToggleDebugWindow => "Alt+5",
+                Self::ToggleTestsWindow => "Alt+4",
+                Self::ToggleTodoWindow => "",
+                Self::ToggleHttpClientWindow => "",
+                Self::ToggleDatabaseWindow => "",
+                Self::ToggleServicesWindow => "",
                 Self::ToggleMainMenuBar => "",
                 Self::OpenSettingsModal => "Ctrl+Alt+S",
                 Self::OpenKeymapSettings => "",
@@ -1232,6 +1471,8 @@ impl IdeAction {
             (Self::ReplaceInActiveFile, UiLanguage::EnUs) => "Replace in Active File...",
             (Self::FindInFiles, UiLanguage::ZhCn) => "在文件中查找 Find in Files... (Ripgrep 全局文本搜索)",
             (Self::FindInFiles, UiLanguage::EnUs) => "Find in Files... (Ripgrep Workspace Text Search)",
+            (Self::ReplaceInFiles, UiLanguage::ZhCn) => "在文件中替换 Replace in Files... (工作区全局替换)",
+            (Self::ReplaceInFiles, UiLanguage::EnUs) => "Replace in Files... (Workspace Global Replace)",
             (Self::GoToLine, UiLanguage::ZhCn) => "转到行/列 Go to Line:Column...",
             (Self::GoToLine, UiLanguage::EnUs) => "Go to Line:Column...",
             (Self::NavigateBack, UiLanguage::ZhCn) => "后退 Navigate Back",
@@ -1240,6 +1481,8 @@ impl IdeAction {
             (Self::NavigateForward, UiLanguage::EnUs) => "Navigate Forward",
             (Self::GoToDeclaration, UiLanguage::ZhCn) => "转到声明或用法 Go to Declaration",
             (Self::GoToDeclaration, UiLanguage::EnUs) => "Go to Declaration or Usages",
+            (Self::ToggleBookmark, UiLanguage::ZhCn) => "切换行书签 Toggle Bookmark",
+            (Self::ToggleBookmark, UiLanguage::EnUs) => "Toggle Line Bookmark",
             (Self::LocateInProjectView, UiLanguage::ZhCn) => "在项目视图中定位当前文件 Select Opened File",
             (Self::LocateInProjectView, UiLanguage::EnUs) => "Select Opened File in Project View",
             (Self::NewFileInProject, UiLanguage::ZhCn) => "新建文件 New File... (在当前目录下新建源码文件)",
@@ -1266,8 +1509,34 @@ impl IdeAction {
             (Self::ReformatCode, UiLanguage::EnUs) => "Reformat Code",
             (Self::RenameSymbol, UiLanguage::ZhCn) => "重命名符号 Rename...",
             (Self::RenameSymbol, UiLanguage::EnUs) => "Rename Symbol...",
-            (Self::ShowIntentionActions, UiLanguage::ZhCn) => "显示意图动作与 AI 修复",
-            (Self::ShowIntentionActions, UiLanguage::EnUs) => "Show Context Actions & AI Fix",
+            (Self::ShowIntentionActions, UiLanguage::ZhCn) => "显示意图动作与快速修复 Quick Fix",
+            (Self::ShowIntentionActions, UiLanguage::EnUs) => "Show Context Actions & Quick Fix",
+            (Self::TriggerCompletion, UiLanguage::ZhCn) => "触发智能代码补全 Basic Completion",
+            (Self::TriggerCompletion, UiLanguage::EnUs) => "Trigger Code Completion (IntelliSense)",
+            (Self::TriggerSignatureHelp, UiLanguage::ZhCn) => "显示函数参数提示 Parameter Info",
+            (Self::TriggerSignatureHelp, UiLanguage::EnUs) => "Show Parameter Info (Signature Help)",
+            (Self::AddNextOccurrence, UiLanguage::ZhCn) => "多光标选中下一匹配项 Add Next Occurrence",
+            (Self::AddNextOccurrence, UiLanguage::EnUs) => "Add Selection for Next Occurrence (Multi-Cursor)",
+            (Self::ToggleCodeFold, UiLanguage::ZhCn) => "折叠 / 展开当前代码块 Toggle Fold",
+            (Self::ToggleCodeFold, UiLanguage::EnUs) => "Toggle Code Folding Block",
+            (Self::FoldAll, UiLanguage::ZhCn) => "全部折叠 Fold All",
+            (Self::FoldAll, UiLanguage::EnUs) => "Collapse All Folding Regions",
+            (Self::UnfoldAll, UiLanguage::ZhCn) => "全部展开 Expand All",
+            (Self::UnfoldAll, UiLanguage::EnUs) => "Expand All Folding Regions",
+            (Self::ToggleSoftWrap, UiLanguage::ZhCn) => "切换软换行 Soft Wrap",
+            (Self::ToggleSoftWrap, UiLanguage::EnUs) => "Toggle Editor Soft Wrap",
+            (Self::ToggleInlayHints, UiLanguage::ZhCn) => "切换内联类型与参数提示 Inlay Hints",
+            (Self::ToggleInlayHints, UiLanguage::EnUs) => "Toggle Editor Inlay Hints",
+            (Self::ToggleStickyScroll, UiLanguage::ZhCn) => "切换顶部粘性滚动 Sticky Scroll",
+            (Self::ToggleStickyScroll, UiLanguage::EnUs) => "Toggle Editor Sticky Scroll",
+            (Self::ShowLocalHistory, UiLanguage::ZhCn) => "查看本地历史 Local History...",
+            (Self::ShowLocalHistory, UiLanguage::EnUs) => "Show File Local History...",
+            (Self::SplitEditorRight, UiLanguage::ZhCn) => "向右分屏 Split Right",
+            (Self::SplitEditorRight, UiLanguage::EnUs) => "Split Editor Right",
+            (Self::SplitEditorDown, UiLanguage::ZhCn) => "向下分屏 Split Down",
+            (Self::SplitEditorDown, UiLanguage::EnUs) => "Split Editor Down",
+            (Self::CloseSplitEditor, UiLanguage::ZhCn) => "关闭分屏 Unsplit",
+            (Self::CloseSplitEditor, UiLanguage::EnUs) => "Unsplit Editor",
             (Self::InlineAiEdit, UiLanguage::ZhCn) => "AI 行内改写 Inline AI Edit (Ctrl+K Diff)",
             (Self::InlineAiEdit, UiLanguage::EnUs) => "Inline AI Edit (Ctrl+K Diff)",
             (Self::SendSelectionToAgent, UiLanguage::ZhCn) => "发送选中代码至 AI 助手",
@@ -1292,10 +1561,16 @@ impl IdeAction {
             (Self::RunCurrentFile, UiLanguage::EnUs) => "Run Current File",
             (Self::DebugActiveConfig, UiLanguage::ZhCn) => "调试当前配置 Debug (DAP)",
             (Self::DebugActiveConfig, UiLanguage::EnUs) => "Debug Active Configuration (DAP)",
+            (Self::RunAllTests, UiLanguage::ZhCn) => "运行全部测试 Run All Tests",
+            (Self::RunAllTests, UiLanguage::EnUs) => "Run All Workspace Tests",
+            (Self::RerunFailedTests, UiLanguage::ZhCn) => "仅重跑失败测试 Rerun Failed Tests",
+            (Self::RerunFailedTests, UiLanguage::EnUs) => "Rerun Failed Tests Only",
             (Self::ToggleBreakpoint, UiLanguage::ZhCn) => "切换行断点 Toggle Breakpoint",
             (Self::ToggleBreakpoint, UiLanguage::EnUs) => "Toggle Line Breakpoint",
             (Self::CheckMobileDevicesAndSdk, UiLanguage::ZhCn) => "移动端设备与 SDK 检测 (ADB / Flutter)...",
             (Self::CheckMobileDevicesAndSdk, UiLanguage::EnUs) => "Mobile Devices & SDK Check (ADB / Flutter)...",
+            (Self::OpenPluginsSettings, UiLanguage::ZhCn) => "插件与扩展管理 Plugins...",
+            (Self::OpenPluginsSettings, UiLanguage::EnUs) => "Manage Plugins & Extensions...",
             (Self::GitCommitPopup, UiLanguage::ZhCn) => "Git 提交 Commit...",
             (Self::GitCommitPopup, UiLanguage::EnUs) => "Commit...",
             (Self::GitPull, UiLanguage::ZhCn) => "更新项目 Update Project (Git Pull)",
@@ -1306,6 +1581,8 @@ impl IdeAction {
             (Self::GitFetch, UiLanguage::EnUs) => "Git Fetch All Remotes",
             (Self::GitMerge, UiLanguage::ZhCn) => "合并分支 Git Merge...",
             (Self::GitMerge, UiLanguage::EnUs) => "Git Merge Branches...",
+            (Self::OpenThreeWayMerge, UiLanguage::ZhCn) => "三方合并冲突解决器 3-Way Merge...",
+            (Self::OpenThreeWayMerge, UiLanguage::EnUs) => "Resolve Conflicts (3-Way Merge)...",
             (Self::GitRebase, UiLanguage::ZhCn) => "变基 Git Rebase...",
             (Self::GitRebase, UiLanguage::EnUs) => "Git Rebase...",
             (Self::GitBranches, UiLanguage::ZhCn) => "管理分支 Git Branches...",
@@ -1340,6 +1617,8 @@ impl IdeAction {
             (Self::ToggleCommitWindow, UiLanguage::EnUs) => "Commit Tool Window",
             (Self::ToggleStructureWindow, UiLanguage::ZhCn) => "代码结构工具窗口 Structure",
             (Self::ToggleStructureWindow, UiLanguage::EnUs) => "Structure Tool Window",
+            (Self::ToggleBookmarksWindow, UiLanguage::ZhCn) => "书签工具窗口 Bookmarks",
+            (Self::ToggleBookmarksWindow, UiLanguage::EnUs) => "Bookmarks Tool Window",
             (Self::ToggleAgentHubWindow, UiLanguage::ZhCn) => "AI 助手工具窗口 AI Assistant",
             (Self::ToggleAgentHubWindow, UiLanguage::EnUs) => "AI Assistant Tool Window",
             (Self::ToggleTerminalWindow, UiLanguage::ZhCn) => "终端工具窗口 Terminal",
@@ -1348,6 +1627,16 @@ impl IdeAction {
             (Self::ToggleProblemsWindow, UiLanguage::EnUs) => "Problems Tool Window",
             (Self::ToggleDebugWindow, UiLanguage::ZhCn) => "调试工具窗口 Debug",
             (Self::ToggleDebugWindow, UiLanguage::EnUs) => "Debug Tool Window",
+            (Self::ToggleTestsWindow, UiLanguage::ZhCn) => "测试运行器工具窗口 Tests",
+            (Self::ToggleTestsWindow, UiLanguage::EnUs) => "Test Runner Tool Window",
+            (Self::ToggleTodoWindow, UiLanguage::ZhCn) => "TODO 待办扫描工具窗口 TODO",
+            (Self::ToggleTodoWindow, UiLanguage::EnUs) => "TODO Scanner Tool Window",
+            (Self::ToggleHttpClientWindow, UiLanguage::ZhCn) => "HTTP 客户端工具窗口 HTTP Client",
+            (Self::ToggleHttpClientWindow, UiLanguage::EnUs) => "HTTP Client Tool Window",
+            (Self::ToggleDatabaseWindow, UiLanguage::ZhCn) => "数据库工具窗口 Database",
+            (Self::ToggleDatabaseWindow, UiLanguage::EnUs) => "Database Explorer Tool Window",
+            (Self::ToggleServicesWindow, UiLanguage::ZhCn) => "Docker / 远程服务工具窗口 Services",
+            (Self::ToggleServicesWindow, UiLanguage::EnUs) => "Docker & Remote Services Tool Window",
             (Self::ToggleMainMenuBar, UiLanguage::ZhCn) => "常驻显示顶部主菜单栏 Always Show Main Menu",
             (Self::ToggleMainMenuBar, UiLanguage::EnUs) => "Always Show Main Menu in Toolbar",
             (Self::OpenSettingsModal, UiLanguage::ZhCn) => "设置 Settings... (语言、主题与快捷键)",
@@ -1401,6 +1690,8 @@ impl IdeAction {
             (Self::ReplaceInActiveFile, UiLanguage::EnUs) => "Replace...",
             (Self::FindInFiles, UiLanguage::ZhCn) => "在文件中查找...",
             (Self::FindInFiles, UiLanguage::EnUs) => "Find in Files...",
+            (Self::ReplaceInFiles, UiLanguage::ZhCn) => "在文件中替换...",
+            (Self::ReplaceInFiles, UiLanguage::EnUs) => "Replace in Files...",
             (Self::GoToLine, UiLanguage::ZhCn) => "行/列...",
             (Self::GoToLine, UiLanguage::EnUs) => "Line:Column...",
             (Self::NavigateBack, UiLanguage::ZhCn) => "后退",
@@ -1409,6 +1700,8 @@ impl IdeAction {
             (Self::NavigateForward, UiLanguage::EnUs) => "Forward",
             (Self::GoToDeclaration, UiLanguage::ZhCn) => "转到声明或用法",
             (Self::GoToDeclaration, UiLanguage::EnUs) => "Go to Declaration or Usages",
+            (Self::ToggleBookmark, UiLanguage::ZhCn) => "切换书签",
+            (Self::ToggleBookmark, UiLanguage::EnUs) => "Toggle Bookmark",
             (Self::LocateInProjectView, UiLanguage::ZhCn) => "在项目视图中定位",
             (Self::LocateInProjectView, UiLanguage::EnUs) => "Select in Project View",
             (Self::NewFileInProject, UiLanguage::ZhCn) => "新建文件...",
@@ -1435,8 +1728,34 @@ impl IdeAction {
             (Self::ReformatCode, UiLanguage::EnUs) => "Reformat Code",
             (Self::RenameSymbol, UiLanguage::ZhCn) => "重命名...",
             (Self::RenameSymbol, UiLanguage::EnUs) => "Rename...",
-            (Self::ShowIntentionActions, UiLanguage::ZhCn) => "显示上下文操作",
-            (Self::ShowIntentionActions, UiLanguage::EnUs) => "Show Context Actions",
+            (Self::ShowIntentionActions, UiLanguage::ZhCn) => "显示快速修复 / 意图操作",
+            (Self::ShowIntentionActions, UiLanguage::EnUs) => "Show Quick Fix / Context Actions",
+            (Self::TriggerCompletion, UiLanguage::ZhCn) => "代码补全",
+            (Self::TriggerCompletion, UiLanguage::EnUs) => "Code Completion",
+            (Self::TriggerSignatureHelp, UiLanguage::ZhCn) => "参数信息",
+            (Self::TriggerSignatureHelp, UiLanguage::EnUs) => "Parameter Info",
+            (Self::AddNextOccurrence, UiLanguage::ZhCn) => "多光标选中下一匹配",
+            (Self::AddNextOccurrence, UiLanguage::EnUs) => "Add Next Occurrence",
+            (Self::ToggleCodeFold, UiLanguage::ZhCn) => "折叠 / 展开代码块",
+            (Self::ToggleCodeFold, UiLanguage::EnUs) => "Toggle Code Fold",
+            (Self::FoldAll, UiLanguage::ZhCn) => "全部折叠",
+            (Self::FoldAll, UiLanguage::EnUs) => "Collapse All",
+            (Self::UnfoldAll, UiLanguage::ZhCn) => "全部展开",
+            (Self::UnfoldAll, UiLanguage::EnUs) => "Expand All",
+            (Self::ToggleSoftWrap, UiLanguage::ZhCn) => "软换行",
+            (Self::ToggleSoftWrap, UiLanguage::EnUs) => "Soft Wrap",
+            (Self::ToggleInlayHints, UiLanguage::ZhCn) => "内联提示 (Inlay Hints)",
+            (Self::ToggleInlayHints, UiLanguage::EnUs) => "Inlay Hints",
+            (Self::ToggleStickyScroll, UiLanguage::ZhCn) => "顶部粘性滚动 (Sticky Scroll)",
+            (Self::ToggleStickyScroll, UiLanguage::EnUs) => "Sticky Scroll",
+            (Self::ShowLocalHistory, UiLanguage::ZhCn) => "本地历史...",
+            (Self::ShowLocalHistory, UiLanguage::EnUs) => "Local History...",
+            (Self::SplitEditorRight, UiLanguage::ZhCn) => "向右分屏",
+            (Self::SplitEditorRight, UiLanguage::EnUs) => "Split Right",
+            (Self::SplitEditorDown, UiLanguage::ZhCn) => "向下分屏",
+            (Self::SplitEditorDown, UiLanguage::EnUs) => "Split Down",
+            (Self::CloseSplitEditor, UiLanguage::ZhCn) => "关闭分屏",
+            (Self::CloseSplitEditor, UiLanguage::EnUs) => "Unsplit",
             (Self::InlineAiEdit, UiLanguage::ZhCn) => "AI 行内编辑 (Ctrl+K)",
             (Self::InlineAiEdit, UiLanguage::EnUs) => "Inline AI Edit (Ctrl+K)",
             (Self::SendSelectionToAgent, UiLanguage::ZhCn) => "询问 AI 助手",
@@ -1461,10 +1780,16 @@ impl IdeAction {
             (Self::RunCurrentFile, UiLanguage::EnUs) => "Run Current File",
             (Self::DebugActiveConfig, UiLanguage::ZhCn) => "调试当前配置",
             (Self::DebugActiveConfig, UiLanguage::EnUs) => "Debug Active Configuration",
+            (Self::RunAllTests, UiLanguage::ZhCn) => "运行全部测试",
+            (Self::RunAllTests, UiLanguage::EnUs) => "Run All Tests",
+            (Self::RerunFailedTests, UiLanguage::ZhCn) => "仅重跑失败测试",
+            (Self::RerunFailedTests, UiLanguage::EnUs) => "Rerun Failed Tests",
             (Self::ToggleBreakpoint, UiLanguage::ZhCn) => "切换行断点",
             (Self::ToggleBreakpoint, UiLanguage::EnUs) => "Toggle Line Breakpoint",
             (Self::CheckMobileDevicesAndSdk, UiLanguage::ZhCn) => "移动端设备与 SDK 检测...",
             (Self::CheckMobileDevicesAndSdk, UiLanguage::EnUs) => "Mobile Devices & SDK...",
+            (Self::OpenPluginsSettings, UiLanguage::ZhCn) => "插件与扩展...",
+            (Self::OpenPluginsSettings, UiLanguage::EnUs) => "Plugins & Extensions...",
             (Self::GitCommitPopup, UiLanguage::ZhCn) => "提交...",
             (Self::GitCommitPopup, UiLanguage::EnUs) => "Commit...",
             (Self::GitPull, UiLanguage::ZhCn) => "更新项目...",
@@ -1475,6 +1800,8 @@ impl IdeAction {
             (Self::GitFetch, UiLanguage::EnUs) => "Fetch",
             (Self::GitMerge, UiLanguage::ZhCn) => "合并...",
             (Self::GitMerge, UiLanguage::EnUs) => "Merge...",
+            (Self::OpenThreeWayMerge, UiLanguage::ZhCn) => "解决合并冲突 (三方合并)...",
+            (Self::OpenThreeWayMerge, UiLanguage::EnUs) => "Resolve Conflicts (3-Way Merge)...",
             (Self::GitRebase, UiLanguage::ZhCn) => "变基...",
             (Self::GitRebase, UiLanguage::EnUs) => "Rebase...",
             (Self::GitBranches, UiLanguage::ZhCn) => "分支...",
@@ -1509,6 +1836,8 @@ impl IdeAction {
             (Self::ToggleCommitWindow, UiLanguage::EnUs) => "Commit",
             (Self::ToggleStructureWindow, UiLanguage::ZhCn) => "结构",
             (Self::ToggleStructureWindow, UiLanguage::EnUs) => "Structure",
+            (Self::ToggleBookmarksWindow, UiLanguage::ZhCn) => "书签",
+            (Self::ToggleBookmarksWindow, UiLanguage::EnUs) => "Bookmarks",
             (Self::ToggleAgentHubWindow, UiLanguage::ZhCn) => "AI 助手",
             (Self::ToggleAgentHubWindow, UiLanguage::EnUs) => "AI Assistant",
             (Self::ToggleTerminalWindow, UiLanguage::ZhCn) => "终端",
@@ -1517,6 +1846,16 @@ impl IdeAction {
             (Self::ToggleProblemsWindow, UiLanguage::EnUs) => "Problems",
             (Self::ToggleDebugWindow, UiLanguage::ZhCn) => "调试",
             (Self::ToggleDebugWindow, UiLanguage::EnUs) => "Debug",
+            (Self::ToggleTestsWindow, UiLanguage::ZhCn) => "测试",
+            (Self::ToggleTestsWindow, UiLanguage::EnUs) => "Tests",
+            (Self::ToggleTodoWindow, UiLanguage::ZhCn) => "TODO 待办",
+            (Self::ToggleTodoWindow, UiLanguage::EnUs) => "TODO",
+            (Self::ToggleHttpClientWindow, UiLanguage::ZhCn) => "HTTP 客户端",
+            (Self::ToggleHttpClientWindow, UiLanguage::EnUs) => "HTTP Client",
+            (Self::ToggleDatabaseWindow, UiLanguage::ZhCn) => "数据库",
+            (Self::ToggleDatabaseWindow, UiLanguage::EnUs) => "Database",
+            (Self::ToggleServicesWindow, UiLanguage::ZhCn) => "服务 / Docker / 远程",
+            (Self::ToggleServicesWindow, UiLanguage::EnUs) => "Services / Docker / Remote",
             (Self::ToggleMainMenuBar, UiLanguage::ZhCn) => "常驻显示主菜单栏",
             (Self::ToggleMainMenuBar, UiLanguage::EnUs) => "Always Show Main Menu",
             (Self::OpenSettingsModal, UiLanguage::ZhCn) => "设置...",

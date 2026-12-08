@@ -1,4 +1,5 @@
 use crate::ide_state::{DockPane, ProjectViewScope, RightPanelTab, SettingsPage};
+use crate::ide_tools::{BookmarkEntry, DbConnectionProfile};
 use ide_agent_hub::{AgentProviderKind, AgentWorkbenchMode, AiApiConfig, ReasoningEffort};
 use ide_core::{KeymapScheme, MobileSdkLocations, ThemeKind, ToolWindowId, UiLanguage};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -159,6 +160,18 @@ pub struct PersistedGlobalSettings {
     pub show_hidden_files_in_tree: bool,
     #[serde(default)]
     pub project_view_scope: ProjectViewScope,
+    #[serde(default = "default_true")]
+    pub auto_pair_brackets: bool,
+    #[serde(default)]
+    pub soft_wrap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub inlay_hints_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sticky_scroll_enabled: bool,
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+    #[serde(default)]
+    pub active_custom_theme_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -217,6 +230,12 @@ impl Default for PersistedGlobalSettings {
             always_select_opened_file: false,
             show_hidden_files_in_tree: true,
             project_view_scope: ProjectViewScope::Project,
+            auto_pair_brackets: true,
+            soft_wrap_enabled: false,
+            inlay_hints_enabled: true,
+            sticky_scroll_enabled: true,
+            disabled_plugins: Vec::new(),
+            active_custom_theme_id: None,
         }
     }
 }
@@ -251,4 +270,8 @@ pub struct PersistedWorkspaceState {
     pub active_run_config_name: Option<String>,
     pub custom_run_configs: Vec<ide_core::RunConfiguration>,
     pub git_commit_draft: String,
+    #[serde(default)]
+    pub bookmarks: Vec<BookmarkEntry>,
+    #[serde(default)]
+    pub custom_db_profiles: Vec<DbConnectionProfile>,
 }

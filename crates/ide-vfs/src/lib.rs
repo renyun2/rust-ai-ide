@@ -3169,13 +3169,18 @@ fn paths_equal_tree(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    #[cfg(windows)]
-    {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    let a_text = a.to_string_lossy().replace('\\', "/");
+    let b_text = b.to_string_lossy().replace('\\', "/");
+    if a_text.eq_ignore_ascii_case(&b_text) {
+        return true;
     }
-    #[cfg(not(windows))]
-    {
-        false
+    // macOS reports FSEvents under `/private/var` while `temp_dir()` is `/var`.
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca
+            .to_string_lossy()
+            .replace('\\', "/")
+            .eq_ignore_ascii_case(&cb.to_string_lossy().replace('\\', "/")),
+        _ => false,
     }
 }
 
@@ -4407,15 +4412,15 @@ class Service:
         )
         .unwrap();
 
-        // Give OS watcher a brief moment to register
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Give OS watcher a brief moment to register (FSEvents on CI can lag).
+        std::thread::sleep(std::time::Duration::from_millis(250));
         // Ignored directory write should not show up in modified
         fs::write(tmp.join("target/ignored.tmp"), "ignore").unwrap();
         // Real source file modification
         fs::write(&watched_file, "fn main() { println!(\"updated\"); }\n").unwrap();
 
         let mut detected = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < deadline {
             if let Some(ev) = watcher.poll_events() {
                 assert!(

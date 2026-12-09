@@ -1187,11 +1187,17 @@ impl TerminalGrid {
 }
 
 fn quote_ps_arg_if_needed(arg: &str) -> String {
-    if arg.is_empty()
-        || arg
-            .chars()
-            .any(|c| c.is_whitespace() || c == '\'' || c == '"')
-    {
+    let needs_quote = arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"' | ':' | '#' | '&' | ';' | '(' | ')' | '$' | '{' | '}'
+                        | '|' | '<' | '>' | '`' | ',' | '%' | '!' | '?' | '*' | '[' | ']'
+                        | '^' | '@'
+                )
+        });
+    if needs_quote {
         format!("'{}'", arg.replace('\'', "''"))
     } else {
         arg.to_string()
@@ -1785,6 +1791,17 @@ pub fn strip_ansi_codes(input: &str) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_quote_ps_arg_quotes_npm_script_colons_and_junit_hash() {
+        assert_eq!(quote_ps_arg_if_needed("dev"), "dev");
+        assert_eq!(quote_ps_arg_if_needed("dev:web"), "'dev:web'");
+        assert_eq!(
+            quote_ps_arg_if_needed("-Dtest=com.acme.AppTest#shouldPass"),
+            "'-Dtest=com.acme.AppTest#shouldPass'"
+        );
+        assert_eq!(quote_ps_arg_if_needed("it's"), "'it''s'");
+    }
 
     #[test]
     fn test_strip_and_color_ansi_codes() {

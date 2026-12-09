@@ -698,14 +698,7 @@ fn detect_node_configs(
         }
 
         for script_name in ordered_keys {
-            let args = match pm {
-                "npm" if script_name == "start" || script_name == "test" => {
-                    vec![script_name.clone()]
-                }
-                "pnpm" | "bun" if script_name == "test" => vec!["test".to_string()],
-                "yarn" => vec![script_name.clone()],
-                _ => vec!["run".to_string(), script_name.clone()],
-            };
+            let args = node_script_args(pm, script_name);
             configs.push(RunConfiguration {
                 name: suffix_name(format!("{pm}: {script_name}"), sub_label),
                 language,
@@ -728,6 +721,49 @@ fn detect_node_configs(
                 target_file: Some(dir.join(main_entry)),
             });
         }
+    }
+}
+
+/// Package manager for a `package.json`, matching lockfiles and the `packageManager` field.
+pub fn node_package_manager(dir: &Path, workspace_root: &Path, package_json_text: &str) -> &'static str {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(package_json_text) {
+        return detect_node_pm(dir, workspace_root, &json);
+    }
+    if let Some(pm) = package_manager_field_hint(package_json_text) {
+        return pm;
+    }
+    detect_node_pm(dir, workspace_root, &serde_json::Value::Null)
+}
+
+/// Arguments used to invoke one npm/pnpm/yarn/bun script (`npm test`, `pnpm run dev`, …).
+pub fn node_script_args(pm: &str, script_name: &str) -> Vec<String> {
+    match pm {
+        "npm" if script_name == "start" || script_name == "test" => vec![script_name.to_string()],
+        "pnpm" | "bun" if script_name == "test" => vec!["test".to_string()],
+        "yarn" => vec![script_name.to_string()],
+        _ => vec!["run".to_string(), script_name.to_string()],
+    }
+}
+
+fn package_manager_field_hint(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let key = "\"packagemanager\"";
+    let idx = lower.find(key)?;
+    let rest = &lower[idx + key.len()..];
+    let val_rel = rest.find('"')? + 1;
+    let rest = &rest[val_rel..];
+    let val_end = rest.find('"')?;
+    let val = &rest[..val_end];
+    if val.starts_with("pnpm") {
+        Some("pnpm")
+    } else if val.starts_with("yarn") {
+        Some("yarn")
+    } else if val.starts_with("bun") {
+        Some("bun")
+    } else if val.starts_with("npm") {
+        Some("npm")
+    } else {
+        None
     }
 }
 

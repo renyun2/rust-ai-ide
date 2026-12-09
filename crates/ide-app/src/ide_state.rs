@@ -31,7 +31,7 @@ use ide_core::{
     detect_mobile_project, probe_mobile_environment, IdeAction, IdeaTheme, KeymapScheme,
     MainMenuCategory, MenuEntry, MobileDeviceState, MobileEnvironmentReport, MobileProjectKind,
     MobileSdkLocations, PluginRegistry, RunConfigSource, RunConfiguration, ThemeKind, ToolWindowId,
-    UiLanguage,
+    UiLanguage, node_package_manager, node_script_args,
 };
 use ide_dap::{DapDebugEngine, DapLaunchTarget, DebugSessionState};
 use ide_git::{
@@ -50,12 +50,14 @@ use ide_search::{
 };
 use ide_syntax::{
     advance_highlight_state, analyze_symbol_usage_context, analyze_symbol_usage_context_with_state,
-    detect_runnable_gutter_entries, extract_es_imports, extract_file_definitions_with_path,
+    detect_manifest_script_gutter_entries, detect_runnable_gutter_entries, extract_es_imports,
+    extract_file_definitions_with_path,
     extract_import_hints, extract_structure_symbols, find_enclosing_local_definition,
     find_symbol_definition, find_symbol_references_in_source, highlight_code_snippet_for_lang,
     highlight_line_in_source, highlight_line_with_state, highlight_lines_in_source,
     import_specifier_at_line_col, navigable_symbol_at_line_col, score_definition_for_context,
-    supports_runnable_gutter_entries, HighlightSpan, HighlightState, RunnableGutterEntry,
+    manifest_supports_script_gutter, supports_runnable_gutter_entries, HighlightSpan,
+    HighlightState, RunnableGutterEntry,
     StructureSymbol, SymbolAccessKind, SymbolDefinition, SymbolUsageContext, TokenKind,
 };
 use ide_terminal::TerminalSession;
@@ -3999,7 +4001,11 @@ impl IdeApplicationState {
             None => true,
         };
         if needs_rebuild {
-            if !supports_runnable_gutter_entries(lang) || self.active_buffer().is_large_file() {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let script_manifest = manifest_supports_script_gutter(file_name);
+            if (!supports_runnable_gutter_entries(lang) && !script_manifest)
+                || self.active_buffer().is_large_file()
+            {
                 self.cached_runnables = Some((path.clone(), rev, Vec::new()));
                 return;
             }
@@ -4014,7 +4020,26 @@ impl IdeApplicationState {
                 return;
             }
             let text = self.active_buffer().text();
-            let entries = detect_runnable_gutter_entries(&text, lang);
+            let mut entries = if supports_runnable_gutter_entries(lang) {
+                detect_runnable_gutter_entries(&text, lang)
+            } else {
+                Vec::new()
+            };
+            if script_manifest {
+                let mut scripts = detect_manifest_script_gutter_entries(&text, file_name);
+                if file_name.eq_ignore_ascii_case("package.json") {
+                    let dir = path.parent().unwrap_or(self.workspace_root.as_path());
+                    let pm = node_package_manager(dir, &self.workspace_root, &text);
+                    for entry in &mut scripts {
+                        let script_name = entry.args.last().cloned().unwrap_or_default();
+                        entry.command = pm.to_string();
+                        entry.args = node_script_args(pm, &script_name);
+                        entry.label = format!("{pm}: {script_name}");
+                    }
+                }
+                entries.retain(|e| !scripts.iter().any(|s| s.line == e.line));
+                entries.extend(scripts);
+            }
             self.cached_runnables = Some((path.clone(), rev, entries));
         }
     }
@@ -7975,6 +8000,25 @@ impl IdeApplicationState {
                     base.args.push(fn_name);
                 }
                 base
+            }
+            Some(entry)
+                if manifest_supports_script_gutter(
+                    buf.path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                ) =>
+            {
+                RunConfiguration {
+                    name: entry.label.clone(),
+                    language: buf.language,
+                    command: entry.command.clone(),
+                    args: entry.args.clone(),
+                    cwd: buf
+                        .path
+                        .parent()
+                        .unwrap_or(self.workspace_root.as_path())
+                        .to_path_buf(),
+                    source: RunConfigSource::Custom,
+                    target_file: Some(buf.path.clone()),
+                }
             }
             Some(entry) if entry.command == "mvn" && entry.args.first().map(|s| s.as_str()) == Some("test") => {
                 let mut base = RunConfiguration::for_file(&buf.path, &self.workspace_root)
@@ -20845,6 +20889,7 @@ impl IdeApplicationState {
             }
             _ => None,
         };
+        let mut script_run_tip: Option<(usize, String)> = None;
         let file_blame_lines = if self.git_blame_visible {
             self.git_engine.file_blames.get(&buf_path).cloned()
         } else {
@@ -20959,6 +21004,19 @@ impl IdeApplicationState {
             if is_runnable {
                 let play_x = rect.x + 8 + lineno_col_w + 8;
                 let play_rect = Rect::new(play_x, row_y + 4, 14, 14);
+                let hovered = play_rect.contains(hx, hy);
+                if hovered {
+                    canvas.fill_rounded_rect(
+                        Rect::new(play_rect.x - 2, play_rect.y - 1, play_rect.w + 4, play_rect.h + 2),
+                        3,
+                        t.popup_hover_bg,
+                    );
+                    if let Some(label) = self.cached_runnables.as_ref().and_then(|(_, _, entries)| {
+                        entries.iter().find(|r| r.line == line_idx).map(|r| r.label.clone())
+                    }) {
+                        script_run_tip = Some((line_idx, label));
+                    }
+                }
                 canvas.fill_play_triangle(play_x + 2, row_y + 6, 10, t.run_green);
                 self.hit_regions
                     .push((play_rect, HitAction::RunGutterEntry(line_idx)));
@@ -21251,6 +21309,34 @@ impl IdeApplicationState {
                         }
                     }
                 }
+            }
+        }
+
+        if let Some((tip_line, tip_text)) = script_run_tip.as_ref() {
+            if !tip_text.is_empty() && code_body_rect.w >= 80 {
+                let row_offset = tip_line.saturating_sub(self.scroll_line) as i32;
+                let anchor_y = code_top_y + row_offset * line_h;
+                let max_tip_w = (code_body_rect.w - 24).clamp(80, 420);
+                let (tw, _) = canvas.measure_text(tip_text, FontStyle::UiSmall);
+                let tip_w = (tw + 16).clamp(72, max_tip_w);
+                let tip_h = 22;
+                let tx = code_body_rect.x + 8;
+                let ty = if anchor_y >= code_top_y + tip_h + 2 {
+                    anchor_y - tip_h - 2
+                } else {
+                    anchor_y + line_h + 2
+                };
+                let tip_rect = Rect::new(tx, ty, tip_w, tip_h);
+                canvas.fill_rounded_rect_alpha(tip_rect, 5, t.popup_bg, 242);
+                canvas.stroke_rounded_rect(tip_rect, 5, t.run_green, t.popup_bg);
+                canvas.draw_text_ellipsis(
+                    tx + 8,
+                    ty + 3,
+                    tip_text,
+                    t.text_primary,
+                    tip_w - 14,
+                    FontStyle::UiSmall,
+                );
             }
         }
 
@@ -33330,6 +33416,107 @@ mod tests {
                 line: 2
             }
         );
+    }
+
+    #[test]
+    fn package_json_and_makefile_gutter_runs_the_clicked_script() {
+        let unique = format!(
+            "rust-ai-ide-script-gutter-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let pkg_path = root.join("package.json");
+        std::fs::write(
+            &pkg_path,
+            r#"{
+  "name": "demo",
+  "packageManager": "pnpm@9.15.0",
+  "dependencies": { "vite": "^5.0.0" },
+  "scripts": {
+    "dev": "vite",
+    "dev:web": "vite --port 5173",
+    "build": "vite build",
+    "test": "vitest"
+  }
+}
+"#,
+        )
+        .unwrap();
+        let make_path = root.join("Makefile");
+        std::fs::write(
+            &make_path,
+            "CC := gcc\n.PHONY: all\n\nall:\n\techo all\n\nbuild:\n\techo build\n",
+        )
+        .unwrap();
+
+        let mut state = IdeApplicationState::new(root.clone());
+        state.open_file(pkg_path);
+        let mut canvas = SurfaceCanvas::new(1440, 900);
+        state.render(&mut canvas);
+        let runnables = state
+            .cached_runnables
+            .as_ref()
+            .map(|(_, _, entries)| entries.clone())
+            .unwrap_or_default();
+        let labels: Vec<_> = runnables.iter().map(|e| e.label.as_str()).collect();
+        assert!(labels.contains(&"pnpm: dev"), "{labels:?}");
+        assert!(labels.contains(&"pnpm: dev:web"), "{labels:?}");
+        assert!(labels.contains(&"pnpm: build"), "{labels:?}");
+        assert!(labels.contains(&"pnpm: test"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("vite") && !l.contains("dev") && !l.contains("build") && !l.contains("test")));
+        let gutter_hits = state
+            .hit_regions
+            .iter()
+            .filter(|(_, a)| matches!(a, HitAction::RunGutterEntry(_)))
+            .count();
+        assert!(gutter_hits >= 4, "expected a play button per script, got {gutter_hits}");
+
+        let build = runnables.iter().find(|e| e.label == "pnpm: build").unwrap();
+        state.run_gutter_entry_in_terminal(build.line);
+        let active = &state.run_configs[state.active_run_config];
+        assert_eq!(active.command, "pnpm");
+        assert_eq!(active.args, vec!["run".to_string(), "build".to_string()]);
+        assert!(workspace_paths_equal(&active.cwd, &state.workspace_root));
+        assert_eq!(state.bottom_tool, Some(ToolWindowId::Terminal));
+
+        let web = runnables.iter().find(|e| e.label == "pnpm: dev:web").unwrap();
+        state.run_gutter_entry_in_terminal(web.line);
+        let active = &state.run_configs[state.active_run_config];
+        assert_eq!(active.args, vec!["run".to_string(), "dev:web".to_string()]);
+        assert_ne!(
+            state.run_configs[state.active_run_config].args,
+            vec!["run".to_string(), "dev".to_string()]
+        );
+
+        let test_entry = runnables.iter().find(|e| e.label == "pnpm: test").unwrap();
+        state.run_gutter_entry_in_terminal(test_entry.line);
+        let active = &state.run_configs[state.active_run_config];
+        assert_eq!(active.command, "pnpm");
+        assert_eq!(active.args, vec!["test".to_string()]);
+
+        state.open_file(make_path);
+        state.render(&mut canvas);
+        let make_entries = state
+            .cached_runnables
+            .as_ref()
+            .map(|(_, _, entries)| entries.clone())
+            .unwrap_or_default();
+        let make_labels: Vec<_> = make_entries.iter().map(|e| e.label.as_str()).collect();
+        assert!(make_labels.contains(&"make: build"), "{make_labels:?}");
+        assert!(make_labels.contains(&"make: all"), "{make_labels:?}");
+        assert!(!make_labels.iter().any(|l| l.contains("PHONY") || l.contains("CC")));
+        let make_build = make_entries.iter().find(|e| e.label == "make: build").unwrap();
+        state.run_gutter_entry_in_terminal(make_build.line);
+        let active = &state.run_configs[state.active_run_config];
+        assert_eq!(active.command, "make");
+        assert_eq!(active.args, vec!["build".to_string()]);
+        assert!(workspace_paths_equal(&active.cwd, &state.workspace_root));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

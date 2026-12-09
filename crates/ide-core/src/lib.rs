@@ -6,7 +6,10 @@ mod plugins;
 mod run_config;
 pub use mobile::*;
 pub use plugins::*;
-pub use run_config::{parse_shell_command_parts, RunConfigSource, RunConfiguration};
+pub use run_config::{
+    node_package_manager, node_script_args, parse_shell_command_parts, RunConfigSource,
+    RunConfiguration,
+};
 
 /// 支持三大官方主题切换（可通过 `Ctrl+Alt+S` 设置或 `Ctrl+\`` 快速切换）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

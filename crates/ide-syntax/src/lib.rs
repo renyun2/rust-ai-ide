@@ -4168,6 +4168,376 @@ pub fn detect_runnable_gutter_entries(source: &str, lang: LanguageId) -> Vec<Run
     entries
 }
 
+const MAX_SCRIPT_GUTTER_ENTRIES: usize = 80;
+
+/// 文件名是否包含可在行号旁直接运行的脚本 / 任务段（package.json、Makefile 等）。
+pub fn manifest_supports_script_gutter(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "package.json"
+            | "composer.json"
+            | "deno.json"
+            | "deno.jsonc"
+            | "makefile"
+            | "gnumakefile"
+            | "justfile"
+            | "taskfile.yml"
+            | "taskfile.yaml"
+    ) || lower.ends_with(".just")
+        || lower.ends_with(".mk")
+}
+
+/// 为 package.json `scripts`、composer/deno 任务、Makefile / Justfile / Taskfile 目标生成行号旁 ▶ 按钮。
+///
+/// Node 脚本先记为 `npm run <name>`，由调用方按 lockfile / `packageManager` 改写成 pnpm、yarn 或 bun。
+pub fn detect_manifest_script_gutter_entries(
+    source: &str,
+    file_name: &str,
+) -> Vec<RunnableGutterEntry> {
+    let lower = file_name.to_ascii_lowercase();
+    if lower == "package.json" {
+        return json_script_entries(source, "scripts", "npm", &["run"]);
+    }
+    if lower == "composer.json" {
+        return json_script_entries(source, "scripts", "composer", &["run-script"]);
+    }
+    if lower == "deno.json" || lower == "deno.jsonc" {
+        return json_script_entries(source, "tasks", "deno", &["task"]);
+    }
+    if lower == "makefile" || lower == "gnumakefile" || lower.ends_with(".mk") {
+        return recipe_target_entries(source, "make");
+    }
+    if lower == "justfile" || lower.ends_with(".just") {
+        return recipe_target_entries(source, "just");
+    }
+    if lower == "taskfile.yml" || lower == "taskfile.yaml" {
+        return taskfile_entries(source);
+    }
+    Vec::new()
+}
+
+fn json_script_entries(
+    source: &str,
+    section: &str,
+    command: &str,
+    prefix_args: &[&str],
+) -> Vec<RunnableGutterEntry> {
+    json_root_object_keys(source, section)
+        .into_iter()
+        .take(MAX_SCRIPT_GUTTER_ENTRIES)
+        .map(|(line, name)| {
+            let mut args: Vec<String> = prefix_args.iter().map(|s| (*s).to_string()).collect();
+            args.push(name.clone());
+            RunnableGutterEntry {
+                line,
+                label: format!("{command}: {name}"),
+                command: command.to_string(),
+                args,
+            }
+        })
+        .collect()
+}
+
+fn recipe_target_entries(source: &str, command: &str) -> Vec<RunnableGutterEntry> {
+    let mut out = Vec::new();
+    for (idx, raw) in source.lines().enumerate() {
+        if out.len() >= MAX_SCRIPT_GUTTER_ENTRIES {
+            break;
+        }
+        if raw.starts_with([' ', '\t']) {
+            continue;
+        }
+        let line = strip_hash_comment(raw).trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        if line.as_bytes().get(colon + 1) == Some(&b'=') {
+            continue;
+        }
+        let left = line[..colon].trim();
+        let Some(name) = left.split_whitespace().next() else {
+            continue;
+        };
+        if !is_recipe_name(name) {
+            continue;
+        }
+        out.push(RunnableGutterEntry {
+            line: idx,
+            label: format!("{command}: {name}"),
+            command: command.to_string(),
+            args: vec![name.to_string()],
+        });
+    }
+    out
+}
+
+fn taskfile_entries(source: &str) -> Vec<RunnableGutterEntry> {
+    let mut tasks_indent: Option<usize> = None;
+    let mut child_indent: Option<usize> = None;
+    let mut out = Vec::new();
+    for (idx, raw) in source.lines().enumerate() {
+        if out.len() >= MAX_SCRIPT_GUTTER_ENTRIES {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        if tasks_indent.is_none() {
+            if yaml_map_key(trimmed).as_deref() == Some("tasks") {
+                tasks_indent = Some(indent);
+            }
+            continue;
+        }
+        if indent <= tasks_indent.unwrap_or(0) {
+            break;
+        }
+        if child_indent.is_none() {
+            child_indent = Some(indent);
+        }
+        if indent == child_indent.unwrap_or(usize::MAX) {
+            if let Some(name) = yaml_map_key(trimmed) {
+                if is_script_key(&name) {
+                    out.push(RunnableGutterEntry {
+                        line: idx,
+                        label: format!("task: {name}"),
+                        command: "task".to_string(),
+                        args: vec![name],
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn yaml_map_key(trimmed: &str) -> Option<String> {
+    let t = trimmed.trim();
+    if t.starts_with('-') {
+        return None;
+    }
+    if let Some(quote) = t.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let rest = &t[quote.len_utf8()..];
+        let end = rest.find(quote)?;
+        let key = &rest[..end];
+        let after = rest[end + quote.len_utf8()..].trim_start();
+        if after.starts_with(':') && !key.is_empty() {
+            return Some(key.to_string());
+        }
+        return None;
+    }
+    let (key, _) = t.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(' ') {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+/// 只收集根对象里某个段（`scripts` / `tasks`）的直接键，忽略 dependencies 等其它键。
+fn json_root_object_keys(source: &str, section: &str) -> Vec<(usize, String)> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut line = 0usize;
+    let mut stack: Vec<u8> = Vec::new();
+    let mut section_depth: Option<usize> = None;
+    let mut waiting_for_section_object = false;
+    let mut out = Vec::new();
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if c == b'"' {
+            let (text, text_line, next_i, next_line) = scan_json_string(source, i + 1, line);
+            i = next_i;
+            line = next_line;
+            if waiting_for_section_object {
+                waiting_for_section_object = false;
+            }
+            if next_non_ws_is_colon(bytes, i) {
+                let at_root_obj = stack.len() == 1 && stack.last() == Some(&b'{');
+                if section_depth.is_none() && at_root_obj && text == section {
+                    waiting_for_section_object = true;
+                } else if let Some(depth) = section_depth {
+                    if stack.len() == depth && stack.last() == Some(&b'{') && is_script_key(&text) {
+                        out.push((text_line, text));
+                        if out.len() >= MAX_SCRIPT_GUTTER_ENTRIES {
+                            return out;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if waiting_for_section_object {
+            if matches!(c, b' ' | b'\t' | b'\r' | b':') {
+                i += 1;
+                continue;
+            }
+            if c == b'{' {
+                stack.push(b'{');
+                section_depth = Some(stack.len());
+                waiting_for_section_object = false;
+                i += 1;
+                continue;
+            }
+            waiting_for_section_object = false;
+        }
+        match c {
+            b'{' => stack.push(b'{'),
+            b'[' => stack.push(b'['),
+            b'}' => {
+                if section_depth == Some(stack.len()) {
+                    return out;
+                }
+                stack.pop();
+            }
+            b']' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn scan_json_string(source: &str, mut i: usize, mut line: usize) -> (String, usize, usize, usize) {
+    let bytes = source.as_bytes();
+    let start_line = line;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                b'r' => out.push('\r'),
+                other => {
+                    out.push('\\');
+                    out.push(other as char);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            return (out, start_line, i + 1, line);
+        }
+        if c == b'\n' {
+            line += 1;
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if c < 0x80 {
+            out.push(c as char);
+            i += 1;
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, start_line, i, line)
+}
+
+fn next_non_ws_is_colon(bytes: &[u8], mut i: usize) -> bool {
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b':' => return true,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_script_key(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 120
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '{' | '}' | '[' | ']' | ','))
+}
+
+fn is_recipe_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if name.contains('%') || name.contains('$') || name.contains('=') || name.contains(':') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '/'))
+}
+
+fn strip_hash_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'#' {
+            return &line[..i];
+        }
+        if bytes[i] >= 0x80 {
+            let ch = line[i..].chars().next().unwrap_or('\u{FFFD}');
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+    }
+    line
+}
+
 fn extract_ts_js_structure_symbol(line: &str, line_idx: usize) -> Option<StructureSymbol> {
     if let Some(rest) = line
         .strip_prefix("export function ")
@@ -5152,5 +5522,116 @@ const count = ref<number>(0)
         assert!(defs.iter().any(|d| d.name == "count"));
         assert!(defs.iter().any(|d| d.name == "update"));
         assert!(!defs.iter().any(|d| d.name == "innerTemp"));
+    }
+
+    #[test]
+    fn test_manifest_script_gutter_entries_for_package_make_and_tasks() {
+        let pkg = r#"{
+  "name": "demo",
+  "dependencies": {
+    "vite": "^5.0.0"
+  },
+  "eslintConfig": { "rules": { "semi": "error" } },
+  "scripts": {
+    "dev": "vite",
+    "dev:web": "vite --port 5173",
+    "test": "vitest"
+  }
+}"#;
+        let scripts = detect_manifest_script_gutter_entries(pkg, "package.json");
+        assert_eq!(
+            scripts
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["npm: dev", "npm: dev:web", "npm: test"]
+        );
+        assert_eq!(scripts[1].args, vec!["run".to_string(), "dev:web".to_string()]);
+        assert!(scripts.iter().all(|e| e.command == "npm"));
+        assert!(!scripts.iter().any(|e| e.label.contains("vite") && !e.label.contains("dev")));
+        assert!(!scripts.iter().any(|e| e.args.iter().any(|a| a == "semi")));
+
+        let one_line = r#"{"scripts":{"dev":"vite","build":"tsc"}}"#;
+        let flat = detect_manifest_script_gutter_entries(one_line, "package.json");
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].line, flat[1].line);
+
+        let composer = "{\n  \"scripts\": {\n    \"test\": \"phpunit\",\n    \"post-install-cmd\": \"echo ok\"\n  }\n}\n";
+        let composer_entries = detect_manifest_script_gutter_entries(composer, "composer.json");
+        assert_eq!(composer_entries[0].command, "composer");
+        assert_eq!(
+            composer_entries[0].args,
+            vec!["run-script".to_string(), "test".to_string()]
+        );
+        assert!(composer_entries.iter().any(|e| e.label == "composer: post-install-cmd"));
+
+        let deno = "{\n  // tasks\n  \"tasks\": {\n    \"dev\": \"deno run --watch main.ts\"\n  }\n}\n";
+        let deno_entries = detect_manifest_script_gutter_entries(deno, "deno.jsonc");
+        assert_eq!(deno_entries.len(), 1);
+        assert_eq!(
+            deno_entries[0].args,
+            vec!["task".to_string(), "dev".to_string()]
+        );
+
+        let makefile = "\
+CC := gcc
+.PHONY: all test
+
+all: test
+\techo all
+
+test:
+\techo test
+
+src/main.o: src/main.c
+\tgcc -c $<
+";
+        let make_entries = detect_manifest_script_gutter_entries(makefile, "Makefile");
+        let make_names: Vec<_> = make_entries.iter().map(|e| e.label.as_str()).collect();
+        assert!(make_names.contains(&"make: all"));
+        assert!(make_names.contains(&"make: test"));
+        assert!(make_names.contains(&"make: src/main.o"));
+        assert!(!make_names.iter().any(|n| n.contains("PHONY") || n.contains("CC")));
+
+        let justfile = "\
+set shell := [\"bash\", \"-cu\"]
+alias t := test
+
+build:
+    echo build
+
+test arg:
+    echo {{arg}}
+";
+        let just_entries = detect_manifest_script_gutter_entries(justfile, "Justfile");
+        assert_eq!(
+            just_entries
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["just: build", "just: test"]
+        );
+
+        let taskfile = "\
+version: \"3\"
+tasks:
+  build:
+    cmds:
+      - echo build
+  \"dev:web\":
+    cmds:
+      - echo web
+silent: false
+";
+        let task_entries = detect_manifest_script_gutter_entries(taskfile, "Taskfile.yml");
+        assert_eq!(
+            task_entries
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["task: build", "task: dev:web"]
+        );
+        assert!(!manifest_supports_script_gutter("readme.md"));
+        assert!(manifest_supports_script_gutter("frontend.mk"));
     }
 }

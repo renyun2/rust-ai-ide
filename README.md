@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.6.0"><img alt="Version 0.6.0" src="https://img.shields.io/badge/version-0.6.0-blue" /></a>
+    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.7.0"><img alt="Version 0.7.0" src="https://img.shields.io/badge/version-0.7.0-blue" /></a>
     <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
     <img alt="Platforms Windows | Linux | macOS" src="https://img.shields.io/badge/platform-Windows_%7C_Linux_%7C_macOS-0078D4" />
     <img alt="License MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-green" />
@@ -25,7 +25,7 @@
 
 ## Contents
 
-- [What's New in v0.6.0](#whats-new-in-v060)
+- [What's New in v0.7.0](#whats-new-in-v070)
 - [Why RI? (Highlights)](#why-ri-highlights)
 - [Comparison with Other IDEs](#comparison-with-other-ides)
 - [Memory & Performance](#memory--performance)
@@ -44,18 +44,12 @@
 
 ---
 
-## What's New in v0.6.0
+## What's New in v0.7.0
 
-- **Rich Markdown Preview & Split Editor (`markdown.rs`):**
-  - Added Source / Split / Preview view modes (`MarkdownViewMode`) with GFM tables, GitHub callouts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), syntax-highlighted code blocks, and clickable URLs & workspace file references.
-- **External Open IPC, CLI Shims & URL Protocol (`external_open.rs`):**
-  - Added single-instance IPC forwarding, `file:line:col` / `--goto` / `+line` CLI argument parsing, custom IDE URL schemes (`idea://`, `vscode://`, `ri://`), and `LAUNCH_EDITOR` / `PATH` CLI shims for one-click jump-to-source from external tools.
-- **Vue / SFC / JSX Multi-Line Highlighting & Hyphenated Word Indexing:**
-  - Extended `HighlightState` for multi-line markup tags, directives (`v-model`, `:prop`, `@event`), mustache expressions (`{{ }}`), `<script>`/`<style>`/`<template>` sections, and SFC comment toggling across Vue, Svelte, Astro, HTML, and JSX/TSX.
-  - Preserved hyphenated identifiers (e.g., `antigravity-cli`) as single tokens during word selection and workspace indexing.
-- **Cross-Window Drag & Drop, Eclipse Keymap & Git / Project Tree Enhancements:**
-  - Added cross-window file/folder drag-and-drop (copy mode into the Project Tree, or path/file-reference drop into AI Agent, Editor, Search, and Terminal inputs) alongside OS file drops.
-  - Added **Eclipse** keymap preset (`KeymapScheme::Eclipse`), Project Tree **Refresh** and **Locate Opened File** (`reveal_path`) actions, hover-open top-left File menu, non-Git workspace **Initialize Repository** workflow (with optional `.gitignore`), and history-aware **AI Commit Message** generation.
+- **Semantic navigation and frontend indexing:** `Ctrl+Click` / `Ctrl+B` jump to a symbol's definition and usages through a resident LSP session (`rust-analyzer`, `vtsls`, `pyright`, `gopls`, `clangd`, `jdtls`) instead of opening Find in Files. Vue, Svelte, Astro, React, and Angular resolve across files, and the usages popup highlights the matching source.
+- **Editor intelligence and gutter run buttons:** Completion, parameter info, quick fixes, inlay hints, split editors, multiple carets, folding, bookmarks, TODO, local history, and Replace in Files. `package.json` scripts, Composer and Deno tasks, and Makefile / Justfile / Taskfile targets show a gutter run button that executes that command in the file's directory.
+- **Database explorer:** Discovers SQLite files, `.env`, Docker Compose, Prisma, and Spring datasources, then browses tables, edits rows, and runs a SQL console. Redis uses a built-in RESP client.
+- **Debugger, tests, Git, agents, and Islands UI:** DAP transport for `codelldb`, `js-debug`, `debugpy`, and Java; a test runner; three-way merge; plugins; and the 2025.3 Islands Dark / Light canvas, menus, project view, and settings. Agent history is searchable, with plan-first dispatch and cross-agent handoff.
 
 ---
 
@@ -130,10 +124,10 @@ RI distributes self-contained portable packages for all three desktop operating 
 
 | Platform | Release Asset | Contents | Notes |
 | --- | --- | --- | --- |
-| **Windows x86_64** | `RI-v0.6.0-windows-x86_64.zip` | Portable `ide-app.exe` (embedded multi-res ICO, no installer wizard) | Single native executable |
-| **Linux x86_64** | `RI-v0.6.0-linux-x86_64.tar.gz` | `ide-app`, `rust-ai-ide.png`, `rust-ai-ide.desktop` | Stripped native binary + desktop entry |
-| **macOS Apple Silicon (`arm64`)** | `RI-v0.6.0-macos-arm64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `aarch64` bundle |
-| **macOS Intel (`x86_64`)** | `RI-v0.6.0-macos-x86_64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `x86_64` bundle |
+| **Windows x86_64** | `RI-v0.7.0-windows-x86_64.zip` | Portable `ide-app.exe` (embedded multi-res ICO, no installer wizard) | Single native executable |
+| **Linux x86_64** | `RI-v0.7.0-linux-x86_64.tar.gz` | `ide-app`, `rust-ai-ide.png`, `rust-ai-ide.desktop` | Stripped native binary + desktop entry |
+| **macOS Apple Silicon (`arm64`)** | `RI-v0.7.0-macos-arm64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `aarch64` bundle |
+| **macOS Intel (`x86_64`)** | `RI-v0.7.0-macos-x86_64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `x86_64` bundle |
 
 Each archive is accompanied by a `.sha256` checksum file. Extract and run — no installer admin prompt, registry bloat, or background updater service.
 
@@ -143,9 +137,9 @@ Each archive is accompanied by a `.sha256` checksum file. Extract and run — no
 
 ### Run from a Release Archive
 
-- **Windows**: Extract `RI-v0.6.0-windows-x86_64.zip` and double-click `ide-app.exe` (or run `.\ide-app.exe --workspace D:\path\to\project`).
-- **Linux**: Extract `RI-v0.6.0-linux-x86_64.tar.gz` and run `./ide-app --workspace /path/to/project` (ensure GTK3 and a sans/mono system font are installed).
-- **macOS**: Extract `RI-v0.6.0-macos-arm64.zip` (or `x86_64`) and move `Rust AI IDE.app` to `/Applications`. If macOS Gatekeeper reports **"Rust AI IDE" is damaged and can't be opened** (due to the browser download quarantine attribute on unsigned/non-notarized open-source builds), clear the quarantine attribute in Terminal before launching:
+- **Windows**: Extract `RI-v0.7.0-windows-x86_64.zip` and double-click `ide-app.exe` (or run `.\ide-app.exe --workspace D:\path\to\project`).
+- **Linux**: Extract `RI-v0.7.0-linux-x86_64.tar.gz` and run `./ide-app --workspace /path/to/project` (ensure GTK3 and a sans/mono system font are installed).
+- **macOS**: Extract `RI-v0.7.0-macos-arm64.zip` (or `x86_64`) and move `Rust AI IDE.app` to `/Applications`. If macOS Gatekeeper reports **"Rust AI IDE" is damaged and can't be opened** (due to the browser download quarantine attribute on unsigned/non-notarized open-source builds), clear the quarantine attribute in Terminal before launching:
   ```bash
   xattr -cr "/Applications/Rust AI IDE.app"
   codesign --force --deep --sign - "/Applications/Rust AI IDE.app"
@@ -340,7 +334,7 @@ rust-ai-ide/
 
 ## Status
 
-Version **0.6.0**. Runs natively on Windows, Linux, and macOS. Visual layout, themes, and keymap follow IntelliJ IDEA New UI; the implementation is independent.
+Version **0.7.0**. Runs natively on Windows, Linux, and macOS. Visual layout, themes, and keymap follow IntelliJ IDEA New UI; the implementation is independent.
 
 ---
 

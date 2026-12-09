@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.6.0"><img alt="Version 0.6.0" src="https://img.shields.io/badge/version-0.6.0-blue" /></a>
+    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.7.0"><img alt="Version 0.7.0" src="https://img.shields.io/badge/version-0.7.0-blue" /></a>
     <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
     <img alt="Platforms Windows | Linux | macOS" src="https://img.shields.io/badge/platform-Windows_%7C_Linux_%7C_macOS-0078D4" />
     <img alt="License MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-green" />
@@ -25,7 +25,7 @@
 
 ## 目录
 
-- [v0.6.0 新特性](#v060-新特性)
+- [v0.7.0 新特性](#v070-新特性)
 - [为什么选择 RI？（核心亮点）](#为什么选择-ri核心亮点)
 - [主流 IDE 横向对比](#主流-ide-横向对比)
 - [内存占用与性能实测](#内存占用与性能实测)
@@ -44,18 +44,12 @@
 
 ---
 
-## v0.6.0 新特性
+## v0.7.0 新特性
 
-- **Markdown 富文本预览与分栏视图（`markdown.rs`）：**
-  - 新增源码 / 分栏 / 预览三种视图模式（`MarkdownViewMode`），支持 GFM 表格、GitHub 提示块（`[!NOTE]`、`[!TIP]`、`[!IMPORTANT]`、`[!WARNING]`、`[!CAUTION]`）、代码块语法高亮及可点击外链与工作区文件引用。
-- **外部跳转 IPC、CLI Shim 与自定义 URL 协议（`external_open.rs`）：**
-  - 新增单实例 IPC 转发、`file:line:col` / `--goto` / `+line` 命令行解析、IDE URL 协议（`idea://`、`vscode://`、`ri://`）以及 `LAUNCH_EDITOR` / `PATH` CLI 集成，支持从外部工具一键定位到源码行列。
-- **Vue / SFC / JSX 跨行高亮与连字符标识符整体索引：**
-  - 扩展 `HighlightState` 状态机，支持 Vue / Svelte / Astro / HTML / JSX / TSX 跨行标签、指令属性（`v-model`、`:prop`、`@event`）、`{{ }}` 插值与 `<script>` / `<style>` / `<template>` 区块高亮及按区块注释切换。
-  - 选词与工作区索引将连字符标识符（如 `antigravity-cli`）识别为完整词元。
-- **跨窗口拖拽、Eclipse 键位与 Git / 文件树增强：**
-  - 支持多窗口之间跨窗口拖拽文件/文件夹（拖入项目树为复制模式，拖入 AI 助手、编辑器、搜索框或终端自动填入路径/引用），并支持从系统文件管理器拖入。
-  - 新增 **Eclipse** 键位方案（`KeymapScheme::Eclipse`）、项目树**刷新**与**定位当前打开文件**（`reveal_path`）按钮、左上角菜单悬停展开、非 Git 工作区**初始化仓库**引导页（可选生成 `.gitignore`）以及结合历史提交风格的 **AI Commit 信息生成**。
+- **语义导航与前端工程索引：** `Ctrl+Click` / `Ctrl+B` 通过常驻 LSP（`rust-analyzer`、`vtsls`、`pyright`、`gopls`、`clangd`、`jdtls`）跳转到符号定义与引用，不再弹出全文搜索。Vue、Svelte、Astro、React、Angular 支持跨文件解析，引用弹窗带语法高亮。
+- **编辑器智能与脚本运行按钮：** 补全、参数提示、Quick Fix、内联提示、分屏、多光标、折叠、书签、TODO、本地历史与全局替换。`package.json` scripts、Composer / Deno 任务以及 Makefile / Justfile / Taskfile 目标在行号旁显示运行按钮，点击后在该文件所在目录执行对应命令。
+- **数据库浏览器：** 自动识别 SQLite 文件、`.env`、Docker Compose、Prisma 与 Spring 数据源，可浏览表结构、编辑行数据并使用 SQL 控制台。Redis 使用内置 RESP 客户端。
+- **调试、测试、Git、Agent 与 Islands UI：** 接入 `codelldb`、`js-debug`、`debugpy` 与 Java 的 DAP 传输、测试运行器、三方合并与插件；画布、菜单、项目视图和设置对齐 2025.3 Islands Dark / Light。Agent 历史可搜索，并支持先规划后执行与跨 Agent 交接。
 
 ---
 
@@ -130,10 +124,10 @@
 
 | 目标平台 | 发行包文件名 | 包内结构 | 说明 |
 | --- | --- | --- | --- |
-| **Windows x86_64** | `RI-v0.6.0-windows-x86_64.zip` | 单文件 `ide-app.exe`（内置多分辨率图标，无需安装向导） | 原生单可执行文件 |
-| **Linux x86_64** | `RI-v0.6.0-linux-x86_64.tar.gz` | `ide-app`、`rust-ai-ide.png`、`rust-ai-ide.desktop` | 剥离符号原生二进制 + 桌面入口 |
-| **macOS Apple Silicon（`arm64`）** | `RI-v0.6.0-macos-arm64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `aarch64` 应用包 |
-| **macOS Intel（`x86_64`）** | `RI-v0.6.0-macos-x86_64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `x86_64` 应用包 |
+| **Windows x86_64** | `RI-v0.7.0-windows-x86_64.zip` | 单文件 `ide-app.exe`（内置多分辨率图标，无需安装向导） | 原生单可执行文件 |
+| **Linux x86_64** | `RI-v0.7.0-linux-x86_64.tar.gz` | `ide-app`、`rust-ai-ide.png`、`rust-ai-ide.desktop` | 剥离符号原生二进制 + 桌面入口 |
+| **macOS Apple Silicon（`arm64`）** | `RI-v0.7.0-macos-arm64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `aarch64` 应用包 |
+| **macOS Intel（`x86_64`）** | `RI-v0.7.0-macos-x86_64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `x86_64` 应用包 |
 
 无需管理员权限、无注册表残留、无后台自动更新守护进程。
 
@@ -143,9 +137,9 @@
 
 ### 直接使用发行包
 
-- **Windows**：解压 `RI-v0.6.0-windows-x86_64.zip`，双击 `ide-app.exe` 启动，或执行 `.\ide-app.exe --workspace D:\path\to\project`。
-- **Linux**：解压 `RI-v0.6.0-linux-x86_64.tar.gz` 并运行 `./ide-app --workspace /path/to/project`（需系统具备 GTK3 及无衬线/等宽字体）。
-- **macOS**：解压 `RI-v0.6.0-macos-arm64.zip`（或 `x86_64`），将 `Rust AI IDE.app` 拖入 `/Applications`。若首次打开提示 **“Rust AI IDE”已损坏，无法打开** 或无法验证开发者（Gatekeeper 对未公证开源应用拦截），在终端执行以下两条命令清除隔离属性后即可正常打开：
+- **Windows**：解压 `RI-v0.7.0-windows-x86_64.zip`，双击 `ide-app.exe` 启动，或执行 `.\ide-app.exe --workspace D:\path\to\project`。
+- **Linux**：解压 `RI-v0.7.0-linux-x86_64.tar.gz` 并运行 `./ide-app --workspace /path/to/project`（需系统具备 GTK3 及无衬线/等宽字体）。
+- **macOS**：解压 `RI-v0.7.0-macos-arm64.zip`（或 `x86_64`），将 `Rust AI IDE.app` 拖入 `/Applications`。若首次打开提示 **“Rust AI IDE”已损坏，无法打开** 或无法验证开发者（Gatekeeper 对未公证开源应用拦截），在终端执行以下两条命令清除隔离属性后即可正常打开：
   ```bash
   xattr -cr "/Applications/Rust AI IDE.app"
   codesign --force --deep --sign - "/Applications/Rust AI IDE.app"
@@ -340,7 +334,7 @@ rust-ai-ide/
 
 ## 现状
 
-版本 **0.6.0**。已支持 Windows、Linux 与 macOS 原生运行。界面布局、配色与快捷键对齐 IntelliJ IDEA New UI，所有实现均为独立纯 Rust 构建。
+版本 **0.7.0**。已支持 Windows、Linux 与 macOS 原生运行。界面布局、配色与快捷键对齐 IntelliJ IDEA New UI，所有实现均为独立纯 Rust 构建。
 
 ---
 

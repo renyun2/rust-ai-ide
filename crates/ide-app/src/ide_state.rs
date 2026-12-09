@@ -133,15 +133,23 @@ pub(crate) fn workspace_paths_equal(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    #[cfg(windows)]
-    {
-        let a_norm = a.to_string_lossy().replace('/', "\\");
-        let b_norm = b.to_string_lossy().replace('/', "\\");
-        a_norm.eq_ignore_ascii_case(&b_norm)
+    let a_text = a.to_string_lossy().replace('\\', "/");
+    let b_text = b.to_string_lossy().replace('\\', "/");
+    if a_text.eq_ignore_ascii_case(&b_text) {
+        return true;
     }
-    #[cfg(not(windows))]
-    {
-        false
+    // macOS `/var` → `/private/var` and Windows 8.3 / `\\?\` prefixes must still match.
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => {
+            let ca = clean_workspace_path(ca);
+            let cb = clean_workspace_path(cb);
+            ca == cb
+                || ca
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case(&cb.to_string_lossy().replace('\\', "/"))
+        }
+        _ => false,
     }
 }
 

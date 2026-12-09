@@ -485,13 +485,45 @@ pub fn index_workspace_files(root: &Path) -> Vec<WorkspaceFileEntry> {
     files
 }
 
+fn normalize_path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{stripped}"));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
+}
+
+/// String keys that identify one file across slash style, case, `\\?\`, and symlink aliases
+/// such as macOS `/var` → `/private/var`.
+fn path_identity_keys(path: &Path) -> Vec<String> {
+    let mut keys = vec![normalize_path_key(path)];
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let key = normalize_path_key(&strip_verbatim_prefix(canon));
+        if !keys.iter().any(|existing| existing == &key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 fn paths_same_ci(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    a.to_string_lossy()
-        .replace('\\', "/")
-        .eq_ignore_ascii_case(&b.to_string_lossy().replace('\\', "/"))
+    let a_keys = path_identity_keys(a);
+    let b_keys = path_identity_keys(b);
+    a_keys.iter().any(|key| b_keys.iter().any(|other| key == other))
 }
 
 /// 基于上下文与内存符号索引查找所有候选声明（含字段、枚举变体、方法、类型别名、模块、宏）并按相关性降序排序
@@ -690,8 +722,9 @@ pub fn find_workspace_symbol_references(
         }
     });
     for (path, lang, text) in open_ordered {
-        let norm_key = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        visited_paths.insert(norm_key);
+        for key in path_identity_keys(path) {
+            visited_paths.insert(key);
+        }
         let rel = path
             .strip_prefix(root)
             .unwrap_or(path)
@@ -787,12 +820,8 @@ pub fn find_workspace_symbol_references(
                 continue;
             }
             scanned_files += 1;
-            let norm_key = f
-                .full_path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            if visited_paths.contains(&norm_key) {
+            let identity = path_identity_keys(&f.full_path);
+            if identity.iter().any(|key| visited_paths.contains(key)) {
                 continue;
             }
             if fs::metadata(&f.full_path).is_ok_and(|m| m.len() > MAX_SYMBOL_INDEX_FILE_BYTES) {
@@ -836,8 +865,8 @@ pub fn find_workspace_symbol_references(
             if fs::metadata(path).is_ok_and(|m| m.len() > MAX_SYMBOL_INDEX_FILE_BYTES) {
                 continue;
             }
-            let norm_key = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-            if visited_paths.contains(&norm_key) {
+            let identity = path_identity_keys(path);
+            if identity.iter().any(|key| visited_paths.contains(key)) {
                 continue;
             }
             let mut matched = false;

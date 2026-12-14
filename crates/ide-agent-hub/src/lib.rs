@@ -5,6 +5,7 @@ pub mod cli_runner;
 pub mod handoff;
 pub mod http_fallback;
 pub mod hub;
+pub mod quota;
 pub mod router;
 pub mod tools;
 pub mod types;
@@ -20,6 +21,7 @@ pub use cli_discovery::{
 };
 pub use cli_runner::{detect_workspace_file_references, parse_path_and_line_token};
 pub use hub::AgentHub;
+pub use quota::{detect_cli_channel_kind, now_unix_secs, probe_provider_quota};
 pub use router::{
     classify_model_speed_tier, classify_prompt_task_kind, format_provider_speed_badge,
     select_smart_route,
@@ -28,9 +30,9 @@ pub use tools::{extract_enclosing_block, extract_first_fenced_code_block, load_w
 pub use types::{
     AgentAttachedItem, AgentChatMessage, AgentPendingPlan, AgentProviderKind, AgentRegistration,
     AgentSession, AgentSpeedStat, AgentWakeupCallback, AgentWorkbenchMode, AiApiConfig,
-    AiApiFormat, DispatchTaskKind, HandoffSwitchInfo, IdeCodeContext, InlineEditSession,
-    ModelSpeedTier, PastedCodeSnippet, PersistedAgentHistory, ProposedFilePatch,
-    ProviderCliSessionState, QueuedAgentPrompt, ReasoningEffort, SessionFileChange,
-    SmartRouteDecision, StreamingAgentProgress, TurnFileChange, TurnSyncAnchor,
-    WorkspaceCheckpoint,
+    AiApiFormat, CliChannelKind, DispatchTaskKind, HandoffSwitchInfo, IdeCodeContext,
+    InlineEditSession, ModelSpeedTier, PastedCodeSnippet, PersistedAgentHistory,
+    ProposedFilePatch, ProviderCliSessionState, ProviderQuotaInfo, QueuedAgentPrompt, QuotaWindow,
+    QuotaWindowKind, ReasoningEffort, SessionFileChange, SmartRouteDecision,
+    StreamingAgentProgress, TurnFileChange, TurnSyncAnchor, WorkspaceCheckpoint,
 };

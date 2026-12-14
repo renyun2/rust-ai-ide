@@ -503,6 +503,8 @@ mod tests {
             status_text: String::new(),
             supports_session_resume: true,
             supports_checkpoint_rewind: false,
+            channel_kind: crate::types::CliChannelKind::Unknown,
+            quota: None,
         }
     }
 

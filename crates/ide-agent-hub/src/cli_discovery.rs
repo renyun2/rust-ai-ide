@@ -1,4 +1,4 @@
-use crate::types::{AgentProviderKind, AgentRegistration, ReasoningEffort};
+use crate::types::{AgentProviderKind, AgentRegistration, CliChannelKind, ReasoningEffort};
 use ide_lsp::find_executable_in_path;
 use serde_json::Value;
 use std::fs;
@@ -269,7 +269,16 @@ pub fn resolve_cursor_node_entry(bin: &Path) -> Option<(PathBuf, PathBuf)> {
         .map(|(_, p)| (p.join("node.exe"), p.join("index.js")))
 }
 
-/// 扫描 `~/.codex/ccr-model-catalog.json` 与 `~/.codex/cc-switch-model-catalog.json` 中的模型列表
+/// 官方 Codex 缓存缺失时的可见模型兜底（第三方目录不会混入）
+const CODEX_OFFICIAL_MODEL_FALLBACK: &[&str] = &[
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-5.6-luna",
+];
+
+/// 扫描 `~/.codex/ccr-model-catalog.json` 与 `~/.codex/cc-switch-model-catalog.json` 中的第三方模型列表
 fn read_shared_local_model_catalogs(home: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let codex_dir = home.join(".codex");
@@ -294,6 +303,131 @@ fn read_shared_local_model_catalogs(home: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// 只读取 Codex `config.toml` 顶层 `model` 与 `model_reasoning_effort`，忽略段落内同名键
+fn parse_codex_top_level_model(raw: &str) -> (Option<String>, ReasoningEffort) {
+    let mut model = None;
+    let mut effort = ReasoningEffort::Medium;
+    let mut in_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim().trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "model" {
+            model = Some(val.to_string());
+        } else if key == "model_reasoning_effort" && !val.eq_ignore_ascii_case("none") {
+            effort = ReasoningEffort::from_str_lossy(val);
+        }
+    }
+    (model, effort)
+}
+
+/// 解析 `~/.codex/models_cache.json` 中官方可见模型（`visibility = list`，按 `priority` 排序）
+fn parse_codex_official_models_cache(raw: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("models").and_then(|m| m.as_array()) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(i64, usize, String)> = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(slug) = item.get("slug").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let slug = slug.trim();
+        if slug.is_empty() {
+            continue;
+        }
+        let visibility = item
+            .get("visibility")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if !visibility.eq_ignore_ascii_case("list") {
+            continue;
+        }
+        let priority = item
+            .get("priority")
+            .and_then(|p| p.as_i64())
+            .unwrap_or(i64::MAX);
+        ranked.push((priority, idx, slug.to_string()));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    for (_, _, slug) in ranked {
+        push_unique_model(&mut out, slug);
+    }
+    out
+}
+
+fn read_codex_official_models(home: &Path) -> Vec<String> {
+    let path = home.join(".codex").join("models_cache.json");
+    fs::read_to_string(path)
+        .ok()
+        .map(|raw| parse_codex_official_models_cache(&raw))
+        .unwrap_or_default()
+}
+
+/// 官方渠道只用 Codex 官方模型缓存；第三方 API 才使用 ccr / cc-switch 目录
+fn assemble_codex_models(
+    channel: CliChannelKind,
+    configured_model: Option<&str>,
+    official_models: &[String],
+    shared_catalog_models: &[String],
+) -> Vec<String> {
+    let use_official = match channel {
+        CliChannelKind::Official => true,
+        CliChannelKind::ThirdPartyApi => false,
+        CliChannelKind::Unknown => !official_models.is_empty(),
+    };
+    let mut models = Vec::new();
+    if use_official {
+        if official_models.is_empty() {
+            for m in CODEX_OFFICIAL_MODEL_FALLBACK {
+                push_unique_model(&mut models, *m);
+            }
+        } else {
+            for m in official_models {
+                push_unique_model(&mut models, m);
+            }
+        }
+        if let Some(cfg) = configured_model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(idx) = models.iter().position(|m| m.eq_ignore_ascii_case(cfg)) {
+                let chosen = models.remove(idx);
+                models.insert(0, chosen);
+            }
+        }
+    } else {
+        if let Some(cfg) = configured_model.map(str::trim).filter(|s| !s.is_empty()) {
+            push_unique_model(&mut models, cfg);
+        }
+        for m in shared_catalog_models {
+            push_unique_model(&mut models, m);
+        }
+        if models.is_empty() {
+            for m in ["o3", "o4-mini", "gpt-5-codex"] {
+                push_unique_model(&mut models, m);
+            }
+        }
+    }
+    models
 }
 
 /// 剥离非标准 JSON 中的尾随逗号（`,}` / `,]`），兼容 `.cursor/cli-config.json` 等本地配置文件
@@ -548,49 +682,48 @@ pub fn discover_local_cli_registrations() -> Vec<AgentRegistration> {
         .unwrap_or_else(|| "sonnet".to_string());
 
     // 4. OpenAI Codex CLI (`codex.cmd` / `codex`)
+    // 官方渠道读取 `models_cache.json` 的可见模型；第三方 API 才合并 ccr / cc-switch 目录
     let codex_path = find_cli_binary(&["codex.cmd", "codex.exe", "codex"], home.as_deref(), &[]);
     let codex_cfg_path = home
         .as_ref()
         .map(|h| h.join(".codex").join("config.toml"))
         .filter(|p| p.exists());
-    let mut codex_models = Vec::new();
-    let mut codex_effort = ReasoningEffort::Medium;
-    if let Some(cfg_p) = &codex_cfg_path {
-        if let Ok(raw) = fs::read_to_string(cfg_p) {
-            for line in raw.lines() {
-                let t = line.trim();
-                if t.starts_with('#') {
-                    continue;
-                }
-                if let Some(rest) = t.strip_prefix("model_reasoning_effort") {
-                    if let Some(val_part) = rest.trim_start().strip_prefix('=') {
-                        let val = val_part.trim().trim_matches('"').trim_matches('\'');
-                        if !val.eq_ignore_ascii_case("none") {
-                            codex_effort = ReasoningEffort::from_str_lossy(val);
-                        }
-                    }
-                } else if let Some(rest) = t.strip_prefix("model") {
-                    let rest = rest.trim_start();
-                    if let Some(val_part) = rest.strip_prefix('=') {
-                        let val = val_part.trim().trim_matches('"').trim_matches('\'');
-                        push_unique_model(&mut codex_models, val);
-                    }
-                }
-            }
-        }
-    }
-    for m in &shared_catalog_models {
-        push_unique_model(&mut codex_models, m);
-    }
-    if codex_models.is_empty() {
-        for m in ["o3", "o4-mini", "gpt-5-codex"] {
-            push_unique_model(&mut codex_models, m);
-        }
-    }
+    let codex_channel = crate::quota::detect_cli_channel_kind(
+        AgentProviderKind::OpenAiCodexCli,
+        home.as_deref(),
+    );
+    let (codex_configured_model, codex_effort) = codex_cfg_path
+        .as_ref()
+        .and_then(|cfg_p| fs::read_to_string(cfg_p).ok())
+        .map(|raw| parse_codex_top_level_model(&raw))
+        .unwrap_or((None, ReasoningEffort::Medium));
+    let official_codex_models = home
+        .as_deref()
+        .map(read_codex_official_models)
+        .unwrap_or_default();
+    let codex_models = assemble_codex_models(
+        codex_channel,
+        codex_configured_model.as_deref(),
+        &official_codex_models,
+        &shared_catalog_models,
+    );
     let codex_active_model = codex_models
         .first()
         .cloned()
-        .unwrap_or_else(|| "default".to_string());
+        .unwrap_or_else(|| "gpt-6.3-astra".to_string());
+
+    let cursor_channel = crate::quota::detect_cli_channel_kind(
+        AgentProviderKind::CursorCli,
+        home.as_deref(),
+    );
+    let agy_channel = crate::quota::detect_cli_channel_kind(
+        AgentProviderKind::GoogleAntigravityAcp,
+        home.as_deref(),
+    );
+    let claude_channel = crate::quota::detect_cli_channel_kind(
+        AgentProviderKind::ClaudeCodeCli,
+        home.as_deref(),
+    );
 
     vec![
         AgentRegistration {
@@ -613,6 +746,8 @@ pub fn discover_local_cli_registrations() -> Vec<AgentRegistration> {
             exact_model_catalog: Vec::new(),
             fast_mode: cursor_fast,
             reasoning_effort: cursor_effort,
+            channel_kind: cursor_channel,
+            quota: None,
         },
         AgentRegistration {
             kind: AgentProviderKind::GoogleAntigravityAcp,
@@ -633,6 +768,8 @@ pub fn discover_local_cli_registrations() -> Vec<AgentRegistration> {
             exact_model_catalog: agy_models,
             fast_mode: false,
             reasoning_effort: agy_effort,
+            channel_kind: agy_channel,
+            quota: None,
         },
         AgentRegistration {
             kind: AgentProviderKind::ClaudeCodeCli,
@@ -650,6 +787,8 @@ pub fn discover_local_cli_registrations() -> Vec<AgentRegistration> {
             exact_model_catalog: claude_models,
             fast_mode: false,
             reasoning_effort: ReasoningEffort::Medium,
+            channel_kind: claude_channel,
+            quota: None,
         },
         AgentRegistration {
             kind: AgentProviderKind::OpenAiCodexCli,
@@ -667,6 +806,8 @@ pub fn discover_local_cli_registrations() -> Vec<AgentRegistration> {
             exact_model_catalog: codex_models,
             fast_mode: false,
             reasoning_effort: codex_effort,
+            channel_kind: codex_channel,
+            quota: None,
         },
     ]
 }
@@ -1213,5 +1354,63 @@ mod tests {
         let agy = cli_install_spec(AgentProviderKind::GoogleAntigravityAcp);
         assert!(!agy.requires_node);
         assert_eq!(agy.official_url, "https://antigravity.google/");
+    }
+
+    #[test]
+    fn official_codex_model_list_uses_cache_and_hides_third_party_catalog() {
+        let raw = r#"{
+            "models": [
+                {"slug": "gpt-6.2-sol", "visibility": "list", "priority": 2},
+                {"slug": "gpt-reserve", "visibility": "hide", "priority": 4},
+                {"slug": "gpt-6.3-astra", "visibility": "list", "priority": 1},
+                {"slug": " ", "visibility": "list", "priority": 0}
+            ]
+        }"#;
+        let official = parse_codex_official_models_cache(raw);
+        assert_eq!(
+            official,
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+        let shared = vec![
+            "Google Gemini/gemini-4-argon".to_string(),
+            "claude-opus-5-5".to_string(),
+        ];
+        let listed = assemble_codex_models(CliChannelKind::Official, None, &official, &shared);
+        assert_eq!(listed, official);
+        let pinned = assemble_codex_models(
+            CliChannelKind::Official,
+            Some("gpt-6.2-sol"),
+            &official,
+            &shared,
+        );
+        assert_eq!(pinned[0], "gpt-6.2-sol");
+        assert!(!pinned.iter().any(|m| m.contains("Gemini") || m.contains("claude")));
+        let foreign = assemble_codex_models(
+            CliChannelKind::Official,
+            Some("Google Gemini/gemini-4-argon"),
+            &official,
+            &shared,
+        );
+        assert_eq!(foreign, official);
+
+        let third = assemble_codex_models(
+            CliChannelKind::ThirdPartyApi,
+            Some("my-proxy-model"),
+            &official,
+            &shared,
+        );
+        assert_eq!(third[0], "my-proxy-model");
+        assert!(third.iter().any(|m| m.contains("Gemini")));
+        assert!(!third.iter().any(|m| m == "gpt-6.3-astra"));
+
+        let fallback = assemble_codex_models(CliChannelKind::Official, None, &[], &shared);
+        assert!(fallback.iter().any(|m| m == "gpt-6.3-astra"));
+        assert!(!fallback.iter().any(|m| m.contains("Gemini")));
+
+        let (cfg_model, effort) = parse_codex_top_level_model(
+            "model_provider = \"custom\"\nmodel = \"gpt-6.2-sol\"\nmodel_reasoning_effort = \"high\"\n\n[model_providers.custom]\nmodel = \"not-a-top-level-model\"\n",
+        );
+        assert_eq!(cfg_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(effort, ReasoningEffort::High);
     }
 }

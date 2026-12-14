@@ -34,6 +34,27 @@ fn build_turn_file_changes(
         .collect()
 }
 
+/// 恢复上次选中的模型。官方 Codex 渠道只接受官方目录中的模型，避免把第三方目录模型写回列表。
+fn restore_selected_model(reg: &mut AgentRegistration, model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lock_official = reg.kind == AgentProviderKind::OpenAiCodexCli
+        && reg.channel_kind == CliChannelKind::Official
+        && !reg.discovered_models.is_empty();
+    let listed = reg
+        .discovered_models
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(trimmed));
+    if lock_official && !listed {
+        return false;
+    }
+    reg.active_model = trimmed.to_string();
+    push_unique_model(&mut reg.discovered_models, trimmed);
+    true
+}
+
 fn sanitize_checkpoint_backups(backups: &mut HashMap<PathBuf, Option<String>>) -> usize {
     let mut reclaimed = 0usize;
     backups.retain(|path, content| {
@@ -182,6 +203,7 @@ fn compact_persisted_history(hist: &mut PersistedAgentHistory) -> usize {
 }
 use crate::handoff::{build_handoff_conversation_section, HandoffMode};
 use crate::http_fallback::{execute_agent_tool_loop, execute_curl_llm_streaming};
+use crate::quota::probe_provider_quota;
 use crate::router::{
     classify_prompt_task_kind, format_provider_speed_badge, is_explicit_plan_exec_command,
     record_failure_sample, record_latency_sample, select_smart_route, strip_dispatch_command_prefix,
@@ -193,10 +215,10 @@ use crate::tools::{
 use crate::types::{
     AgentAttachedItem, AgentChatMessage, AgentPendingPlan, AgentProviderKind, AgentRegistration,
     AgentSession, AgentSpeedStat, AgentWakeupCallback, AgentWorkbenchMode, AiApiConfig,
-    DispatchTaskKind, HandoffSwitchInfo, IdeCodeContext, InlineEditSession, PastedCodeSnippet,
-    PersistedAgentHistory, ProviderCliSessionState, QueuedAgentPrompt, ReasoningEffort,
-    SessionFileChange, SmartRouteDecision, StreamingAgentProgress, TurnFileChange, TurnSyncAnchor,
-    WorkspaceCheckpoint,
+    CliChannelKind, DispatchTaskKind, HandoffSwitchInfo, IdeCodeContext, InlineEditSession,
+    PastedCodeSnippet, PersistedAgentHistory, ProviderCliSessionState, ProviderQuotaInfo,
+    QueuedAgentPrompt, QuotaWindow, ReasoningEffort, SessionFileChange, SmartRouteDecision,
+    StreamingAgentProgress, TurnFileChange, TurnSyncAnchor, WorkspaceCheckpoint,
 };
 use ide_core::LanguageId;
 use ide_search::find_in_files;
@@ -314,6 +336,8 @@ pub struct AgentHub {
     async_inline_result: Arc<Mutex<Option<(PendingInlineMeta, Result<String, String>)>>>,
     async_commit_msg: Arc<Mutex<Option<Result<String, String>>>>,
     async_discovered_models: Arc<Mutex<Vec<DiscoveredModelUpdate>>>,
+    async_quota_updates: Arc<Mutex<Vec<(AgentProviderKind, ProviderQuotaInfo)>>>,
+    last_quota_refresh_at: Option<Instant>,
     history_file_path: Option<PathBuf>,
     wakeup: Option<AgentWakeupCallback>,
 }
@@ -427,11 +451,15 @@ impl AgentHub {
             async_inline_result: Arc::new(Mutex::new(None)),
             async_commit_msg: Arc::new(Mutex::new(None)),
             async_discovered_models: Arc::new(Mutex::new(Vec::new())),
+            async_quota_updates: Arc::new(Mutex::new(Vec::new())),
+            last_quota_refresh_at: None,
             history_file_path: None,
             wakeup,
         };
+        let mut hub = hub;
         if hub.wakeup.is_some() {
             hub.spawn_async_cli_model_probe();
+            hub.refresh_quotas();
         }
         hub
     }
@@ -673,13 +701,19 @@ impl AgentHub {
             hist.active_provider
         };
         let prov = self.active_provider;
-        if let Some(reg) = self.providers.iter_mut().find(|p| p.kind == prov) {
-            if !model.is_empty() {
-                reg.active_model = model.clone();
-                push_unique_model(&mut reg.discovered_models, model);
-            }
+        let rejected_model = if let Some(reg) = self.providers.iter_mut().find(|p| p.kind == prov) {
+            let rejected = !model.is_empty() && !restore_selected_model(reg, &model);
+            let fallback = reg.active_model.clone();
             reg.fast_mode = fast;
             reg.reasoning_effort = effort;
+            rejected.then_some(fallback)
+        } else {
+            None
+        };
+        if let Some(fallback) = rejected_model {
+            if let Some(sess) = self.sessions.get_mut(target_idx) {
+                sess.active_model = fallback;
+            }
         }
         self.update_registration_status(prov);
     }
@@ -1090,29 +1124,134 @@ impl AgentHub {
         }
     }
 
-    /// 重新扫描本机所有 CLI 二进制、配置文件，并异步探测实时模型目录
+    /// 重新扫描本机所有 CLI 二进制、配置文件，并异步探测实时模型目录与官方渠道剩余额度
     pub fn refresh_local_cli_agents(&mut self) {
-        let prev_state: HashMap<AgentProviderKind, (String, bool, ReasoningEffort)> = self
+        let prev_state: HashMap<
+            AgentProviderKind,
+            (String, bool, ReasoningEffort, Option<ProviderQuotaInfo>),
+        > = self
             .providers
             .iter()
-            .map(|p| (p.kind, (p.active_model.clone(), p.fast_mode, p.reasoning_effort)))
+            .map(|p| {
+                (
+                    p.kind,
+                    (
+                        p.active_model.clone(),
+                        p.fast_mode,
+                        p.reasoning_effort,
+                        p.quota.clone(),
+                    ),
+                )
+            })
             .collect();
         let mut fresh = discover_local_cli_registrations();
         for reg in &mut fresh {
-            if let Some((prev_m, prev_fast, prev_eff)) = prev_state.get(&reg.kind) {
+            if let Some((prev_m, prev_fast, prev_eff, prev_quota)) = prev_state.get(&reg.kind) {
                 if !prev_m.is_empty() {
-                    reg.active_model = prev_m.clone();
-                    push_unique_model(&mut reg.discovered_models, prev_m);
+                    restore_selected_model(reg, prev_m);
                 }
                 reg.fast_mode = *prev_fast;
                 reg.reasoning_effort = *prev_eff;
+                // 若仍是官方渠道则先保留上一份额度缓存避免刷新闪烁；若已切为第三方 API 则立即清空
+                if reg.channel_kind == CliChannelKind::Official {
+                    reg.quota = prev_quota.clone();
+                } else {
+                    reg.quota = None;
+                }
             }
         }
         self.providers = fresh;
+        if let Some(codex) = self.providers.iter().find(|p| {
+            p.kind == AgentProviderKind::OpenAiCodexCli
+                && p.channel_kind == CliChannelKind::Official
+                && !p.discovered_models.is_empty()
+        }) {
+            let allowed = codex.discovered_models.clone();
+            let fallback = codex.active_model.clone();
+            for sess in &mut self.sessions {
+                if sess.provider == AgentProviderKind::OpenAiCodexCli
+                    && !allowed
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&sess.active_model))
+                {
+                    sess.active_model = fallback.clone();
+                }
+            }
+        }
         for kind in AgentProviderKind::all() {
             self.update_registration_status(*kind);
         }
         self.spawn_async_cli_model_probe();
+        self.refresh_quotas();
+    }
+
+    /// 异步刷新所有可用官方渠道 CLI 的剩余额度（第三方 API 自动跳过且不展示）
+    pub fn refresh_quotas(&mut self) {
+        self.last_quota_refresh_at = Some(Instant::now());
+        let targets: Vec<(AgentProviderKind, Option<PathBuf>)> = self
+            .providers
+            .iter()
+            .filter(|p| p.available)
+            .map(|p| (p.kind, p.binary_path.clone()))
+            .collect();
+        for (kind, bin) in targets {
+            self.spawn_async_single_provider_quota_probe(kind, bin);
+        }
+    }
+
+    /// 若距离上次刷新已超过 60 秒，则在后台静默刷新官方额度（供打开工具切换弹窗时调用）
+    pub fn maybe_refresh_stale_quotas(&mut self) {
+        let is_stale = self
+            .last_quota_refresh_at
+            .map(|t| t.elapsed().as_secs() >= 60)
+            .unwrap_or(true);
+        if is_stale {
+            self.refresh_quotas();
+        }
+    }
+
+    fn spawn_async_single_provider_quota_probe(
+        &self,
+        kind: AgentProviderKind,
+        bin: Option<PathBuf>,
+    ) {
+        let slot = self.async_quota_updates.clone();
+        let wakeup = self.wakeup.clone();
+        thread::spawn(move || {
+            if let Some(info) = probe_provider_quota(kind, bin.as_deref()) {
+                slot.lock().push((kind, info));
+                if let Some(cb) = wakeup {
+                    cb();
+                }
+            }
+        });
+    }
+
+    /// 获取指定 CLI Provider 可展示的官方渠道剩余额度（第三方 API 或无有效窗口时返回 None）
+    pub fn provider_displayable_quota(
+        &self,
+        kind: AgentProviderKind,
+    ) -> Option<(&ProviderQuotaInfo, Vec<&QuotaWindow>)> {
+        let reg = self.providers.iter().find(|p| p.kind == kind)?;
+        if !reg.available || reg.channel_kind != CliChannelKind::Official {
+            return None;
+        }
+        let quota = reg.quota.as_ref()?;
+        if !quota.should_display() {
+            return None;
+        }
+        let windows = quota.windows_for_model(&reg.active_model);
+        if windows.is_empty() {
+            None
+        } else {
+            Some((quota, windows))
+        }
+    }
+
+    /// 获取当前活动 CLI Provider 可展示的官方渠道剩余额度
+    pub fn active_displayable_quota(&self) -> Option<(&ProviderQuotaInfo, Vec<&QuotaWindow>)> {
+        let k = self.effective_provider_kind();
+        self.provider_displayable_quota(k)
     }
 
     fn primary_available_cli_kind(&self) -> AgentProviderKind {
@@ -1241,13 +1380,19 @@ impl AgentHub {
         self.messages = msgs;
         self.checkpoints = cks;
         self.active_provider = prov;
-        if let Some(reg) = self.providers.iter_mut().find(|p| p.kind == prov) {
-            if !model.is_empty() {
-                reg.active_model = model.clone();
-                push_unique_model(&mut reg.discovered_models, &model);
-            }
+        let rejected_model = if let Some(reg) = self.providers.iter_mut().find(|p| p.kind == prov) {
+            let rejected = !model.is_empty() && !restore_selected_model(reg, &model);
+            let fallback = reg.active_model.clone();
             reg.fast_mode = fast;
             reg.reasoning_effort = effort;
+            rejected.then_some(fallback)
+        } else {
+            None
+        };
+        if let Some(fallback) = rejected_model {
+            if let Some(sess) = self.sessions.get_mut(idx) {
+                sess.active_model = fallback;
+            }
         }
         self.update_registration_status(prov);
     }
@@ -1834,6 +1979,22 @@ impl AgentHub {
                 self.update_registration_status(upd.kind);
             }
         }
+        {
+            let quota_updates: Vec<(AgentProviderKind, ProviderQuotaInfo)> =
+                self.async_quota_updates.lock().drain(..).collect();
+            for (kind, info) in quota_updates {
+                if let Some(reg) = self.providers.iter_mut().find(|p| p.kind == kind) {
+                    reg.channel_kind = info.channel;
+                    if info.should_display() {
+                        reg.quota = Some(info);
+                    } else if info.channel != CliChannelKind::Official {
+                        reg.quota = None;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        let mut finished_quota_providers: Vec<AgentProviderKind> = Vec::new();
         let mut history_dirty = false;
         let active_id = self.active_session().id.clone();
         {
@@ -1865,6 +2026,9 @@ impl AgentHub {
                             model_label,
                             dur_ms,
                         );
+                    }
+                    if !finished_quota_providers.contains(&msg.agent) {
+                        finished_quota_providers.push(msg.agent);
                     }
                 }
                 let is_ok_plan = msg.is_plan && !msg.content.trim_start().starts_with("✕ ");
@@ -1917,6 +2081,16 @@ impl AgentHub {
         }
         if history_dirty {
             self.save_history();
+        }
+        for kind in finished_quota_providers {
+            let reg_info = self
+                .providers
+                .iter()
+                .find(|p| p.kind == kind)
+                .map(|p| (p.available, p.channel_kind, p.binary_path.clone()));
+            if let Some((true, CliChannelKind::Official, bin)) = reg_info {
+                self.spawn_async_single_provider_quota_probe(kind, bin);
+            }
         }
         changed
     }

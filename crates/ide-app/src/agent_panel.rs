@@ -12,8 +12,8 @@ use crate::markdown::{
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use crate::markdown::{MdSpan as ChatTextSpan, MdSpanKind as ChatSpanKind};
 use ide_agent_hub::{
-    AgentAttachedItem, AgentProviderKind, AgentWorkbenchMode, QueuedAgentPrompt,
-    StreamingAgentProgress,
+    now_unix_secs, AgentAttachedItem, AgentProviderKind, AgentWorkbenchMode, QueuedAgentPrompt,
+    QuotaWindow, StreamingAgentProgress,
 };
 use ide_core::{LanguageId, ThemeKind, UiLanguage};
 use ide_git::DiffLineKind;
@@ -1820,6 +1820,16 @@ impl IdeApplicationState {
         } else {
             0
         };
+        let active_quota_snapshot: Option<(Option<String>, Vec<QuotaWindow>)> = self
+            .agent_hub
+            .active_displayable_quota()
+            .map(|(info, wins)| {
+                (
+                    info.plan_label.clone(),
+                    wins.into_iter().cloned().collect(),
+                )
+            });
+        let quota_strip_h = if active_quota_snapshot.is_some() { 24 } else { 0 };
         let chat_top = sess_bar_y + sess_bar_h + 6;
         let base_composer_h = 125 + tray_h + drawer_h + edit_banner_h;
         let composer_w = (rect.w - 20).max(104);
@@ -1836,13 +1846,21 @@ impl IdeApplicationState {
             + if queue_h > 0 { 6 } else { 0 }
             + files_drawer_h
             + if files_drawer_h > 0 { 6 } else { 0 };
-        let max_composer_h = (rect.y + rect.h - 10 - reserved_above_composer).max(base_composer_h);
+        let bottom_reserve = 10 + quota_strip_h + if quota_strip_h > 0 { 4 } else { 0 };
+        let max_composer_h =
+            (rect.y + rect.h - bottom_reserve - reserved_above_composer).max(base_composer_h);
         let composer_h = (base_composer_h + extra_input_h).min(max_composer_h);
         let composer_rect = Rect::new(
             rect.x + 10,
-            rect.y + rect.h - composer_h - 10,
+            rect.y + rect.h - composer_h - bottom_reserve,
             composer_w,
             composer_h,
+        );
+        let quota_strip_rect = Rect::new(
+            composer_rect.x,
+            composer_rect.y + composer_rect.h + 4,
+            composer_rect.w,
+            quota_strip_h,
         );
         let queue_rect = Rect::new(
             composer_rect.x,
@@ -2009,6 +2027,16 @@ impl IdeApplicationState {
             edit_banner_h,
             is_busy,
         );
+
+        // 3.5 官方渠道 CLI 剩余额度条（仅官方渠道且获取到额度时显示；第三方 API 自动隐藏）
+        if let Some((plan_label, windows)) = active_quota_snapshot {
+            self.render_active_agent_quota_strip(
+                canvas,
+                quota_strip_rect,
+                plan_label.as_deref(),
+                &windows,
+            );
+        }
 
         // 4. 若外部资源管理器或内部/跨窗口文件树正在向 AI 面板拖拽文件/图片，渲染高质感虚线投放指引
         let drag_hint = self
@@ -4631,6 +4659,196 @@ impl IdeApplicationState {
             .push((attach_btn, HitAction::AttachActiveFileToAgent));
     }
 
+    fn quota_status_color(remaining_pct: f32, t: ide_core::IdeaTheme) -> u32 {
+        if remaining_pct >= 50.0 {
+            t.run_green
+        } else if remaining_pct >= 20.0 {
+            t.warning_yellow
+        } else {
+            t.breakpoint_red
+        }
+    }
+
+    /// 横向绘制一个或多个额度窗口（周期标签 + 迷你进度条 + 剩余百分比 + 重置倒计时），返回结束 X 坐标
+    #[allow(clippy::too_many_arguments)]
+    fn draw_quota_windows_inline(
+        canvas: &mut SurfaceCanvas,
+        start_x: i32,
+        y: i32,
+        max_x: i32,
+        windows: &[QuotaWindow],
+        now_secs: i64,
+        zh: bool,
+        t: ide_core::IdeaTheme,
+        track_bg: u32,
+        bar_w: i32,
+        show_reset_word: bool,
+    ) -> i32 {
+        let mut cx = start_x;
+        for (idx, w) in windows.iter().enumerate() {
+            if idx > 0 {
+                let sep_w = 10;
+                if cx + sep_w + 46 > max_x {
+                    break;
+                }
+                canvas.fill_rect(
+                    Rect::new(cx + 4, y + 4, 1, 10),
+                    blend_rgb(t.border_color, t.text_muted, 0.35),
+                );
+                cx += sep_w;
+            }
+
+            let kind_lbl = w.kind.short_label(zh);
+            let (kw, _) = canvas.measure_text(&kind_lbl, FontStyle::ChatMeta);
+            let pct_lbl = format!("{}%", w.remaining_pct_rounded());
+            let (pw, _) = canvas.measure_text(&pct_lbl, FontStyle::ChatMetaBold);
+            let min_needed = kw + 4 + bar_w + 4 + pw;
+            if cx + min_needed > max_x {
+                // 空间紧张时省略进度条，保留“标签 + 百分比”
+                let text_only_w = kw + 3 + pw;
+                if cx + text_only_w > max_x {
+                    break;
+                }
+                canvas.draw_text_styled(cx, y + 1, &kind_lbl, t.text_muted, kw + 2, FontStyle::ChatMeta);
+                cx += kw + 3;
+                let color = Self::quota_status_color(w.remaining_percent, t);
+                canvas.draw_text_styled(cx, y + 1, &pct_lbl, color, pw + 2, FontStyle::ChatMetaBold);
+                cx += pw + 2;
+                continue;
+            }
+
+            let color = Self::quota_status_color(w.remaining_percent, t);
+            canvas.draw_text_styled(cx, y + 1, &kind_lbl, t.text_muted, kw + 2, FontStyle::ChatMeta);
+            cx += kw + 4;
+
+            let bar_rect = Rect::new(cx, y + 6, bar_w, 5);
+            canvas.fill_rounded_rect(bar_rect, 2, track_bg);
+            let fill_w = ((bar_w as f32 * (w.remaining_percent.clamp(0.0, 100.0) / 100.0)).round()
+                as i32)
+                .clamp(0, bar_w);
+            if fill_w > 0 {
+                canvas.fill_rounded_rect(
+                    Rect::new(bar_rect.x, bar_rect.y, fill_w.max(2), bar_rect.h),
+                    2,
+                    color,
+                );
+            }
+            cx += bar_w + 4;
+
+            canvas.draw_text_styled(cx, y + 1, &pct_lbl, color, pw + 2, FontStyle::ChatMetaBold);
+            cx += pw + 3;
+
+            if let Some(cd) = w.format_reset_countdown(now_secs, zh) {
+                let cd_verbose = if show_reset_word {
+                    if zh {
+                        format!("{cd}重置")
+                    } else {
+                        format!("{cd} left")
+                    }
+                } else {
+                    format!("({cd})")
+                };
+                let (cd_vw, _) = canvas.measure_text(&cd_verbose, FontStyle::ChatMeta);
+                if cx + cd_vw <= max_x {
+                    canvas.draw_text_styled(
+                        cx,
+                        y + 1,
+                        &cd_verbose,
+                        t.text_muted,
+                        cd_vw + 2,
+                        FontStyle::ChatMeta,
+                    );
+                    cx += cd_vw + 2;
+                } else {
+                    let cd_short = format!("({cd})");
+                    let (cd_sw, _) = canvas.measure_text(&cd_short, FontStyle::ChatMeta);
+                    if cx + cd_sw <= max_x {
+                        canvas.draw_text_styled(
+                            cx,
+                            y + 1,
+                            &cd_short,
+                            t.text_muted,
+                            cd_sw + 2,
+                            FontStyle::ChatMeta,
+                        );
+                        cx += cd_sw + 2;
+                    }
+                }
+            }
+        }
+        cx
+    }
+
+    /// 渲染底部活动 CLI 工具的官方剩余额度状态条（第三方 API 绝不渲染）
+    fn render_active_agent_quota_strip(
+        &mut self,
+        canvas: &mut SurfaceCanvas,
+        strip: Rect,
+        plan_label: Option<&str>,
+        windows: &[QuotaWindow],
+    ) {
+        if strip.h <= 0 || windows.is_empty() {
+            return;
+        }
+        let t = self.theme;
+        let (hx, hy) = self.hover_pos;
+        let zh = self.ui_lang == UiLanguage::ZhCn;
+        let bg = blend_rgb(t.panel_bg, t.inner_card_bg(), 0.72);
+        let border = blend_rgb(t.border_color, bg, 0.45);
+        canvas.stroke_rounded_rect(strip, 6, border, bg);
+
+        let ref_btn = Rect::new(strip.x + strip.w - 22, strip.y + 3, 18, 18);
+        let ref_hov = ref_btn.contains(hx, hy);
+        if ref_hov {
+            canvas.fill_rounded_rect(ref_btn, 4, blend_rgb(bg, t.text_primary, 0.08));
+        }
+        canvas.draw_text_centered(
+            ref_btn,
+            "↻",
+            if ref_hov { t.accent_blue } else { t.text_muted },
+            FontStyle::ChatMeta,
+        );
+        self.hit_regions
+            .push((ref_btn, HitAction::RefreshAgentQuotas));
+
+        let mut cx = strip.x + 8;
+        let max_x = ref_btn.x - 4;
+        let prefix = if let Some(plan) = plan_label {
+            format!("{}·{plan}", self.tr("额度", "Quota"))
+        } else {
+            self.tr("剩余额度", "Quota").to_string()
+        };
+        let (pre_w, _) = canvas.measure_text(&prefix, FontStyle::ChatMeta);
+        if cx + pre_w + 90 <= max_x {
+            canvas.draw_text_styled(
+                cx,
+                strip.y + 4,
+                &prefix,
+                t.text_secondary,
+                pre_w + 2,
+                FontStyle::ChatMeta,
+            );
+            cx += pre_w + 8;
+        }
+
+        let track_bg = blend_rgb(bg, t.text_primary, 0.14);
+        let now_secs = now_unix_secs();
+        let bar_w = if strip.w >= 340 { 26 } else { 18 };
+        Self::draw_quota_windows_inline(
+            canvas,
+            cx,
+            strip.y + 3,
+            max_x,
+            windows,
+            now_secs,
+            zh,
+            t,
+            track_bg,
+            bar_w,
+            strip.w >= 360,
+        );
+    }
+
     fn render_agent_wait_queue(
         &mut self,
         canvas: &mut SurfaceCanvas,
@@ -5342,9 +5560,23 @@ impl IdeApplicationState {
     pub(crate) fn render_agent_provider_popup(&mut self, canvas: &mut SurfaceCanvas) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
+        let zh = self.ui_lang == UiLanguage::ZhCn;
+        let now_secs = now_unix_secs();
         let providers = self.agent_hub.providers.clone();
-        let pw = 372.min((self.right_pane_rect.w - 16).max(260));
-        let ph = 42 + (providers.len() as i32) * 28;
+        let provider_quotas: Vec<Option<Vec<QuotaWindow>>> = providers
+            .iter()
+            .map(|reg| {
+                self.agent_hub
+                    .provider_displayable_quota(reg.kind)
+                    .map(|(_, wins)| wins.into_iter().cloned().collect())
+            })
+            .collect();
+        let pw = 384.min((self.right_pane_rect.w - 16).max(260));
+        let rows_total_h: i32 = provider_quotas
+            .iter()
+            .map(|q| if q.is_some() { 44 } else { 28 })
+            .sum();
+        let ph = 40 + rows_total_h;
         let px = (self.right_pane_rect.x + 12).min(
             (self.right_pane_rect.x + self.right_pane_rect.w - pw - 10)
                 .max(self.right_pane_rect.x + 10),
@@ -5454,9 +5686,12 @@ impl IdeApplicationState {
         self.hit_regions
             .push((sync_pill, HitAction::RefreshLocalCliAgents));
 
+        let track_bg = blend_rgb(t.popup_bg, t.text_primary, 0.14);
         let mut ry = py + 32;
-        for reg in providers {
-            let row = Rect::new(px + 6, ry, pw - 12, 26);
+        for (reg, quota_wins) in providers.into_iter().zip(provider_quotas.into_iter()) {
+            let has_quota = quota_wins.is_some();
+            let row_h = if has_quota { 42 } else { 26 };
+            let row = Rect::new(px + 6, ry, pw - 12, row_h);
             let sel = reg.kind == self.agent_hub.active_provider;
             if sel || row.contains(hx, hy) {
                 canvas.fill_rounded_rect(
@@ -5509,6 +5744,21 @@ impl IdeApplicationState {
                     128,
                     FontStyle::ChatMeta,
                 );
+                if let Some(wins) = quota_wins {
+                    Self::draw_quota_windows_inline(
+                        canvas,
+                        row.x + 20,
+                        row.y + 22,
+                        row.x + row.w - 8,
+                        &wins,
+                        now_secs,
+                        zh,
+                        t,
+                        track_bg,
+                        22,
+                        false,
+                    );
+                }
                 self.hit_regions
                     .push((row, HitAction::SelectAgentProvider(reg.kind)));
             } else {
@@ -5542,7 +5792,7 @@ impl IdeApplicationState {
                 self.hit_regions
                     .push((inst_btn, HitAction::InstallAgentCli(reg.kind)));
             }
-            ry += 28;
+            ry += row_h + 2;
         }
     }
 
@@ -5991,8 +6241,8 @@ impl IdeApplicationState {
     pub(crate) fn render_ai_config_modal(&mut self, canvas: &mut SurfaceCanvas, w: i32, h: i32) {
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
-        let mw = 640.min(w - 40);
-        let mh = 520.min(h - 48);
+        let mw = 660.min(w - 40);
+        let mh = 580.min(h - 40);
         let mx = (w - mw) / 2;
         let my = ((h - mh) / 4).max(16);
         let modal = Rect::new(mx, my, mw, mh);
@@ -6141,9 +6391,24 @@ impl IdeApplicationState {
             .push((sync_btn, HitAction::RefreshLocalCliAgents));
 
         let providers = self.agent_hub.providers.clone();
+        let zh = self.ui_lang == UiLanguage::ZhCn;
+        let now_secs = now_unix_secs();
+        let track_bg = blend_rgb(t.editor_bg, t.text_primary, 0.14);
         let mut ry = my + 100;
         for reg in providers {
-            let row = Rect::new(mx + 16, ry, mw - 32, 30);
+            let quota_groups: Vec<(Option<String>, Vec<QuotaWindow>)> = self
+                .agent_hub
+                .provider_displayable_quota(reg.kind)
+                .map(|(info, _)| {
+                    info.grouped_windows()
+                        .into_iter()
+                        .map(|(g, ws)| (g.map(|s| s.to_string()), ws.into_iter().cloned().collect()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let has_quota = !quota_groups.is_empty();
+            let row_h = if has_quota { 48 } else { 30 };
+            let row = Rect::new(mx + 16, ry, mw - 32, row_h);
             let sel = reg.kind == self.agent_hub.active_provider;
             let hov = row.contains(hx, hy);
             canvas.stroke_rounded_rect(
@@ -6191,6 +6456,56 @@ impl IdeApplicationState {
                 status_w,
                 FontStyle::CodeMono,
             );
+            if has_quota {
+                let mut qx = row.x + 24;
+                let q_max_x = row.x + row.w - 10;
+                for (g_idx, (gname, gwins)) in quota_groups.iter().enumerate() {
+                    if g_idx > 0 {
+                        if qx + 14 >= q_max_x {
+                            break;
+                        }
+                        canvas.fill_rect(
+                            Rect::new(qx + 5, row.y + 30, 1, 10),
+                            blend_rgb(t.border_color, t.text_muted, 0.45),
+                        );
+                        qx += 12;
+                    }
+                    if let Some(gn) = gname {
+                        let short_g = if gn.to_ascii_lowercase().contains("gemini") {
+                            "Gemini:"
+                        } else if gn.to_ascii_lowercase().contains("claude") {
+                            "Claude/GPT:"
+                        } else {
+                            gn.as_str()
+                        };
+                        let (gw, _) = canvas.measure_text(short_g, FontStyle::ChatMeta);
+                        if qx + gw + 48 <= q_max_x {
+                            canvas.draw_text_styled(
+                                qx,
+                                row.y + 28,
+                                short_g,
+                                t.text_secondary,
+                                gw + 2,
+                                FontStyle::ChatMeta,
+                            );
+                            qx += gw + 5;
+                        }
+                    }
+                    qx = Self::draw_quota_windows_inline(
+                        canvas,
+                        qx,
+                        row.y + 27,
+                        q_max_x,
+                        gwins,
+                        now_secs,
+                        zh,
+                        t,
+                        track_bg,
+                        24,
+                        quota_groups.len() == 1,
+                    );
+                }
+            }
             self.hit_regions
                 .push((row, HitAction::SelectAgentProvider(reg.kind)));
 
@@ -6219,7 +6534,7 @@ impl IdeApplicationState {
                 self.hit_regions
                     .push((inst_btn, HitAction::InstallAgentCli(reg.kind)));
             }
-            ry += 34;
+            ry += row_h + 4;
         }
 
         let active_short = self.agent_hub.active_provider.short_name();
@@ -6512,5 +6827,79 @@ mod session_list_tests {
         assert!(expanded
             .iter()
             .any(|row| matches!(row, SessionListRow::Session(0))));
+    }
+
+    #[test]
+    fn quota_strip_renders_only_for_official_channel_and_hides_for_third_party() {
+        use crate::canvas::{Rect, SurfaceCanvas};
+        use crate::ide_state::{HitAction, IdeApplicationState};
+        use ide_agent_hub::{
+            now_unix_secs, AgentProviderKind, CliChannelKind, ProviderQuotaInfo, QuotaWindow,
+            QuotaWindowKind,
+        };
+
+        let mut state = IdeApplicationState::new(std::env::temp_dir());
+        let mut canvas = SurfaceCanvas::new(1280, 800);
+        let rect = Rect::new(820, 40, 440, 720);
+        state.right_pane_rect = rect;
+        state.agent_hub.active_provider = AgentProviderKind::GoogleAntigravityAcp;
+
+        // 1. 官方渠道 + 有效额度窗口 -> 渲染额度条与刷新按钮
+        if let Some(reg) = state
+            .agent_hub
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == AgentProviderKind::GoogleAntigravityAcp)
+        {
+            reg.available = true;
+            reg.channel_kind = CliChannelKind::Official;
+            reg.quota = Some(ProviderQuotaInfo {
+                channel: CliChannelKind::Official,
+                plan_label: None,
+                windows: vec![
+                    QuotaWindow {
+                        group_name: Some("Gemini Models".to_string()),
+                        group_models_hint: Some("Gemini 4".to_string()),
+                        kind: QuotaWindowKind::Hourly(5),
+                        remaining_percent: 96.0,
+                        reset_at_unix_secs: Some(now_unix_secs() + 3600),
+                    },
+                    QuotaWindow {
+                        group_name: Some("Gemini Models".to_string()),
+                        group_models_hint: Some("Gemini 4".to_string()),
+                        kind: QuotaWindowKind::Weekly,
+                        remaining_percent: 32.0,
+                        reset_at_unix_secs: Some(now_unix_secs() + 86_400),
+                    },
+                ],
+                updated_at_unix_secs: now_unix_secs(),
+            });
+        }
+        state.hit_regions.clear();
+        state.render_right_agent_hub(&mut canvas, rect);
+        assert!(state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::RefreshAgentQuotas)));
+
+        // 同时验证工具切换弹窗与总览弹窗渲染不崩溃
+        state.render_agent_provider_popup(&mut canvas);
+        state.render_ai_config_modal(&mut canvas, 1280, 800);
+
+        // 2. 切换为第三方 API -> 即使存在窗口也绝不渲染额度条
+        if let Some(reg) = state
+            .agent_hub
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == AgentProviderKind::GoogleAntigravityAcp)
+        {
+            reg.channel_kind = CliChannelKind::ThirdPartyApi;
+        }
+        state.hit_regions.clear();
+        state.render_right_agent_hub(&mut canvas, rect);
+        assert!(!state
+            .hit_regions
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::RefreshAgentQuotas)));
     }
 }

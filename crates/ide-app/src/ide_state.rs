@@ -1060,6 +1060,7 @@ pub enum HitAction {
     ToggleAgentFastMode,
     CycleAgentReasoningEffort,
     RefreshLocalCliAgents,
+    RefreshAgentQuotas,
     ToggleAgentModePopup,
     SelectAgentMode(AgentWorkbenchMode),
     ToggleAttachActiveContext,
@@ -1260,6 +1261,9 @@ pub enum HitAction {
     DatabaseOpenEditConnection(usize),
     DatabaseDeleteConnection(usize),
     DatabaseTestConnection,
+    DatabaseModalTestConnection,
+    DatabaseScanSources,
+    DatabaseToggleProfileSwitcher,
     DatabaseOpenAddRow,
     DatabaseConfirmDeleteSelectedRow,
     DatabaseOpenNewTable,
@@ -5466,6 +5470,10 @@ impl IdeApplicationState {
                     if self.db_explorer.profiles.is_empty() {
                         self.db_explorer
                             .discover_workspace_databases(&self.workspace_root);
+                    }
+                    if !self.db_explorer.runtime_discovered {
+                        self.db_explorer
+                            .discover_runtime_databases_async(self.wakeup_handle());
                     }
                     if self.db_explorer.tables.is_empty() && !self.db_explorer.is_running {
                         self.db_explorer.refresh_tables(self.wakeup_handle());
@@ -12833,6 +12841,7 @@ impl IdeApplicationState {
             self.mobile_popup_open = false;
             self.project_popup_open = false;
             self.more_menu_popup_open = false;
+            self.db_explorer.show_profile_switcher = false;
             self.symbol_nav_popup = None;
             self.context_menu = None;
             if self.focus == FocusTarget::ImagePreviewModal {
@@ -12841,6 +12850,16 @@ impl IdeApplicationState {
             return;
         };
 
+        if !matches!(
+            &act,
+            HitAction::DatabaseToggleProfileSwitcher
+                | HitAction::DatabaseSelectProfile(_)
+                | HitAction::DatabaseScanSources
+                | HitAction::DatabaseOpenAddConnection
+                | HitAction::DatabaseOpenEditConnection(_)
+        ) {
+            self.db_explorer.show_profile_switcher = false;
+        }
         if !matches!(&act, HitAction::TriggerContextMenuAction(_)) {
             self.context_menu = None;
         }
@@ -12862,7 +12881,8 @@ impl IdeApplicationState {
             HitAction::ToggleAgentProviderPopup
             | HitAction::SelectAgentProvider(_)
             | HitAction::ToggleSmartDispatch
-            | HitAction::RefreshLocalCliAgents => {}
+            | HitAction::RefreshLocalCliAgents
+            | HitAction::RefreshAgentQuotas => {}
             _ => self.agent_provider_popup_open = false,
         }
         match &act {
@@ -13242,6 +13262,10 @@ impl IdeApplicationState {
                         if self.db_explorer.profiles.is_empty() {
                             self.db_explorer
                                 .discover_workspace_databases(&self.workspace_root);
+                        }
+                        if !self.db_explorer.runtime_discovered {
+                            self.db_explorer
+                                .discover_runtime_databases_async(self.wakeup_handle());
                         }
                         if self.db_explorer.tables.is_empty() && !self.db_explorer.is_running {
                             self.db_explorer.refresh_tables(self.wakeup_handle());
@@ -13774,6 +13798,7 @@ impl IdeApplicationState {
                 if self.agent_provider_popup_open {
                     self.close_agent_model_popup();
                     self.agent_mode_popup_open = false;
+                    self.agent_hub.maybe_refresh_stale_quotas();
                 }
             }
             HitAction::ToggleAgentModelPopup => {
@@ -13898,6 +13923,15 @@ impl IdeApplicationState {
                     self.agent_hub.active_provider.short_name()
                 );
                 self.save_global_settings();
+            }
+            HitAction::RefreshAgentQuotas => {
+                self.agent_hub.refresh_quotas();
+                self.status_notification = self
+                    .tr(
+                        "↻ 正在刷新官方渠道剩余额度...",
+                        "↻ Refreshing official CLI quotas...",
+                    )
+                    .to_string();
             }
             HitAction::ToggleAttachActiveContext => {
                 self.attach_active_context = !self.attach_active_context;
@@ -14267,6 +14301,7 @@ impl IdeApplicationState {
                 self.status_notification = "已停止当前 AI 生成".to_string();
             }
             HitAction::OpenAiConfigModal => {
+                self.agent_hub.maybe_refresh_stale_quotas();
                 self.open_ai_config_modal();
             }
             HitAction::FocusAiConfigField(fi) => {
@@ -14933,6 +14968,7 @@ impl IdeApplicationState {
                 self.project_tree.refresh();
             }
             HitAction::DatabaseSelectProfile(idx) => {
+                self.db_explorer.show_profile_switcher = false;
                 self.db_explorer.select_profile(idx, self.wakeup_handle());
             }
             HitAction::DatabaseExecuteQuery => {
@@ -15079,6 +15115,18 @@ impl IdeApplicationState {
             HitAction::DatabaseTestConnection => {
                 self.db_explorer.test_active_connection(self.wakeup_handle());
             }
+            HitAction::DatabaseModalTestConnection => {
+                self.db_explorer.test_modal_connection(self.wakeup_handle());
+            }
+            HitAction::DatabaseScanSources => {
+                self.db_explorer
+                    .discover_workspace_databases(&self.workspace_root);
+                self.db_explorer
+                    .discover_runtime_databases_async(self.wakeup_handle());
+            }
+            HitAction::DatabaseToggleProfileSwitcher => {
+                self.db_explorer.show_profile_switcher = !self.db_explorer.show_profile_switcher;
+            }
             HitAction::DatabaseOpenAddRow => {
                 if let Some(tbl) = self.db_explorer.active_table.clone() {
                     let cols = self
@@ -15196,15 +15244,7 @@ impl IdeApplicationState {
             HitAction::DatabaseModalSetEngine(kind) => {
                 if let Some(m) = self.db_explorer.modal.as_mut() {
                     m.conn_kind = kind;
-                    let def = match kind {
-                        DbEngineKind::Sqlite => "./app.db",
-                        DbEngineKind::Postgres => {
-                            "postgresql://postgres:postgres@localhost:5432/postgres"
-                        }
-                        DbEngineKind::Mysql => "mysql://root@localhost:3306/app",
-                        DbEngineKind::Redis => "redis://127.0.0.1:6379/0",
-                    };
-                    m.conn_target.set_text(def);
+                    m.conn_target.set_text(kind.default_uri_example());
                 }
             }
             HitAction::DatabaseModalToggleRowNull(idx) => {
@@ -17231,6 +17271,10 @@ impl IdeApplicationState {
                 self.render_database_modal(canvas, w, h);
             }
             _ => {}
+        }
+
+        if self.db_explorer.show_profile_switcher {
+            self.render_database_profile_switcher(canvas, w, h);
         }
 
         self.render_context_menu_popup(canvas, w, h);

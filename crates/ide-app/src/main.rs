@@ -4,6 +4,7 @@ mod agent_panel;
 mod all_in_one_ui;
 mod canvas;
 mod db_explorer;
+mod db_protocols;
 mod db_ui;
 mod external_open;
 mod ide_state;

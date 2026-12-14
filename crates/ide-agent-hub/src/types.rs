@@ -344,6 +344,280 @@ impl AgentWorkbenchMode {
     }
 }
 
+/// CLI 引擎连接的渠道类型（用于区分官方订阅渠道与第三方 API/代理）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CliChannelKind {
+    /// 官方订阅 / 官方账号渠道（支持并展示剩余额度）
+    Official,
+    /// 第三方 API / 自定义网关 / 云厂商通道（不展示额度）
+    ThirdPartyApi,
+    /// 未知或未登录
+    #[default]
+    Unknown,
+}
+
+/// 额度重置窗口类型（如 5 小时滚动窗口、周重置、月重置）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QuotaWindowKind {
+    /// 小时级滚动重置窗口（如 5 小时重置）
+    Hourly(u32),
+    /// 日重置
+    Daily,
+    /// 周重置（7 天）
+    Weekly,
+    /// 月度 / 账单周期重置
+    Monthly,
+    /// 其他周期
+    Other,
+}
+
+impl QuotaWindowKind {
+    pub fn sort_rank(&self) -> u8 {
+        match self {
+            Self::Hourly(_) => 0,
+            Self::Daily => 1,
+            Self::Weekly => 2,
+            Self::Monthly => 3,
+            Self::Other => 4,
+        }
+    }
+
+    pub fn short_label(&self, zh: bool) -> String {
+        match self {
+            Self::Hourly(h) => format!("{h}h"),
+            Self::Daily => {
+                if zh {
+                    "日".to_string()
+                } else {
+                    "1d".to_string()
+                }
+            }
+            Self::Weekly => {
+                if zh {
+                    "周".to_string()
+                } else {
+                    "7d".to_string()
+                }
+            }
+            Self::Monthly => {
+                if zh {
+                    "月".to_string()
+                } else {
+                    "30d".to_string()
+                }
+            }
+            Self::Other => {
+                if zh {
+                    "额".to_string()
+                } else {
+                    "Quota".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn reset_label(&self, zh: bool) -> String {
+        match self {
+            Self::Hourly(h) => {
+                if zh {
+                    format!("{h}小时重置")
+                } else {
+                    format!("{h}h reset")
+                }
+            }
+            Self::Daily => {
+                if zh {
+                    "日重置".to_string()
+                } else {
+                    "Daily reset".to_string()
+                }
+            }
+            Self::Weekly => {
+                if zh {
+                    "周重置".to_string()
+                } else {
+                    "Weekly reset".to_string()
+                }
+            }
+            Self::Monthly => {
+                if zh {
+                    "月重置".to_string()
+                } else {
+                    "Monthly reset".to_string()
+                }
+            }
+            Self::Other => {
+                if zh {
+                    "周期重置".to_string()
+                } else {
+                    "Cycle reset".to_string()
+                }
+            }
+        }
+    }
+}
+
+/// 单个重置周期内的剩余额度快照
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    /// 可选模型分组名（如 Antigravity 的 "Gemini Models" / "Claude and GPT models"）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// 该分组包含的模型说明（用于匹配当前选中模型）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_models_hint: Option<String>,
+    pub kind: QuotaWindowKind,
+    /// 剩余百分比 (0.0 ..= 100.0)
+    pub remaining_percent: f32,
+    /// 下次重置时间戳（Unix 秒，UTC）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix_secs: Option<i64>,
+}
+
+impl QuotaWindow {
+    pub fn remaining_pct_rounded(&self) -> u8 {
+        self.remaining_percent.clamp(0.0, 100.0).round() as u8
+    }
+
+    /// 格式化紧凑重置倒计时（如 `4h58m` / `3d6h` / `42m`）
+    pub fn format_reset_countdown(&self, now_unix_secs: i64, zh: bool) -> Option<String> {
+        let reset_at = self.reset_at_unix_secs?;
+        let delta = reset_at - now_unix_secs;
+        if delta <= 0 {
+            return Some(if zh {
+                "即将重置".to_string()
+            } else {
+                "soon".to_string()
+            });
+        }
+        let days = delta / 86_400;
+        let hours = (delta % 86_400) / 3_600;
+        let mins = (delta % 3_600) / 60;
+        if days > 0 {
+            if hours > 0 {
+                Some(format!("{days}d{hours}h"))
+            } else {
+                Some(format!("{days}d"))
+            }
+        } else if hours > 0 {
+            if mins > 0 {
+                Some(format!("{hours}h{mins:02}m"))
+            } else {
+                Some(format!("{hours}h"))
+            }
+        } else {
+            Some(format!("{}m", mins.max(1)))
+        }
+    }
+}
+
+/// 单个 CLI Provider 的官方渠道剩余额度信息
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ProviderQuotaInfo {
+    #[serde(default)]
+    pub channel: CliChannelKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<QuotaWindow>,
+    #[serde(default)]
+    pub updated_at_unix_secs: i64,
+}
+
+impl ProviderQuotaInfo {
+    pub fn is_official(&self) -> bool {
+        self.channel == CliChannelKind::Official
+    }
+
+    /// 仅当确认走官方渠道且存在有效额度窗口时返回 true（第三方 API 绝不展示）
+    pub fn should_display(&self) -> bool {
+        self.is_official() && !self.windows.is_empty()
+    }
+
+    /// 针对当前选中模型筛选最相关的额度窗口（如 Antigravity 区分 Gemini 组与 Claude/GPT 组），按短周期优先排序
+    pub fn windows_for_model(&self, active_model: &str) -> Vec<&QuotaWindow> {
+        if !self.should_display() {
+            return Vec::new();
+        }
+        let has_groups = self.windows.iter().any(|w| w.group_name.is_some());
+        let mut selected: Vec<&QuotaWindow> = if has_groups {
+            let model_low = active_model.trim().to_ascii_lowercase();
+            let wants_3p = model_low.contains("claude")
+                || model_low.contains("opus")
+                || model_low.contains("sonnet")
+                || model_low.contains("haiku")
+                || model_low.contains("gpt")
+                || model_low.contains("codex")
+                || model_low.contains("openai");
+            let wants_gemini = model_low.contains("gemini") || model_low.contains("orchestrator");
+
+            // 1. 先按组描述或模型名直接匹配
+            let mut matched: Vec<&QuotaWindow> = self
+                .windows
+                .iter()
+                .filter(|w| {
+                    let gname = w
+                        .group_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let hint = w
+                        .group_models_hint
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if wants_3p {
+                        gname.contains("claude")
+                            || gname.contains("gpt")
+                            || hint.contains("claude")
+                            || hint.contains("gpt")
+                    } else if wants_gemini {
+                        gname.contains("gemini") || hint.contains("gemini")
+                    } else {
+                        !model_low.is_empty() && (hint.contains(&model_low) || gname.contains(&model_low))
+                    }
+                })
+                .collect();
+
+            // 2. 若未能精确命中，取第一个分组
+            if matched.is_empty() {
+                let first_group = self.windows.first().and_then(|w| w.group_name.as_deref());
+                matched = self
+                    .windows
+                    .iter()
+                    .filter(|w| w.group_name.as_deref() == first_group)
+                    .collect();
+            }
+            matched
+        } else {
+            self.windows.iter().collect()
+        };
+
+        selected.sort_by_key(|w| w.kind.sort_rank());
+        selected
+    }
+
+    /// 返回所有分组及其窗口（用于总览弹窗展示全部额度分组）
+    pub fn grouped_windows(&self) -> Vec<(Option<&str>, Vec<&QuotaWindow>)> {
+        if !self.should_display() {
+            return Vec::new();
+        }
+        let mut groups: Vec<(Option<&str>, Vec<&QuotaWindow>)> = Vec::new();
+        for w in &self.windows {
+            let gname = w.group_name.as_deref();
+            if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == gname) {
+                list.push(w);
+            } else {
+                groups.push((gname, vec![w]));
+            }
+        }
+        for (_, list) in &mut groups {
+            list.sort_by_key(|w| w.kind.sort_rank());
+        }
+        groups
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRegistration {
     pub kind: AgentProviderKind,
@@ -360,6 +634,10 @@ pub struct AgentRegistration {
     pub supports_session_resume: bool,
     #[serde(default)]
     pub supports_checkpoint_rewind: bool,
+    #[serde(default)]
+    pub channel_kind: CliChannelKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<ProviderQuotaInfo>,
 }
 
 /// AI 编辑台在聊天流中直接产出的可执行代码补丁卡片

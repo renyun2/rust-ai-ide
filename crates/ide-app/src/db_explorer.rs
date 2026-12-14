@@ -28,17 +28,44 @@ pub enum DbEngineKind {
     Sqlite,
     Postgres,
     Mysql,
+    MariaDb,
     Redis,
+    MongoDb,
+    Mssql,
+    ClickHouse,
+    Oracle,
+    DuckDb,
 }
 
 #[allow(dead_code)]
 impl DbEngineKind {
+    pub fn all() -> &'static [DbEngineKind] {
+        &[
+            Self::Postgres,
+            Self::Mysql,
+            Self::MariaDb,
+            Self::Sqlite,
+            Self::Redis,
+            Self::MongoDb,
+            Self::Mssql,
+            Self::ClickHouse,
+            Self::Oracle,
+            Self::DuckDb,
+        ]
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Sqlite => "SQLite",
             Self::Postgres => "PostgreSQL",
             Self::Mysql => "MySQL",
+            Self::MariaDb => "MariaDB",
             Self::Redis => "Redis",
+            Self::MongoDb => "MongoDB",
+            Self::Mssql => "SQL Server",
+            Self::ClickHouse => "ClickHouse",
+            Self::Oracle => "Oracle",
+            Self::DuckDb => "DuckDB",
         }
     }
 
@@ -47,17 +74,50 @@ impl DbEngineKind {
             Self::Sqlite => "SQLite",
             Self::Postgres => "PG",
             Self::Mysql => "MySQL",
+            Self::MariaDb => "MariaDB",
             Self::Redis => "Redis",
+            Self::MongoDb => "Mongo",
+            Self::Mssql => "MSSQL",
+            Self::ClickHouse => "CH",
+            Self::Oracle => "Oracle",
+            Self::DuckDb => "DuckDB",
         }
     }
 
     pub fn default_port(&self) -> u16 {
         match self {
-            Self::Sqlite => 0,
+            Self::Sqlite | Self::DuckDb => 0,
             Self::Postgres => 5432,
-            Self::Mysql => 3306,
+            Self::Mysql | Self::MariaDb => 3306,
             Self::Redis => 6379,
+            Self::MongoDb => 27017,
+            Self::Mssql => 1433,
+            Self::ClickHouse => 8123,
+            Self::Oracle => 1521,
         }
+    }
+
+    pub fn default_uri_example(&self) -> &'static str {
+        match self {
+            Self::Sqlite => "./app.db",
+            Self::Postgres => "postgresql://postgres:postgres@localhost:5432/postgres",
+            Self::Mysql => "mysql://root:root@localhost:3306/app",
+            Self::MariaDb => "mariadb://root:root@localhost:3306/app",
+            Self::Redis => "redis://127.0.0.1:6379/0",
+            Self::MongoDb => "mongodb://localhost:27017/admin",
+            Self::Mssql => "mssql://sa:YourStrong!Passw0rd@localhost:1433/master",
+            Self::ClickHouse => "clickhouse://default@localhost:8123/default",
+            Self::Oracle => "oracle://system:oracle@localhost:1521/FREEPDB1",
+            Self::DuckDb => "./analytics.duckdb",
+        }
+    }
+
+    pub fn is_file_based(&self) -> bool {
+        matches!(self, Self::Sqlite | Self::DuckDb)
+    }
+
+    pub fn is_nosql(&self) -> bool {
+        matches!(self, Self::Redis | Self::MongoDb)
     }
 
     pub fn default_query(&self) -> &'static str {
@@ -68,22 +128,43 @@ impl DbEngineKind {
             Self::Postgres => {
                 "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name LIMIT 200;"
             }
-            Self::Mysql => "SHOW FULL TABLES;",
+            Self::Mysql | Self::MariaDb => "SHOW FULL TABLES;",
             Self::Redis => "SCAN 0 COUNT 100",
+            Self::MongoDb => "show collections",
+            Self::Mssql => {
+                "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES ORDER BY TABLE_NAME;"
+            }
+            Self::ClickHouse => {
+                "SELECT name, engine FROM system.tables WHERE database = currentDatabase() ORDER BY name LIMIT 200;"
+            }
+            Self::Oracle => {
+                "SELECT table_name, 'TABLE' AS table_type FROM user_tables UNION ALL SELECT view_name, 'VIEW' FROM user_views ORDER BY 1"
+            }
+            Self::DuckDb => {
+                "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main' ORDER BY table_name;"
+            }
         }
     }
 
     pub fn quote_ident(&self, ident: &str) -> String {
         match self {
-            Self::Mysql => format!("`{}`", ident.replace('`', "``")),
-            Self::Sqlite | Self::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
-            Self::Redis => ident.to_string(),
+            Self::Mysql | Self::MariaDb | Self::ClickHouse => {
+                format!("`{}`", ident.replace('`', "``"))
+            }
+            Self::Mssql => format!("[{}]", ident.replace(']', "]]")),
+            Self::Sqlite | Self::Postgres | Self::Oracle | Self::DuckDb => {
+                format!("\"{}\"", ident.replace('"', "\"\""))
+            }
+            Self::Redis | Self::MongoDb => ident.to_string(),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DbDiscoverySource {
+    DockerContainer,
+    PodmanContainer,
+    LocalService,
     WorkspaceFile,
     EnvFile,
     DockerCompose,
@@ -97,6 +178,9 @@ pub enum DbDiscoverySource {
 impl DbDiscoverySource {
     pub fn badge(&self) -> &'static str {
         match self {
+            Self::DockerContainer => "Docker",
+            Self::PodmanContainer => "Podman",
+            Self::LocalService => "Local",
             Self::WorkspaceFile => "File",
             Self::EnvFile => ".env",
             Self::DockerCompose => "Compose",
@@ -118,6 +202,8 @@ pub struct DbConnectionProfile {
     pub source: DbDiscoverySource,
     pub source_detail: String,
     pub docker_container: Option<String>,
+    pub container_runtime: Option<String>,
+    pub runtime_running: Option<bool>,
     pub is_custom: bool,
 }
 
@@ -131,6 +217,8 @@ impl Default for DbConnectionProfile {
             source: DbDiscoverySource::Custom,
             source_detail: String::new(),
             docker_container: None,
+            container_runtime: None,
+            runtime_running: None,
             is_custom: false,
         }
     }
@@ -140,6 +228,7 @@ impl Default for DbConnectionProfile {
 pub enum DbObjectKind {
     Table,
     View,
+    Collection,
     RedisKey,
 }
 
@@ -548,6 +637,8 @@ pub enum DbAsyncEvent {
 pub struct DatabaseExplorerState {
     pub profiles: Vec<DbConnectionProfile>,
     pub custom_profiles: Vec<DbConnectionProfile>,
+    pub workspace_profiles: Vec<DbConnectionProfile>,
+    pub runtime_profiles: Vec<DbConnectionProfile>,
     pub active_profile_idx: usize,
     pub tables: Vec<DbTableEntry>,
     pub expanded_tables: HashSet<String>,
@@ -580,12 +671,16 @@ pub struct DatabaseExplorerState {
     pub result_scroll_x: usize,
     pub structure_scroll: usize,
     pub is_running: bool,
+    pub is_discovering: bool,
+    pub runtime_discovered: bool,
+    pub show_profile_switcher: bool,
     pub last_result: Option<DbQueryResult>,
     pub connection_status: Option<(bool, String)>,
     pub modal: Option<DbModalState>,
 
     sandbox_db_path: PathBuf,
     rx: Option<mpsc::Receiver<DbAsyncEvent>>,
+    discovery_rx: Option<mpsc::Receiver<Vec<DbConnectionProfile>>>,
     last_workspace_root: Option<PathBuf>,
 }
 
@@ -600,6 +695,8 @@ impl Default for DatabaseExplorerState {
         Self {
             profiles: Vec::new(),
             custom_profiles: Vec::new(),
+            workspace_profiles: Vec::new(),
+            runtime_profiles: Vec::new(),
             active_profile_idx: 0,
             tables: Vec::new(),
             expanded_tables: HashSet::new(),
@@ -624,11 +721,15 @@ impl Default for DatabaseExplorerState {
             result_scroll_x: 0,
             structure_scroll: 0,
             is_running: false,
+            is_discovering: false,
+            runtime_discovered: false,
+            show_profile_switcher: false,
             last_result: None,
             connection_status: None,
             modal: None,
             sandbox_db_path,
             rx: None,
+            discovery_rx: None,
             last_workspace_root: None,
         }
     }
@@ -666,10 +767,34 @@ impl DatabaseExplorerState {
 
     pub fn discover_workspace_databases(&mut self, workspace_root: &Path) {
         self.last_workspace_root = Some(workspace_root.to_path_buf());
-        let prev_active_id = self.active_profile().map(|p| p.id.clone());
-
         let discovery = discover_project_databases(workspace_root);
         self.sql_files = discovery.sql_files;
+        self.workspace_profiles = discovery.profiles;
+        self.rebuild_merged_profiles();
+    }
+
+    pub fn discover_runtime_databases_async(
+        &mut self,
+        wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        if self.is_discovering {
+            return;
+        }
+        self.is_discovering = true;
+        self.runtime_discovered = true;
+        let (tx, rx) = mpsc::channel();
+        self.discovery_rx = Some(rx);
+        thread::spawn(move || {
+            let discovered = discover_runtime_databases();
+            let _ = tx.send(discovered);
+            if let Some(cb) = wakeup {
+                cb();
+            }
+        });
+    }
+
+    pub fn rebuild_merged_profiles(&mut self) {
+        let prev_active_id = self.active_profile().map(|p| p.id.clone());
 
         let mut merged: Vec<DbConnectionProfile> = Vec::new();
         let mut seen_keys: HashSet<(u8, String)> = HashSet::new();
@@ -683,16 +808,65 @@ impl DatabaseExplorerState {
             }
         };
 
-        for p in discovery.profiles {
-            push_unique(&mut merged, &mut seen_keys, p);
-        }
+        // 1. Custom user-saved connections first
         for cp in &self.custom_profiles {
             let mut p = cp.clone();
             p.is_custom = true;
             push_unique(&mut merged, &mut seen_keys, p);
         }
 
-        // Always keep an interactive SQLite sandbox so the explorer works out of the box
+        // 2. Workspace-discovered databases (.db, .duckdb, .env, docker-compose, Prisma, configs)
+        for p in &self.workspace_profiles {
+            push_unique(&mut merged, &mut seen_keys, p.clone());
+        }
+
+        // 3. Live Docker / Podman containers & local database services
+        for rp in &self.runtime_profiles {
+            // If a LocalService matches an already-known localhost port for the same engine, skip duplicate
+            if rp.source == DbDiscoverySource::LocalService {
+                let rp_parsed = parse_db_uri(rp.kind, &rp.target);
+                let already_port = merged.iter().any(|existing| {
+                    existing.kind == rp.kind
+                        && !existing.kind.is_file_based()
+                        && {
+                            let ep = parse_db_uri(existing.kind, &existing.target);
+                            is_local_host(&ep.host) && ep.port == rp_parsed.port
+                        }
+                });
+                if already_port {
+                    continue;
+                }
+            }
+            // If a live Docker/Podman container matches an existing compose/env profile on the same localhost port,
+            // enrich that profile's docker_container + runtime_running state, or add the container directly if distinct.
+            if matches!(
+                rp.source,
+                DbDiscoverySource::DockerContainer | DbDiscoverySource::PodmanContainer
+            ) {
+                let rp_parsed = parse_db_uri(rp.kind, &rp.target);
+                if let Some(existing) = merged.iter_mut().find(|e| {
+                    e.kind == rp.kind
+                        && ((e.docker_container.is_some()
+                            && e.docker_container == rp.docker_container)
+                            || (rp_parsed.port > 0 && {
+                                let ep = parse_db_uri(e.kind, &e.target);
+                                is_local_host(&ep.host) && ep.port == rp_parsed.port
+                            }))
+                }) {
+                    if existing.docker_container.is_none() {
+                        existing.docker_container = rp.docker_container.clone();
+                    }
+                    if existing.container_runtime.is_none() {
+                        existing.container_runtime = rp.container_runtime.clone();
+                    }
+                    existing.runtime_running = rp.runtime_running;
+                    continue;
+                }
+            }
+            push_unique(&mut merged, &mut seen_keys, rp.clone());
+        }
+
+        // 4. Always keep an interactive SQLite sandbox so the explorer works out of the box
         push_unique(
             &mut merged,
             &mut seen_keys,
@@ -704,6 +878,8 @@ impl DatabaseExplorerState {
                 source: DbDiscoverySource::Sandbox,
                 source_detail: "Local workspace sandbox".to_string(),
                 docker_container: None,
+                container_runtime: None,
+                runtime_running: Some(true),
                 is_custom: false,
             },
         );
@@ -778,6 +954,8 @@ impl DatabaseExplorerState {
             source: DbDiscoverySource::WorkspaceFile,
             source_detail: detail,
             docker_container: None,
+            container_runtime: None,
+            runtime_running: Some(true),
             is_custom: false,
         };
         self.profiles.insert(0, profile);
@@ -820,6 +998,8 @@ impl DatabaseExplorerState {
             source: DbDiscoverySource::Custom,
             source_detail: "User connection".to_string(),
             docker_container,
+            container_runtime: None,
+            runtime_running: None,
             is_custom: true,
         };
         if let Some(idx) = edit_idx {
@@ -860,6 +1040,55 @@ impl DatabaseExplorerState {
             return;
         };
         profile.target = self.effective_target(&profile);
+        self.is_running = true;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let (ok, message) = test_connection_blocking(&profile);
+            let _ = tx.send(DbAsyncEvent::ConnectionTested {
+                profile_id: profile.id,
+                ok,
+                message,
+            });
+            if let Some(cb) = wakeup {
+                cb();
+            }
+        });
+    }
+
+    pub fn test_modal_connection(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let target = modal.conn_target.as_str().trim().to_string();
+        if target.is_empty() {
+            modal.status_msg = "Connection target / URI cannot be empty.".to_string();
+            modal.status_is_error = true;
+            return;
+        }
+        let docker_raw = modal.conn_docker.as_str().trim().to_string();
+        let profile = DbConnectionProfile {
+            id: "__modal_test__".to_string(),
+            name: modal.conn_name.as_str().trim().to_string(),
+            kind: modal.conn_kind,
+            target: if modal.conn_kind == DbEngineKind::Sqlite && target == ":memory:" {
+                self.sandbox_db_path.to_string_lossy().to_string()
+            } else {
+                target
+            },
+            source: DbDiscoverySource::Custom,
+            source_detail: "Connection test".to_string(),
+            docker_container: if docker_raw.is_empty() {
+                None
+            } else {
+                Some(docker_raw)
+            },
+            container_runtime: None,
+            runtime_running: None,
+            is_custom: true,
+        };
+        modal.status_msg = "Testing connection...".to_string();
+        modal.status_is_error = false;
         self.is_running = true;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -1331,10 +1560,13 @@ impl DatabaseExplorerState {
             return;
         };
         self.modal = None;
-        let sql = if profile.kind == DbEngineKind::Redis {
-            format!("DEL {}", quote_redis_arg(table))
-        } else {
-            format!("DROP TABLE {};", profile.kind.quote_ident(table))
+        let sql = match profile.kind {
+            DbEngineKind::Redis => format!("DEL {}", quote_redis_arg(table)),
+            DbEngineKind::MongoDb => format!(
+                "{{\"drop\":{}}}",
+                serde_json::to_string(table).unwrap_or_else(|_| format!("\"{table}\""))
+            ),
+            _ => format!("DROP TABLE {};", profile.kind.quote_ident(table)),
         };
         if self.active_table.as_deref() == Some(table) {
             self.active_table = None;
@@ -1355,10 +1587,22 @@ impl DatabaseExplorerState {
         self.modal = None;
         let sql = match profile.kind {
             DbEngineKind::Sqlite => format!("DELETE FROM {};", profile.kind.quote_ident(table)),
-            DbEngineKind::Postgres | DbEngineKind::Mysql => {
+            DbEngineKind::Postgres
+            | DbEngineKind::Mysql
+            | DbEngineKind::MariaDb
+            | DbEngineKind::Mssql
+            | DbEngineKind::ClickHouse
+            | DbEngineKind::Oracle
+            | DbEngineKind::DuckDb => {
                 format!("TRUNCATE TABLE {};", profile.kind.quote_ident(table))
             }
             DbEngineKind::Redis => format!("DEL {}", quote_redis_arg(table)),
+            DbEngineKind::MongoDb => {
+                format!(
+                    "{{\"delete\":{},\"deletes\":[{{\"q\":{{}},\"limit\":0}}]}}",
+                    serde_json::to_string(table).unwrap_or_else(|_| format!("\"{table}\""))
+                )
+            }
         };
         self.set_query_text(&sql);
         self.execute_raw_sql(sql, Some(table.to_string()), false, wakeup);
@@ -1373,11 +1617,23 @@ impl DatabaseExplorerState {
     }
 
     pub fn poll_updates(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) -> bool {
+        let mut any = false;
+
+        if let Some(drx) = &self.discovery_rx {
+            if let Ok(found) = drx.try_recv() {
+                self.is_discovering = false;
+                self.discovery_rx = None;
+                self.runtime_profiles = found;
+                self.rebuild_merged_profiles();
+                any = true;
+            }
+        }
+
         let Some(rx) = &self.rx else {
-            return false;
+            return any;
         };
         let Ok(ev) = rx.try_recv() else {
-            return false;
+            return any;
         };
         self.is_running = false;
         self.rx = None;
@@ -1395,7 +1651,7 @@ impl DatabaseExplorerState {
                         self.tables = tables;
                         self.connection_status = Some((
                             true,
-                            format!("{} table(s) ({}ms)", self.tables.len(), result.duration_ms),
+                            format!("{} object(s) ({}ms)", self.tables.len(), result.duration_ms),
                         ));
                         // If no table selected yet and we found tables, inspect first automatically
                         if self.active_table.is_none() {
@@ -1456,7 +1712,12 @@ impl DatabaseExplorerState {
                 ok,
                 message,
             } => {
-                if active_id.as_deref() == Some(profile_id.as_str()) {
+                if profile_id == "__modal_test__" {
+                    if let Some(m) = self.modal.as_mut() {
+                        m.status_msg = message;
+                        m.status_is_error = !ok;
+                    }
+                } else if active_id.as_deref() == Some(profile_id.as_str()) {
                     self.connection_status = Some((ok, message.clone()));
                     if let Some(m) = self.modal.as_mut() {
                         m.status_msg = message;
@@ -1492,10 +1753,628 @@ pub fn is_sqlite_file_path(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if matches!(ext.as_str(), "db" | "sqlite" | "sqlite3" | "db3" | "s3db") {
-        return true;
+    matches!(ext.as_str(), "db" | "sqlite" | "sqlite3" | "db3" | "s3db")
+}
+
+pub fn is_duckdb_file_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "duckdb" | "ddb")
+}
+
+// ============================================================================
+// Live Runtime Discovery (Docker / Podman Containers & Local DB Services)
+// ============================================================================
+
+pub fn discover_runtime_databases() -> Vec<DbConnectionProfile> {
+    let mut found = Vec::new();
+    found.extend(discover_container_databases_with_cmd("docker"));
+    found.extend(discover_container_databases_with_cmd("podman"));
+
+    // Sort: running containers first, then by name
+    found.sort_by(|a, b| {
+        let ra = a.runtime_running.unwrap_or(false);
+        let rb = b.runtime_running.unwrap_or(false);
+        rb.cmp(&ra).then_with(|| a.name.cmp(&b.name))
+    });
+
+    // Probe local native listening ports not already covered by container discovery
+    let claimed_ports: HashSet<(u8, u16)> = found
+        .iter()
+        .filter(|p| p.runtime_running.unwrap_or(false))
+        .filter_map(|p| {
+            let parsed = parse_db_uri(p.kind, &p.target);
+            if parsed.port > 0 && is_local_host(&parsed.host) {
+                Some((engine_key(p.kind), parsed.port))
+            } else {
+                None
+            }
+        })
+        .collect();
+    found.extend(discover_local_db_services(&claimed_ports));
+    found
+}
+
+fn discover_container_databases_with_cmd(runtime_cmd: &str) -> Vec<DbConnectionProfile> {
+    let mut ps_cmd = Command::new(runtime_cmd);
+    ps_cmd
+        .args(["ps", "-a", "--format", "{{.ID}}"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        ps_cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    false
+    let Ok(ps_out) = ps_cmd.output() else {
+        return Vec::new();
+    };
+    if !ps_out.status.success() {
+        return Vec::new();
+    }
+    let ids: Vec<String> = String::from_utf8_lossy(&ps_out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+
+    let mut insp_cmd = Command::new(runtime_cmd);
+    insp_cmd.arg("inspect");
+    for id in &ids {
+        insp_cmd.arg(id);
+    }
+    insp_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        insp_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(insp_out) = insp_cmd.output() else {
+        return Vec::new();
+    };
+    if !insp_out.status.success() {
+        return Vec::new();
+    }
+    let raw_json = String::from_utf8_lossy(&insp_out.stdout);
+    parse_docker_inspect_json(&raw_json, runtime_cmd)
+}
+
+pub fn parse_docker_inspect_json(raw_json: &str, runtime_cmd: &str) -> Vec<DbConnectionProfile> {
+    let Ok(serde_json::Value::Array(containers)) = serde_json::from_str::<serde_json::Value>(raw_json)
+    else {
+        return Vec::new();
+    };
+    let source = if runtime_cmd.eq_ignore_ascii_case("podman") {
+        DbDiscoverySource::PodmanContainer
+    } else {
+        DbDiscoverySource::DockerContainer
+    };
+
+    let mut out = Vec::new();
+    for item in containers {
+        let cname = item
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .trim()
+            .to_string();
+        if cname.is_empty() {
+            continue;
+        }
+        let image = item
+            .get("Config")
+            .and_then(|c| c.get("Image"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let running = item
+            .get("State")
+            .and_then(|s| s.get("Running"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let state_status = item
+            .get("State")
+            .and_then(|s| s.get("Status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(if running { "running" } else { "exited" });
+
+        // Collect Config.Env into map
+        let mut env: HashMap<String, String> = HashMap::new();
+        if let Some(arr) = item
+            .get("Config")
+            .and_then(|c| c.get("Env"))
+            .and_then(|e| e.as_array())
+        {
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    if let Some((k, v)) = s.split_once('=') {
+                        env.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+
+        // Collect Config.Cmd
+        let cmd_args: Vec<String> = item
+            .get("Config")
+            .and_then(|c| c.get("Cmd"))
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Collect port mappings: container_port -> first host_port
+        let mut mapped_ports: HashMap<u16, u16> = HashMap::new();
+        let mut exposed_ports: HashSet<u16> = HashSet::new();
+        if let Some(ports_obj) = item
+            .get("NetworkSettings")
+            .and_then(|n| n.get("Ports"))
+            .and_then(|p| p.as_object())
+        {
+            for (k, v) in ports_obj {
+                if let Some(cport) = k.split('/').next().and_then(|s| s.parse::<u16>().ok()) {
+                    exposed_ports.insert(cport);
+                    if let Some(arr) = v.as_array() {
+                        if let Some(hp) = arr
+                            .first()
+                            .and_then(|b| b.get("HostPort"))
+                            .and_then(|p| p.as_str())
+                            .and_then(|s| s.parse::<u16>().ok())
+                        {
+                            mapped_ports.insert(cport, hp);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(exp_obj) = item
+            .get("Config")
+            .and_then(|c| c.get("ExposedPorts"))
+            .and_then(|p| p.as_object())
+        {
+            for k in exp_obj.keys() {
+                if let Some(cport) = k.split('/').next().and_then(|s| s.parse::<u16>().ok()) {
+                    exposed_ports.insert(cport);
+                }
+            }
+        }
+
+        let Some(kind) = classify_docker_container(&image, &cname, &env, &exposed_ports) else {
+            continue;
+        };
+
+        let container_port = match kind {
+            DbEngineKind::ClickHouse => {
+                if mapped_ports.contains_key(&8123) || exposed_ports.contains(&8123) {
+                    8123
+                } else {
+                    9000
+                }
+            }
+            _ => kind.default_port(),
+        };
+        let host_port = mapped_ports.get(&container_port).copied();
+        let port_str = host_port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "0".to_string());
+
+        let (uri, port_badge) = match kind {
+            DbEngineKind::Postgres => {
+                let user = env
+                    .get("POSTGRES_USER")
+                    .or_else(|| env.get("PGUSER"))
+                    .cloned()
+                    .unwrap_or_else(|| "postgres".to_string());
+                let pass = env
+                    .get("POSTGRES_PASSWORD")
+                    .or_else(|| env.get("PGPASSWORD"))
+                    .cloned()
+                    .unwrap_or_default();
+                let db = env
+                    .get("POSTGRES_DB")
+                    .or_else(|| env.get("PGDATABASE"))
+                    .cloned()
+                    .unwrap_or_else(|| user.clone());
+                let u = if host_port.is_some() {
+                    format_uri("postgresql", &user, &pass, "127.0.0.1", &port_str, &db)
+                } else {
+                    format_uri("postgresql", &user, &pass, &cname, "0", &db)
+                };
+                (u, host_port.map(|p| format!(":{p}")).unwrap_or_else(|| "exec".to_string()))
+            }
+            DbEngineKind::MariaDb | DbEngineKind::Mysql => {
+                let scheme = if kind == DbEngineKind::MariaDb {
+                    "mariadb"
+                } else {
+                    "mysql"
+                };
+                let user = env
+                    .get("MARIADB_USER")
+                    .or_else(|| env.get("MYSQL_USER"))
+                    .cloned()
+                    .unwrap_or_else(|| "root".to_string());
+                let pass = env
+                    .get("MARIADB_PASSWORD")
+                    .or_else(|| env.get("MYSQL_PASSWORD"))
+                    .or_else(|| env.get("MARIADB_ROOT_PASSWORD"))
+                    .or_else(|| env.get("MYSQL_ROOT_PASSWORD"))
+                    .cloned()
+                    .unwrap_or_default();
+                let db = env
+                    .get("MARIADB_DATABASE")
+                    .or_else(|| env.get("MYSQL_DATABASE"))
+                    .cloned()
+                    .unwrap_or_default();
+                let u = if host_port.is_some() {
+                    format_uri(scheme, &user, &pass, "127.0.0.1", &port_str, &db)
+                } else {
+                    format_uri(scheme, &user, &pass, &cname, "0", &db)
+                };
+                (u, host_port.map(|p| format!(":{p}")).unwrap_or_else(|| "exec".to_string()))
+            }
+            DbEngineKind::Redis => {
+                let mut pass = env
+                    .get("REDIS_PASSWORD")
+                    .or_else(|| env.get("VALKEY_PASSWORD"))
+                    .cloned()
+                    .unwrap_or_default();
+                if pass.is_empty() {
+                    for w in cmd_args.windows(2) {
+                        if w[0] == "--requirepass" {
+                            pass = w[1].clone();
+                            break;
+                        }
+                    }
+                }
+                let u = if host_port.is_some() {
+                    format_uri("redis", "", &pass, "127.0.0.1", &port_str, "0")
+                } else {
+                    format_uri("redis", "", &pass, &cname, "0", "0")
+                };
+                (u, host_port.map(|p| format!(":{p}")).unwrap_or_else(|| "exec".to_string()))
+            }
+            DbEngineKind::MongoDb => {
+                let user = env
+                    .get("MONGO_INITDB_ROOT_USERNAME")
+                    .cloned()
+                    .unwrap_or_default();
+                let pass = env
+                    .get("MONGO_INITDB_ROOT_PASSWORD")
+                    .cloned()
+                    .unwrap_or_default();
+                let db = env
+                    .get("MONGO_INITDB_DATABASE")
+                    .cloned()
+                    .unwrap_or_else(|| "admin".to_string());
+                let u = if host_port.is_some() {
+                    format_uri("mongodb", &user, &pass, "127.0.0.1", &port_str, &db)
+                } else {
+                    format_uri("mongodb", &user, &pass, &cname, "0", &db)
+                };
+                (u, host_port.map(|p| format!(":{p}")).unwrap_or_else(|| "exec".to_string()))
+            }
+            DbEngineKind::Mssql => {
+                let pass = env
+                    .get("MSSQL_SA_PASSWORD")
+                    .or_else(|| env.get("SA_PASSWORD"))
+                    .cloned()
+                    .unwrap_or_default();
+                let db = env
+                    .get("MSSQL_DB")
+                    .cloned()
+                    .unwrap_or_else(|| "master".to_string());
+                let u = if host_port.is_some() {
+                    format_uri("mssql", "sa", &pass, "127.0.0.1", &port_str, &db)
+                } else {
+                    format_uri("mssql", "sa", &pass, &cname, "0", &db)
+                };
+                (u, host_port.map(|p| format!(":{p}")).unwrap_or_else(|| "exec".to_string()))
+            }
+            DbEngineKind::ClickHouse => {
+                let user = env
+                    .get("CLICKHOUSE_USER")
+                    .cloned()
+                    .unwrap_or_else(|| "default".to_string());
+                let pass = env.get("CLICKHOUSE_PASSWORD").cloned().unwrap_or_default();
+                let db = env
+                    .get("CLICKHOUSE_DB")
+                    .cloned()
+                    .unwrap_or_else(|| "default".to_string());
+                let u = if host_port.is_some() {
+                    format_uri("clickhouse", &user, &pass, "127.0.0.1", &port_str, &db)
+                } else {
+                    format_uri("clickhouse", &user, &pass, &cname, "0", &db)
+                };
+                (u, host_port.map(|p| format!(":{p}")).unwrap_or_else(|| "exec".to_string()))
+            }
+            DbEngineKind::Oracle => {
+                let user = env
+                    .get("APP_USER")
+                    .cloned()
+                    .unwrap_or_else(|| "system".to_string());
+                let pass = env
+                    .get("ORACLE_PASSWORD")
+                    .or_else(|| env.get("ORACLE_PWD"))
+                    .or_else(|| env.get("APP_USER_PASSWORD"))
+                    .cloned()
+                    .unwrap_or_default();
+                let db = env
+                    .get("ORACLE_DATABASE")
+                    .or_else(|| env.get("ORACLE_PDB"))
+                    .cloned()
+                    .unwrap_or_else(|| "FREEPDB1".to_string());
+                let u = if host_port.is_some() {
+                    format_uri("oracle", &user, &pass, "127.0.0.1", &port_str, &db)
+                } else {
+                    format_uri("oracle", &user, &pass, &cname, "0", &db)
+                };
+                (u, host_port.map(|p| format!(":{p}")).unwrap_or_else(|| "exec".to_string()))
+            }
+            DbEngineKind::Sqlite | DbEngineKind::DuckDb => continue,
+        };
+
+        let status_tag = if running {
+            format!("Up · {port_badge}")
+        } else {
+            state_status.to_string()
+        };
+        out.push(DbConnectionProfile {
+            id: format!("{runtime_cmd}:{cname}:{uri}"),
+            name: format!("{cname} ({port_badge})"),
+            kind,
+            target: uri,
+            source,
+            source_detail: format!("{image} · {status_tag}"),
+            docker_container: Some(cname),
+            container_runtime: Some(runtime_cmd.to_string()),
+            runtime_running: Some(running),
+            is_custom: false,
+        });
+    }
+    out
+}
+
+fn classify_docker_container(
+    image: &str,
+    container_name: &str,
+    env: &HashMap<String, String>,
+    exposed_ports: &HashSet<u16>,
+) -> Option<DbEngineKind> {
+    let img = image.to_ascii_lowercase();
+    let cname = container_name.to_ascii_lowercase();
+
+    // Exclude obvious tunnel/proxy/UI containers even if name contains db
+    if img.contains("pgadmin")
+        || img.contains("phpmyadmin")
+        || img.contains("adminer")
+        || img.contains("mongo-express")
+        || img.contains("redis-commander")
+        || img.contains("redisinsight")
+        || img.contains("db-tunnel")
+    {
+        return None;
+    }
+
+    // Signal 1: Image name
+    if img.contains("postgres")
+        || img.contains("postgis")
+        || img.contains("timescale")
+        || img.contains("pgvector")
+        || img.contains("cockroach")
+        || img.contains("citus")
+        || img.contains("paradedb")
+    {
+        return Some(DbEngineKind::Postgres);
+    }
+    if img.contains("mariadb") {
+        return Some(DbEngineKind::MariaDb);
+    }
+    if img.contains("mysql")
+        || img.contains("percona")
+        || img.contains("tidb")
+        || img.contains("oceanbase")
+    {
+        return Some(DbEngineKind::Mysql);
+    }
+    if img.contains("redis")
+        || img.contains("valkey")
+        || img.contains("keydb")
+        || img.contains("dragonfly")
+        || img.contains("kvrocks")
+    {
+        return Some(DbEngineKind::Redis);
+    }
+    if img.contains("mongo") || img.contains("ferretdb") {
+        return Some(DbEngineKind::MongoDb);
+    }
+    if img.contains("mssql") || img.contains("sqlserver") || img.contains("azure-sql-edge") {
+        return Some(DbEngineKind::Mssql);
+    }
+    if img.contains("clickhouse") {
+        return Some(DbEngineKind::ClickHouse);
+    }
+    if img.contains("oracle") && !img.contains("oraclelinux") {
+        return Some(DbEngineKind::Oracle);
+    }
+
+    // Signal 2 & 3: Custom/private-registry DB images (avoid false positives on web/API app containers
+    // that receive DB client credentials via env vars like `MYSQL_DATABASE` + `MYSQL_HOST`)
+    let looks_like_app = img.contains("node")
+        || img.contains("python")
+        || img.contains("nginx")
+        || img.contains("caddy")
+        || img.contains("traefik")
+        || img.contains("api")
+        || img.contains("backend")
+        || img.contains("frontend")
+        || img.contains("worker")
+        || img.contains("web")
+        || img.contains("gateway")
+        || cname.contains("-api")
+        || cname.contains("_api")
+        || cname.contains("backend")
+        || cname.contains("frontend");
+    if looks_like_app {
+        return None;
+    }
+
+    let has_client_host_var = env.contains_key("MYSQL_HOST")
+        || env.contains_key("POSTGRES_HOST")
+        || env.contains_key("PGHOST")
+        || env.contains_key("DB_HOST")
+        || env.contains_key("DATABASE_URL")
+        || env.contains_key("REDIS_HOST")
+        || env.contains_key("MONGO_HOST")
+        || env.contains_key("MONGODB_URI");
+
+    if !has_client_host_var {
+        if (env.contains_key("POSTGRES_PASSWORD")
+            || env.contains_key("POSTGRES_DB")
+            || env.contains_key("POSTGRES_USER"))
+            && (exposed_ports.is_empty() || exposed_ports.contains(&5432))
+        {
+            return Some(DbEngineKind::Postgres);
+        }
+        if (env.contains_key("MARIADB_ROOT_PASSWORD")
+            || env.contains_key("MARIADB_DATABASE")
+            || env.contains_key("MARIADB_PASSWORD"))
+            && (exposed_ports.is_empty() || exposed_ports.contains(&3306))
+        {
+            return Some(DbEngineKind::MariaDb);
+        }
+        if (env.contains_key("MYSQL_ROOT_PASSWORD")
+            || env.contains_key("MYSQL_DATABASE")
+            || env.contains_key("MYSQL_PASSWORD"))
+            && (exposed_ports.is_empty() || exposed_ports.contains(&3306))
+        {
+            return Some(DbEngineKind::Mysql);
+        }
+        if (env.contains_key("MONGO_INITDB_ROOT_USERNAME")
+            || env.contains_key("MONGO_INITDB_DATABASE"))
+            && (exposed_ports.is_empty() || exposed_ports.contains(&27017))
+        {
+            return Some(DbEngineKind::MongoDb);
+        }
+        if (env.contains_key("MSSQL_SA_PASSWORD") || env.contains_key("SA_PASSWORD"))
+            && (exposed_ports.is_empty() || exposed_ports.contains(&1433))
+        {
+            return Some(DbEngineKind::Mssql);
+        }
+        if (env.contains_key("CLICKHOUSE_DB") || env.contains_key("CLICKHOUSE_USER"))
+            && (exposed_ports.is_empty()
+                || exposed_ports.contains(&8123)
+                || exposed_ports.contains(&9000))
+        {
+            return Some(DbEngineKind::ClickHouse);
+        }
+        if (env.contains_key("ORACLE_PASSWORD") || env.contains_key("ORACLE_PWD"))
+            && (exposed_ports.is_empty() || exposed_ports.contains(&1521))
+        {
+            return Some(DbEngineKind::Oracle);
+        }
+    }
+
+    // Signal 3: Well-known DB exposed ports
+    if exposed_ports.contains(&5432) {
+        return Some(DbEngineKind::Postgres);
+    }
+    if exposed_ports.contains(&3306) {
+        return Some(if cname.contains("maria") {
+            DbEngineKind::MariaDb
+        } else {
+            DbEngineKind::Mysql
+        });
+    }
+    if exposed_ports.contains(&6379) {
+        return Some(DbEngineKind::Redis);
+    }
+    if exposed_ports.contains(&27017) {
+        return Some(DbEngineKind::MongoDb);
+    }
+    if exposed_ports.contains(&1433) {
+        return Some(DbEngineKind::Mssql);
+    }
+    if exposed_ports.contains(&8123) {
+        return Some(DbEngineKind::ClickHouse);
+    }
+    if exposed_ports.contains(&1521) {
+        return Some(DbEngineKind::Oracle);
+    }
+    None
+}
+
+fn is_local_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
+}
+
+fn discover_local_db_services(claimed_ports: &HashSet<(u8, u16)>) -> Vec<DbConnectionProfile> {
+    let candidates: &[(DbEngineKind, u16, &str)] = &[
+        (DbEngineKind::Postgres, 5432, "postgresql://postgres@127.0.0.1:5432/postgres"),
+        (DbEngineKind::Mysql, 3306, "mysql://root@127.0.0.1:3306"),
+        (DbEngineKind::Redis, 6379, "redis://127.0.0.1:6379/0"),
+        (DbEngineKind::MongoDb, 27017, "mongodb://127.0.0.1:27017/admin"),
+        (DbEngineKind::Mssql, 1433, "mssql://sa@127.0.0.1:1433/master"),
+        (DbEngineKind::ClickHouse, 8123, "clickhouse://default@127.0.0.1:8123/default"),
+        (DbEngineKind::Oracle, 1521, "oracle://system@127.0.0.1:1521/FREEPDB1"),
+    ];
+    let mut handles = Vec::new();
+    for &(kind, port, default_uri) in candidates {
+        if claimed_ports.contains(&(engine_key(kind), port)) {
+            continue;
+        }
+        if kind == DbEngineKind::Mysql
+            && claimed_ports.contains(&(engine_key(DbEngineKind::MariaDb), port))
+        {
+            continue;
+        }
+        handles.push(thread::spawn(move || {
+            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(90)).is_err() {
+                return None;
+            }
+            let mut detected_kind = kind;
+            let mut uri = default_uri.to_string();
+            let mut detail = format!("127.0.0.1:{port} (listening)");
+            if kind == DbEngineKind::Mysql {
+                if let Some(banner) = crate::db_protocols::probe_mysql_greeting_banner("127.0.0.1", port) {
+                    if banner.to_ascii_lowercase().contains("mariadb") {
+                        detected_kind = DbEngineKind::MariaDb;
+                        uri = format!("mariadb://root@127.0.0.1:{port}");
+                    }
+                    detail = format!("127.0.0.1:{port} · {banner}");
+                }
+            }
+            Some(DbConnectionProfile {
+                id: format!("local:{}:{port}", engine_key(detected_kind)),
+                name: format!("Local {} (:{port})", detected_kind.short_badge()),
+                kind: detected_kind,
+                target: uri,
+                source: DbDiscoverySource::LocalService,
+                source_detail: detail,
+                docker_container: None,
+                container_runtime: None,
+                runtime_running: Some(true),
+                is_custom: false,
+            })
+        }));
+    }
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(Some(p)) = h.join() {
+            out.push(p);
+        }
+    }
+    out
 }
 
 pub fn discover_project_databases(workspace_root: &Path) -> ProjectDbDiscovery {
@@ -1557,7 +2436,7 @@ pub fn discover_project_databases(workspace_root: &Path) -> ProjectDbDiscovery {
             }
             let rel = rel_display(workspace_root, &p);
 
-            // 1. SQLite files
+            // 1. SQLite & DuckDB files
             if is_sqlite_file_path(&p) {
                 out.profiles.push(DbConnectionProfile {
                     id: format!("sqlite:{}", p.display()),
@@ -1566,8 +2445,19 @@ pub fn discover_project_databases(workspace_root: &Path) -> ProjectDbDiscovery {
                     target: p.to_string_lossy().to_string(),
                     source: DbDiscoverySource::WorkspaceFile,
                     source_detail: rel,
-                    docker_container: None,
-                    is_custom: false,
+                    ..Default::default()
+                });
+                continue;
+            }
+            if is_duckdb_file_path(&p) {
+                out.profiles.push(DbConnectionProfile {
+                    id: format!("duckdb:{}", p.display()),
+                    name: fname.to_string(),
+                    kind: DbEngineKind::DuckDb,
+                    target: p.to_string_lossy().to_string(),
+                    source: DbDiscoverySource::WorkspaceFile,
+                    source_detail: rel,
+                    ..Default::default()
                 });
                 continue;
             }
@@ -1753,7 +2643,15 @@ fn parse_env_file_databases(
             || uk.contains("DB_URI")
             || uk.contains("POSTGRES")
             || uk.contains("MYSQL")
+            || uk.contains("MARIADB")
             || uk.contains("REDIS")
+            || uk.contains("VALKEY")
+            || uk.contains("MONGO")
+            || uk.contains("MSSQL")
+            || uk.contains("SQLSERVER")
+            || uk.contains("CLICKHOUSE")
+            || uk.contains("ORACLE")
+            || uk.contains("DUCKDB")
             || uk.contains("SQLITE")
             || uk.contains("DIRECT_URL");
         if !looks_like_db_key {
@@ -1769,8 +2667,7 @@ fn parse_env_file_databases(
                 target,
                 source: DbDiscoverySource::EnvFile,
                 source_detail: format!("{rel}: {k}"),
-                docker_container: None,
-                is_custom: false,
+                ..Default::default()
             });
         }
     }
@@ -1812,8 +2709,7 @@ fn parse_env_file_databases(
                 target: resolved,
                 source: DbDiscoverySource::EnvFile,
                 source_detail: format!("{rel}: DB_CONNECTION=sqlite"),
-                docker_container: None,
-                is_custom: false,
+                ..Default::default()
             });
         } else if drv.contains("postgres") || drv == "pgsql" || drv == "pg" {
             let p = port.unwrap_or_else(|| "5432".to_string());
@@ -1825,10 +2721,21 @@ fn parse_env_file_databases(
                 target: uri,
                 source: DbDiscoverySource::EnvFile,
                 source_detail: format!("{rel}: DB_HOST={host}"),
-                docker_container: None,
-                is_custom: false,
+                ..Default::default()
             });
-        } else if drv.contains("mysql") || drv.contains("mariadb") {
+        } else if drv.contains("mariadb") {
+            let p = port.unwrap_or_else(|| "3306".to_string());
+            let uri = format_uri("mariadb", &user, &pass, &host, &p, &db);
+            out.push(DbConnectionProfile {
+                id: format!("env-composite:{rel}:mariadb:{uri}"),
+                name: format!("MariaDB {} ({file_label})", if db.is_empty() { &host } else { &db }),
+                kind: DbEngineKind::MariaDb,
+                target: uri,
+                source: DbDiscoverySource::EnvFile,
+                source_detail: format!("{rel}: DB_HOST={host}"),
+                ..Default::default()
+            });
+        } else if drv.contains("mysql") {
             let p = port.unwrap_or_else(|| "3306".to_string());
             let uri = format_uri("mysql", &user, &pass, &host, &p, &db);
             out.push(DbConnectionProfile {
@@ -1838,8 +2745,43 @@ fn parse_env_file_databases(
                 target: uri,
                 source: DbDiscoverySource::EnvFile,
                 source_detail: format!("{rel}: DB_HOST={host}"),
-                docker_container: None,
-                is_custom: false,
+                ..Default::default()
+            });
+        } else if drv.contains("mongo") {
+            let p = port.unwrap_or_else(|| "27017".to_string());
+            let uri = format_uri("mongodb", &user, &pass, &host, &p, &db);
+            out.push(DbConnectionProfile {
+                id: format!("env-composite:{rel}:mongo:{uri}"),
+                name: format!("Mongo {} ({file_label})", if db.is_empty() { &host } else { &db }),
+                kind: DbEngineKind::MongoDb,
+                target: uri,
+                source: DbDiscoverySource::EnvFile,
+                source_detail: format!("{rel}: DB_HOST={host}"),
+                ..Default::default()
+            });
+        } else if drv.contains("mssql") || drv.contains("sqlsrv") || drv.contains("sqlserver") {
+            let p = port.unwrap_or_else(|| "1433".to_string());
+            let uri = format_uri("mssql", &user, &pass, &host, &p, &db);
+            out.push(DbConnectionProfile {
+                id: format!("env-composite:{rel}:mssql:{uri}"),
+                name: format!("MSSQL {} ({file_label})", if db.is_empty() { &host } else { &db }),
+                kind: DbEngineKind::Mssql,
+                target: uri,
+                source: DbDiscoverySource::EnvFile,
+                source_detail: format!("{rel}: DB_HOST={host}"),
+                ..Default::default()
+            });
+        } else if drv.contains("clickhouse") {
+            let p = port.unwrap_or_else(|| "8123".to_string());
+            let uri = format_uri("clickhouse", &user, &pass, &host, &p, &db);
+            out.push(DbConnectionProfile {
+                id: format!("env-composite:{rel}:ch:{uri}"),
+                name: format!("CH {} ({file_label})", if db.is_empty() { &host } else { &db }),
+                kind: DbEngineKind::ClickHouse,
+                target: uri,
+                source: DbDiscoverySource::EnvFile,
+                source_detail: format!("{rel}: DB_HOST={host}"),
+                ..Default::default()
             });
         }
     }
@@ -1864,8 +2806,7 @@ fn parse_env_file_databases(
                 target: uri,
                 source: DbDiscoverySource::EnvFile,
                 source_detail: format!("{rel}: REDIS_HOST"),
-                docker_container: None,
-                is_custom: false,
+                ..Default::default()
             });
         }
     }
@@ -1974,7 +2915,12 @@ fn parse_docker_compose_databases(
     for svc in services {
         let img = svc.image.to_ascii_lowercase();
         let cname = svc.container_name.clone().or_else(|| Some(svc.name.clone()));
-        if img.contains("postgres") || img.contains("postgis") || img.contains("timescale") {
+        if img.contains("postgres")
+            || img.contains("postgis")
+            || img.contains("timescale")
+            || img.contains("pgvector")
+            || img.contains("cockroach")
+        {
             let port = svc.host_port.unwrap_or_else(|| "5432".to_string());
             let user = svc
                 .env
@@ -2000,28 +2946,57 @@ fn parse_docker_compose_databases(
                 source: DbDiscoverySource::DockerCompose,
                 source_detail: format!("{rel} · {}", svc.name),
                 docker_container: cname,
-                is_custom: false,
+                ..Default::default()
             });
-        } else if img.contains("mysql") || img.contains("mariadb") {
+        } else if img.contains("mariadb") {
+            let port = svc.host_port.unwrap_or_else(|| "3306".to_string());
+            let user = svc
+                .env
+                .get("MARIADB_USER")
+                .or_else(|| svc.env.get("MYSQL_USER"))
+                .cloned()
+                .unwrap_or_else(|| "root".to_string());
+            let pass = svc
+                .env
+                .get("MARIADB_PASSWORD")
+                .or_else(|| svc.env.get("MARIADB_ROOT_PASSWORD"))
+                .or_else(|| svc.env.get("MYSQL_PASSWORD"))
+                .or_else(|| svc.env.get("MYSQL_ROOT_PASSWORD"))
+                .cloned()
+                .unwrap_or_default();
+            let db = svc
+                .env
+                .get("MARIADB_DATABASE")
+                .or_else(|| svc.env.get("MYSQL_DATABASE"))
+                .cloned()
+                .unwrap_or_default();
+            let uri = format_uri("mariadb", &user, &pass, "localhost", &port, &db);
+            out.push(DbConnectionProfile {
+                id: format!("compose:{rel}:{}:{}", svc.name, uri),
+                name: format!("MariaDB {} (:{port})", svc.name),
+                kind: DbEngineKind::MariaDb,
+                target: uri,
+                source: DbDiscoverySource::DockerCompose,
+                source_detail: format!("{rel} · {}", svc.name),
+                docker_container: cname,
+                ..Default::default()
+            });
+        } else if img.contains("mysql") || img.contains("percona") || img.contains("tidb") {
             let port = svc.host_port.unwrap_or_else(|| "3306".to_string());
             let user = svc
                 .env
                 .get("MYSQL_USER")
-                .or_else(|| svc.env.get("MARIADB_USER"))
                 .cloned()
                 .unwrap_or_else(|| "root".to_string());
             let pass = svc
                 .env
                 .get("MYSQL_PASSWORD")
                 .or_else(|| svc.env.get("MYSQL_ROOT_PASSWORD"))
-                .or_else(|| svc.env.get("MARIADB_PASSWORD"))
-                .or_else(|| svc.env.get("MARIADB_ROOT_PASSWORD"))
                 .cloned()
                 .unwrap_or_default();
             let db = svc
                 .env
                 .get("MYSQL_DATABASE")
-                .or_else(|| svc.env.get("MARIADB_DATABASE"))
                 .cloned()
                 .unwrap_or_default();
             let uri = format_uri("mysql", &user, &pass, "localhost", &port, &db);
@@ -2033,11 +3008,20 @@ fn parse_docker_compose_databases(
                 source: DbDiscoverySource::DockerCompose,
                 source_detail: format!("{rel} · {}", svc.name),
                 docker_container: cname,
-                is_custom: false,
+                ..Default::default()
             });
-        } else if img.contains("redis") || img.contains("valkey") {
+        } else if img.contains("redis")
+            || img.contains("valkey")
+            || img.contains("dragonfly")
+            || img.contains("keydb")
+        {
             let port = svc.host_port.unwrap_or_else(|| "6379".to_string());
-            let pass = svc.env.get("REDIS_PASSWORD").cloned().unwrap_or_default();
+            let pass = svc
+                .env
+                .get("REDIS_PASSWORD")
+                .or_else(|| svc.env.get("VALKEY_PASSWORD"))
+                .cloned()
+                .unwrap_or_default();
             let uri = if pass.is_empty() {
                 format!("redis://localhost:{port}")
             } else {
@@ -2051,7 +3035,102 @@ fn parse_docker_compose_databases(
                 source: DbDiscoverySource::DockerCompose,
                 source_detail: format!("{rel} · {}", svc.name),
                 docker_container: cname,
-                is_custom: false,
+                ..Default::default()
+            });
+        } else if img.contains("mongo") && !img.contains("mongo-express") {
+            let port = svc.host_port.unwrap_or_else(|| "27017".to_string());
+            let user = svc
+                .env
+                .get("MONGO_INITDB_ROOT_USERNAME")
+                .cloned()
+                .unwrap_or_default();
+            let pass = svc
+                .env
+                .get("MONGO_INITDB_ROOT_PASSWORD")
+                .cloned()
+                .unwrap_or_default();
+            let db = svc
+                .env
+                .get("MONGO_INITDB_DATABASE")
+                .cloned()
+                .unwrap_or_else(|| "admin".to_string());
+            let uri = format_uri("mongodb", &user, &pass, "localhost", &port, &db);
+            out.push(DbConnectionProfile {
+                id: format!("compose:{rel}:{}:{}", svc.name, uri),
+                name: format!("Mongo {} (:{port})", svc.name),
+                kind: DbEngineKind::MongoDb,
+                target: uri,
+                source: DbDiscoverySource::DockerCompose,
+                source_detail: format!("{rel} · {}", svc.name),
+                docker_container: cname,
+                ..Default::default()
+            });
+        } else if img.contains("mssql") || img.contains("sqlserver") || img.contains("azure-sql-edge") {
+            let port = svc.host_port.unwrap_or_else(|| "1433".to_string());
+            let pass = svc
+                .env
+                .get("MSSQL_SA_PASSWORD")
+                .or_else(|| svc.env.get("SA_PASSWORD"))
+                .cloned()
+                .unwrap_or_default();
+            let uri = format_uri("mssql", "sa", &pass, "localhost", &port, "master");
+            out.push(DbConnectionProfile {
+                id: format!("compose:{rel}:{}:{}", svc.name, uri),
+                name: format!("MSSQL {} (:{port})", svc.name),
+                kind: DbEngineKind::Mssql,
+                target: uri,
+                source: DbDiscoverySource::DockerCompose,
+                source_detail: format!("{rel} · {}", svc.name),
+                docker_container: cname,
+                ..Default::default()
+            });
+        } else if img.contains("clickhouse") {
+            let port = svc.host_port.unwrap_or_else(|| "8123".to_string());
+            let user = svc
+                .env
+                .get("CLICKHOUSE_USER")
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let pass = svc.env.get("CLICKHOUSE_PASSWORD").cloned().unwrap_or_default();
+            let db = svc
+                .env
+                .get("CLICKHOUSE_DB")
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let uri = format_uri("clickhouse", &user, &pass, "localhost", &port, &db);
+            out.push(DbConnectionProfile {
+                id: format!("compose:{rel}:{}:{}", svc.name, uri),
+                name: format!("CH {} (:{port})", svc.name),
+                kind: DbEngineKind::ClickHouse,
+                target: uri,
+                source: DbDiscoverySource::DockerCompose,
+                source_detail: format!("{rel} · {}", svc.name),
+                docker_container: cname,
+                ..Default::default()
+            });
+        } else if img.contains("oracle") && !img.contains("oraclelinux") {
+            let port = svc.host_port.unwrap_or_else(|| "1521".to_string());
+            let pass = svc
+                .env
+                .get("ORACLE_PASSWORD")
+                .or_else(|| svc.env.get("ORACLE_PWD"))
+                .cloned()
+                .unwrap_or_default();
+            let db = svc
+                .env
+                .get("ORACLE_DATABASE")
+                .cloned()
+                .unwrap_or_else(|| "FREEPDB1".to_string());
+            let uri = format_uri("oracle", "system", &pass, "localhost", &port, &db);
+            out.push(DbConnectionProfile {
+                id: format!("compose:{rel}:{}:{}", svc.name, uri),
+                name: format!("Oracle {} (:{port})", svc.name),
+                kind: DbEngineKind::Oracle,
+                target: uri,
+                source: DbDiscoverySource::DockerCompose,
+                source_detail: format!("{rel} · {}", svc.name),
+                docker_container: cname,
+                ..Default::default()
             });
         }
     }
@@ -2121,8 +3200,7 @@ fn parse_prisma_databases(
             target,
             source: DbDiscoverySource::Prisma,
             source_detail: format!("{rel} ({provider})"),
-            docker_container: None,
-            is_custom: false,
+            ..Default::default()
         });
     }
 }
@@ -2146,15 +3224,41 @@ fn parse_framework_config_databases(
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
-        // Scan for jdbc:postgresql://, jdbc:mysql://, jdbc:sqlite:, postgresql://, mysql://, redis://, sqlite:///
+        // Detect ASP.NET / ADO.NET connection strings like `Server=localhost,1433;Database=app;User Id=sa;Password=pw;`
+        let lower_line = trimmed.to_ascii_lowercase();
+        if (lower_line.contains("server=") || lower_line.contains("data source="))
+            && (lower_line.contains("database=") || lower_line.contains("initial catalog="))
+        {
+            if let Some(uri) = parse_ado_net_mssql_string(trimmed) {
+                out.push(DbConnectionProfile {
+                    id: format!("cfg:{rel}:{uri}"),
+                    name: format!("SQL Server ({fname})"),
+                    kind: DbEngineKind::Mssql,
+                    target: uri,
+                    source: DbDiscoverySource::ConfigFile,
+                    source_detail: rel.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        // Scan for standard and JDBC URIs across all supported engines
         for token in trimmed.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == ';') {
-            if token.starts_with("jdbc:")
-                || token.starts_with("postgresql://")
-                || token.starts_with("postgres://")
-                || token.starts_with("mysql://")
-                || token.starts_with("mariadb://")
-                || token.starts_with("redis://")
-                || token.starts_with("sqlite:")
+            let t_lower = token.to_ascii_lowercase();
+            if t_lower.starts_with("jdbc:")
+                || t_lower.starts_with("postgresql://")
+                || t_lower.starts_with("postgres://")
+                || t_lower.starts_with("mysql://")
+                || t_lower.starts_with("mariadb://")
+                || t_lower.starts_with("redis://")
+                || t_lower.starts_with("rediss://")
+                || t_lower.starts_with("mongodb://")
+                || t_lower.starts_with("mongodb+srv://")
+                || t_lower.starts_with("mssql://")
+                || t_lower.starts_with("sqlserver://")
+                || t_lower.starts_with("clickhouse://")
+                || t_lower.starts_with("oracle://")
+                || t_lower.starts_with("duckdb:")
+                || t_lower.starts_with("sqlite:")
             {
                 let clean = token.strip_prefix("jdbc:").unwrap_or(token);
                 if let Some((kind, target)) =
@@ -2167,8 +3271,7 @@ fn parse_framework_config_databases(
                         target,
                         source: DbDiscoverySource::ConfigFile,
                         source_detail: rel.clone(),
-                        docker_container: None,
-                        is_custom: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -2176,12 +3279,63 @@ fn parse_framework_config_databases(
     }
 }
 
+fn parse_ado_net_mssql_string(line: &str) -> Option<String> {
+    // Extract quoted value containing `Server=` / `Data Source=` (handles single-line or multi-line JSON)
+    let candidate = line
+        .split('"')
+        .find(|seg| {
+            let l = seg.to_ascii_lowercase();
+            (l.contains("server=") || l.contains("data source="))
+                && (l.contains("database=") || l.contains("initial catalog="))
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if let Some((_, rhs)) = line.rsplit_once(':') {
+                strip_quotes(rhs.trim().trim_end_matches([',', '}']))
+            } else {
+                strip_quotes(line)
+            }
+        });
+    let mut host = String::new();
+    let mut port = "1433".to_string();
+    let mut db = String::new();
+    let mut user = String::new();
+    let mut pass = String::new();
+    for part in candidate.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match kl.as_str() {
+            "server" | "data source" => {
+                if let Some((h, p)) = val.split_once(',') {
+                    host = h.trim().to_string();
+                    if !p.trim().is_empty() {
+                        port = p.trim().to_string();
+                    }
+                } else {
+                    host = val.to_string();
+                }
+            }
+            "database" | "initial catalog" => db = val.to_string(),
+            "user id" | "uid" | "user" => user = val.to_string(),
+            "password" | "pwd" => pass = val.to_string(),
+            _ => {}
+        }
+    }
+    if host.is_empty() {
+        return None;
+    }
+    Some(format_uri("mssql", &user, &pass, &host, &port, &db))
+}
+
 fn classify_connection_uri(
     workspace_root: &Path,
     base_dir: Option<&Path>,
     raw: &str,
 ) -> Option<(DbEngineKind, String)> {
-    let val = raw.trim();
+    let val = raw.trim().strip_prefix("jdbc:").unwrap_or(raw.trim());
     if val.is_empty() {
         return None;
     }
@@ -2189,11 +3343,46 @@ fn classify_connection_uri(
     if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
         return Some((DbEngineKind::Postgres, val.to_string()));
     }
-    if lower.starts_with("mysql://") || lower.starts_with("mariadb://") {
+    if lower.starts_with("mariadb://") {
+        return Some((DbEngineKind::MariaDb, val.to_string()));
+    }
+    if lower.starts_with("mysql://") {
         return Some((DbEngineKind::Mysql, val.to_string()));
     }
     if lower.starts_with("redis://") || lower.starts_with("rediss://") {
         return Some((DbEngineKind::Redis, val.to_string()));
+    }
+    if lower.starts_with("mongodb://") || lower.starts_with("mongodb+srv://") {
+        return Some((DbEngineKind::MongoDb, val.to_string()));
+    }
+    if lower.starts_with("mssql://") || lower.starts_with("sqlserver://") {
+        return Some((DbEngineKind::Mssql, val.to_string()));
+    }
+    if lower.starts_with("clickhouse://") {
+        return Some((DbEngineKind::ClickHouse, val.to_string()));
+    }
+    if lower.starts_with("oracle://") {
+        return Some((DbEngineKind::Oracle, val.to_string()));
+    }
+    if let Some(rest) = lower
+        .strip_prefix("oracle:thin:@//")
+        .or_else(|| lower.strip_prefix("oracle:thin:@"))
+    {
+        let orig_rest = &val[val.len() - rest.len()..];
+        return Some((DbEngineKind::Oracle, format!("oracle://{orig_rest}")));
+    }
+    if let Some(rest) = val
+        .strip_prefix("duckdb:///")
+        .or_else(|| val.strip_prefix("duckdb://"))
+        .or_else(|| val.strip_prefix("duckdb:"))
+    {
+        let path_part = rest.split('?').next().unwrap_or(rest);
+        let resolved = resolve_sqlite_path(workspace_root, base_dir, path_part);
+        return Some((DbEngineKind::DuckDb, resolved));
+    }
+    if lower.ends_with(".duckdb") || lower.ends_with(".ddb") {
+        let resolved = resolve_sqlite_path(workspace_root, base_dir, val);
+        return Some((DbEngineKind::DuckDb, resolved));
     }
     if let Some(rest) = val
         .strip_prefix("sqlite:///")
@@ -2244,11 +3433,11 @@ fn format_uri(scheme: &str, user: &str, pass: &str, host: &str, port: &str, db: 
 }
 
 fn derive_profile_display_name(kind: DbEngineKind, target: &str, env_key: &str) -> String {
-    if kind == DbEngineKind::Sqlite {
+    if kind.is_file_based() {
         return Path::new(target)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("SQLite")
+            .unwrap_or(kind.label())
             .to_string();
     }
     let parsed = parse_db_uri(kind, target);
@@ -2266,12 +3455,18 @@ fn engine_key(k: DbEngineKind) -> u8 {
         DbEngineKind::Sqlite => 1,
         DbEngineKind::Postgres => 2,
         DbEngineKind::Mysql => 3,
-        DbEngineKind::Redis => 4,
+        DbEngineKind::MariaDb => 4,
+        DbEngineKind::Redis => 5,
+        DbEngineKind::MongoDb => 6,
+        DbEngineKind::Mssql => 7,
+        DbEngineKind::ClickHouse => 8,
+        DbEngineKind::Oracle => 9,
+        DbEngineKind::DuckDb => 10,
     }
 }
 
 fn normalize_target_key(kind: DbEngineKind, target: &str) -> String {
-    if kind == DbEngineKind::Sqlite {
+    if kind.is_file_based() {
         let s = target.replace('\\', "/");
         #[cfg(target_os = "windows")]
         return s.to_ascii_lowercase();
@@ -2279,6 +3474,26 @@ fn normalize_target_key(kind: DbEngineKind, target: &str) -> String {
         return s;
     }
     target.trim().to_string()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 // ============================================================================
@@ -2296,7 +3511,7 @@ pub struct ParsedDbUri {
 
 pub fn parse_db_uri(kind: DbEngineKind, target: &str) -> ParsedDbUri {
     let default_port = kind.default_port();
-    let trimmed = target.trim();
+    let trimmed = target.trim().strip_prefix("jdbc:").unwrap_or(target.trim());
     let no_scheme = trimmed
         .split_once("://")
         .map(|(_, r)| r)
@@ -2320,8 +3535,8 @@ pub fn parse_db_uri(kind: DbEngineKind, target: &str) -> ParsedDbUri {
 
     let (user, password) = match user_pass {
         Some(up) => match up.split_once(':') {
-            Some((u, p)) => (u.to_string(), p.to_string()),
-            None => (up.to_string(), String::new()),
+            Some((u, p)) => (percent_decode(u), percent_decode(p)),
+            None => (percent_decode(up), String::new()),
         },
         None => (String::new(), String::new()),
     };
@@ -2391,6 +3606,40 @@ pub fn build_table_browse_query(
     if kind == DbEngineKind::Redis {
         return format!("TYPE {}", quote_redis_arg(table));
     }
+    if kind == DbEngineKind::MongoDb {
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("find".to_string(), serde_json::Value::String(table.to_string()));
+        let trimmed = where_filter.trim();
+        if !trimmed.is_empty() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if v.is_object() {
+                    cmd.insert("filter".to_string(), v);
+                }
+            } else if let Some(cols) = columns.filter(|c| !c.is_empty()) {
+                let ors: Vec<serde_json::Value> = cols
+                    .iter()
+                    .filter(|c| c.as_str() != "_id")
+                    .take(6)
+                    .map(|c| {
+                        serde_json::json!({ c: { "$regex": trimmed, "$options": "i" } })
+                    })
+                    .collect();
+                if !ors.is_empty() {
+                    cmd.insert("filter".to_string(), serde_json::json!({ "$or": ors }));
+                }
+            }
+        }
+        if let Some(sc) = sort_col {
+            let dir = if sort_desc { -1 } else { 1 };
+            cmd.insert("sort".to_string(), serde_json::json!({ sc: dir }));
+        }
+        cmd.insert("limit".to_string(), serde_json::json!(limit));
+        if offset > 0 {
+            cmd.insert("skip".to_string(), serde_json::json!(offset));
+        }
+        return serde_json::Value::Object(cmd).to_string();
+    }
+
     let qt = kind.quote_ident(table);
     let mut sql = format!("SELECT * FROM {qt}");
 
@@ -2413,25 +3662,19 @@ pub fn build_table_browse_query(
                 .map(|c| {
                     let qc = kind.quote_ident(c);
                     match kind {
-                        DbEngineKind::Postgres => format!("CAST({qc} AS TEXT) ILIKE '{pat}'"),
+                        DbEngineKind::Postgres | DbEngineKind::DuckDb => {
+                            format!("CAST({qc} AS TEXT) ILIKE '{pat}'")
+                        }
+                        DbEngineKind::Sqlite => format!("CAST({qc} AS TEXT) LIKE '{pat}'"),
+                        DbEngineKind::ClickHouse => {
+                            format!("positionCaseInsensitive(toString({qc}), '{}') > 0", trimmed_filter.replace('\'', "''"))
+                        }
+                        DbEngineKind::Mssql => format!("CAST({qc} AS NVARCHAR(MAX)) LIKE N'{pat}'"),
+                        DbEngineKind::Oracle => format!("TO_CHAR({qc}) LIKE '{pat}'"),
                         _ => format!("CAST({qc} AS CHAR) LIKE '{pat}'"),
                     }
                 })
                 .collect();
-            // SQLite CAST(... AS TEXT) works universally
-            let preds = if kind == DbEngineKind::Sqlite {
-                cols.iter()
-                    .take(8)
-                    .map(|c| {
-                        format!(
-                            "CAST({} AS TEXT) LIKE '{pat}'",
-                            kind.quote_ident(c)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                preds
-            };
             sql.push_str(&format!(" WHERE ({})", preds.join(" OR ")));
         }
     }
@@ -2440,7 +3683,20 @@ pub fn build_table_browse_query(
         let dir = if sort_desc { "DESC" } else { "ASC" };
         sql.push_str(&format!(" ORDER BY {} {dir}", kind.quote_ident(sc)));
     }
-    sql.push_str(&format!(" LIMIT {limit} OFFSET {offset};"));
+    match kind {
+        DbEngineKind::Mssql => {
+            if sort_col.is_none() {
+                sql.push_str(" ORDER BY (SELECT NULL)");
+            }
+            sql.push_str(&format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY;"));
+        }
+        DbEngineKind::Oracle => {
+            sql.push_str(&format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"));
+        }
+        _ => {
+            sql.push_str(&format!(" LIMIT {limit} OFFSET {offset};"));
+        }
+    }
     sql
 }
 
@@ -2516,14 +3772,36 @@ pub fn build_insert_row_sql(
     columns: &[String],
     values: &[Option<String>],
 ) -> String {
+    if kind == DbEngineKind::MongoDb {
+        let mut doc = serde_json::Map::new();
+        for (c, v) in columns.iter().zip(values.iter()) {
+            let jv = match v {
+                Some(s) => serde_json::from_str::<serde_json::Value>(s)
+                    .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+                None => serde_json::Value::Null,
+            };
+            doc.insert(c.clone(), jv);
+        }
+        return serde_json::json!({
+            "insert": table,
+            "documents": [serde_json::Value::Object(doc)]
+        })
+        .to_string();
+    }
     let qt = kind.quote_ident(table);
     if columns.is_empty() {
         return match kind {
-            DbEngineKind::Sqlite | DbEngineKind::Postgres => {
+            DbEngineKind::Sqlite
+            | DbEngineKind::Postgres
+            | DbEngineKind::Mssql
+            | DbEngineKind::DuckDb => {
                 format!("INSERT INTO {qt} DEFAULT VALUES;")
             }
-            DbEngineKind::Mysql => format!("INSERT INTO {qt} () VALUES ();"),
-            DbEngineKind::Redis => String::new(),
+            DbEngineKind::Mysql | DbEngineKind::MariaDb | DbEngineKind::ClickHouse => {
+                format!("INSERT INTO {qt} () VALUES ();")
+            }
+            DbEngineKind::Oracle => format!("INSERT INTO {qt} VALUES (DEFAULT)"),
+            DbEngineKind::Redis | DbEngineKind::MongoDb => String::new(),
         };
     }
     let cols_sql: Vec<String> = columns.iter().map(|c| kind.quote_ident(c)).collect();
@@ -2658,26 +3936,47 @@ pub fn test_connection_blocking(profile: &DbConnectionProfile) -> (bool, String)
             execute_sqlite_query(&profile.target, "SELECT sqlite_version() AS version;", started)
         }
         DbEngineKind::Postgres => execute_db_query_blocking(profile, "SELECT version();"),
-        DbEngineKind::Mysql => execute_db_query_blocking(profile, "SELECT VERSION();"),
-        DbEngineKind::Redis => execute_redis_query(&profile.target, "PING", started),
+        DbEngineKind::Mysql | DbEngineKind::MariaDb => {
+            execute_db_query_blocking(profile, "SELECT VERSION();")
+        }
+        DbEngineKind::Redis => execute_redis_query_profile(profile, "PING", started),
+        DbEngineKind::MongoDb => execute_mongodb_query(profile, "{\"buildInfo\": 1}", started),
+        DbEngineKind::Mssql => execute_db_query_blocking(profile, "SELECT @@VERSION AS version;"),
+        DbEngineKind::ClickHouse => execute_db_query_blocking(profile, "SELECT version();"),
+        DbEngineKind::Oracle => {
+            execute_db_query_blocking(profile, "SELECT banner FROM v$version WHERE ROWNUM = 1")
+        }
+        DbEngineKind::DuckDb => execute_db_query_blocking(profile, "SELECT version();"),
     };
     if let Some(err) = res.error {
         (false, err)
     } else {
-        let ver = res
-            .rows
-            .first()
-            .and_then(|r| r.first())
-            .cloned()
-            .unwrap_or_else(|| "Connected".to_string());
-        (true, format!("OK ({}ms): {ver}", res.duration_ms))
+        let ver = if profile.kind == DbEngineKind::MongoDb {
+            res.rows
+                .iter()
+                .find(|r| r.first().is_some_and(|k| k == "version"))
+                .and_then(|r| r.get(1))
+                .cloned()
+                .unwrap_or_else(|| "MongoDB Connected".to_string())
+        } else {
+            res.rows
+                .first()
+                .and_then(|r| r.first())
+                .cloned()
+                .unwrap_or_else(|| "Connected".to_string())
+        };
+        let short_ver: String = ver.lines().next().unwrap_or(&ver).chars().take(90).collect();
+        (true, format!("OK ({}ms): {short_ver}", res.duration_ms))
     }
 }
 
 pub fn fetch_tables_blocking(profile: &DbConnectionProfile) -> (Vec<DbTableEntry>, DbQueryResult) {
     let started = Instant::now();
     if profile.kind == DbEngineKind::Redis {
-        return fetch_redis_keys_blocking(&profile.target, started);
+        return fetch_redis_keys_blocking(profile, started);
+    }
+    if profile.kind == DbEngineKind::MongoDb {
+        return fetch_mongodb_collections_blocking(profile, started);
     }
     let res = execute_db_query_blocking(profile, profile.kind.default_query());
     let mut tables = Vec::new();
@@ -2692,7 +3991,9 @@ pub fn fetch_tables_blocking(profile: &DbConnectionProfile) -> (Vec<DbTableEntry
             } else {
                 DbObjectKind::Table
             };
-            let hint = if obj_kind == DbObjectKind::View {
+            let hint = if !kind_str.is_empty() && profile.kind == DbEngineKind::ClickHouse {
+                row.get(1).cloned().unwrap_or_else(|| "TABLE".to_string())
+            } else if obj_kind == DbObjectKind::View {
                 "VIEW".to_string()
             } else {
                 "TABLE".to_string()
@@ -2824,8 +4125,8 @@ pub fn fetch_table_schema_blocking(profile: &DbConnectionProfile, table: &str) -
             }
             schema.ddl = reconstruct_ddl(DbEngineKind::Postgres, &schema);
         }
-        DbEngineKind::Mysql => {
-            let qt = DbEngineKind::Mysql.quote_ident(table);
+        DbEngineKind::Mysql | DbEngineKind::MariaDb => {
+            let qt = profile.kind.quote_ident(table);
             let res = execute_db_query_blocking(profile, &format!("SHOW FULL COLUMNS FROM {qt};"));
             for r in &res.rows {
                 // Field, Type, Collation, Null, Key, Default, Extra
@@ -2846,7 +4147,172 @@ pub fn fetch_table_schema_blocking(profile: &DbConnectionProfile, table: &str) -
                 .first()
                 .and_then(|r| r.get(1))
                 .cloned()
-                .unwrap_or_else(|| reconstruct_ddl(DbEngineKind::Mysql, &schema));
+                .unwrap_or_else(|| reconstruct_ddl(profile.kind, &schema));
+        }
+        DbEngineKind::Mssql => {
+            let lit = sql_literal(Some(table));
+            let sql = format!(
+                "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, ISNULL(c.COLUMN_DEFAULT, ''), \
+                 CASE WHEN kcu.COLUMN_NAME IS NOT NULL THEN '1' ELSE '0' END \
+                 FROM INFORMATION_SCHEMA.COLUMNS c \
+                 LEFT JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
+                   ON c.TABLE_NAME = kcu.TABLE_NAME AND c.COLUMN_NAME = kcu.COLUMN_NAME \
+                   AND OBJECTPROPERTY(OBJECT_ID(kcu.CONSTRAINT_SCHEMA + '.' + QUOTENAME(kcu.CONSTRAINT_NAME)), 'IsPrimaryKey') = 1 \
+                 WHERE c.TABLE_NAME = {lit} \
+                 ORDER BY c.ORDINAL_POSITION;"
+            );
+            let res = execute_db_query_blocking(profile, &sql);
+            for r in &res.rows {
+                let is_pk = r.get(4).is_some_and(|v| v == "1");
+                schema.columns.push(DbColumnInfo {
+                    name: r.first().cloned().unwrap_or_default(),
+                    data_type: r.get(1).cloned().unwrap_or_default(),
+                    nullable: r.get(2).is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+                    default_value: r.get(3).filter(|v| !v.is_empty() && v.as_str() != "NULL").cloned(),
+                    is_primary_key: is_pk,
+                    extra: if is_pk { "PK".to_string() } else { String::new() },
+                });
+            }
+            schema.ddl = reconstruct_ddl(DbEngineKind::Mssql, &schema);
+        }
+        DbEngineKind::ClickHouse => {
+            let qt = DbEngineKind::ClickHouse.quote_ident(table);
+            let res = execute_db_query_blocking(profile, &format!("DESCRIBE TABLE {qt};"));
+            for r in &res.rows {
+                let dtype = r.get(1).cloned().unwrap_or_default();
+                let nullable = dtype.starts_with("Nullable(");
+                schema.columns.push(DbColumnInfo {
+                    name: r.first().cloned().unwrap_or_default(),
+                    data_type: dtype,
+                    nullable,
+                    default_value: r.get(3).filter(|v| !v.is_empty() && v.as_str() != "NULL").cloned(),
+                    is_primary_key: false,
+                    extra: r.get(2).cloned().unwrap_or_default(),
+                });
+            }
+            let ddl_res = execute_db_query_blocking(profile, &format!("SHOW CREATE TABLE {qt};"));
+            schema.ddl = ddl_res
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .cloned()
+                .unwrap_or_else(|| reconstruct_ddl(DbEngineKind::ClickHouse, &schema));
+        }
+        DbEngineKind::Oracle => {
+            let lit = sql_literal(Some(&table.to_ascii_uppercase()));
+            let sql = format!(
+                "SELECT column_name, data_type, nullable, data_default FROM user_tab_columns WHERE table_name = {lit} ORDER BY column_id"
+            );
+            let res = execute_db_query_blocking(profile, &sql);
+            for r in &res.rows {
+                schema.columns.push(DbColumnInfo {
+                    name: r.first().cloned().unwrap_or_default(),
+                    data_type: r.get(1).cloned().unwrap_or_default(),
+                    nullable: r.get(2).is_some_and(|v| v.eq_ignore_ascii_case("Y")),
+                    default_value: r.get(3).filter(|v| !v.is_empty() && v.as_str() != "NULL").cloned(),
+                    is_primary_key: false,
+                    extra: String::new(),
+                });
+            }
+            schema.ddl = reconstruct_ddl(DbEngineKind::Oracle, &schema);
+        }
+        DbEngineKind::DuckDb => {
+            let qt = DbEngineKind::DuckDb.quote_ident(table);
+            let res = execute_db_query_blocking(profile, &format!("DESCRIBE {qt};"));
+            for r in &res.rows {
+                // column_name, column_type, null, key, default, extra
+                let is_pk = r.get(3).is_some_and(|v| v.eq_ignore_ascii_case("PRI"));
+                schema.columns.push(DbColumnInfo {
+                    name: r.first().cloned().unwrap_or_default(),
+                    data_type: r.get(1).cloned().unwrap_or_default(),
+                    nullable: r.get(2).is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+                    default_value: r.get(4).filter(|v| !v.is_empty() && v.as_str() != "NULL").cloned(),
+                    is_primary_key: is_pk,
+                    extra: if is_pk { "PK".to_string() } else { String::new() },
+                });
+            }
+            schema.ddl = reconstruct_ddl(DbEngineKind::DuckDb, &schema);
+        }
+        DbEngineKind::MongoDb => {
+            let parsed = parse_db_uri(DbEngineKind::MongoDb, &profile.target);
+            if let Ok(resp) = crate::db_protocols::run_mongodb_command(
+                &profile.target,
+                &parsed,
+                vec![
+                    ("find".to_string(), crate::db_protocols::BsonVal::Str(table.to_string())),
+                    ("limit".to_string(), crate::db_protocols::BsonVal::Int32(20)),
+                ],
+            ) {
+                let mut field_types: HashMap<String, String> = HashMap::new();
+                if let Some(crate::db_protocols::BsonVal::Array(docs)) =
+                    resp.doc_get("cursor").and_then(|c| c.doc_get("firstBatch"))
+                {
+                    for doc in docs {
+                        if let crate::db_protocols::BsonVal::Doc(fields) = doc {
+                            for (k, v) in fields {
+                                field_types
+                                    .entry(k.clone())
+                                    .or_insert_with(|| v.bson_type_name().to_string());
+                            }
+                        }
+                    }
+                }
+                let mut keys: Vec<String> = field_types.keys().cloned().collect();
+                keys.sort_by(|a, b| {
+                    if a == "_id" {
+                        std::cmp::Ordering::Less
+                    } else if b == "_id" {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        a.cmp(b)
+                    }
+                });
+                for k in keys {
+                    let is_pk = k == "_id";
+                    schema.columns.push(DbColumnInfo {
+                        name: k.clone(),
+                        data_type: field_types.get(&k).cloned().unwrap_or_else(|| "any".to_string()),
+                        nullable: !is_pk,
+                        default_value: None,
+                        is_primary_key: is_pk,
+                        extra: if is_pk { "ObjectId".to_string() } else { String::new() },
+                    });
+                }
+            }
+            if let Ok(idx_resp) = crate::db_protocols::run_mongodb_command(
+                &profile.target,
+                &parsed,
+                vec![(
+                    "listIndexes".to_string(),
+                    crate::db_protocols::BsonVal::Str(table.to_string()),
+                )],
+            ) {
+                if let Some(crate::db_protocols::BsonVal::Array(idxs)) =
+                    idx_resp.doc_get("cursor").and_then(|c| c.doc_get("firstBatch"))
+                {
+                    for idx in idxs {
+                        let name = idx
+                            .doc_get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let unique = idx
+                            .doc_get("unique")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(name == "_id_");
+                        let cols = idx
+                            .doc_get("key")
+                            .map(|v| v.to_json().to_string())
+                            .unwrap_or_default();
+                        schema.indexes.push(DbIndexInfo {
+                            name,
+                            unique,
+                            columns: cols,
+                        });
+                    }
+                }
+            }
+            schema.ddl = format!("// MongoDB Collection: {table}\ndb.{table}.find({{}})");
         }
         DbEngineKind::Redis => {
             schema.columns.push(DbColumnInfo {
@@ -2889,9 +4355,18 @@ pub fn execute_db_query_blocking(profile: &DbConnectionProfile, query: &str) -> 
     match profile.kind {
         DbEngineKind::Sqlite => execute_sqlite_query(&profile.target, query, started),
         DbEngineKind::Postgres => execute_postgres_query(profile, query, started),
-        DbEngineKind::Mysql => execute_mysql_query(profile, query, started),
-        DbEngineKind::Redis => execute_redis_query(&profile.target, query, started),
+        DbEngineKind::Mysql | DbEngineKind::MariaDb => execute_mysql_query(profile, query, started),
+        DbEngineKind::Redis => execute_redis_query_profile(profile, query, started),
+        DbEngineKind::MongoDb => execute_mongodb_query(profile, query, started),
+        DbEngineKind::Mssql => execute_mssql_query(profile, query, started),
+        DbEngineKind::ClickHouse => execute_clickhouse_query(profile, query, started),
+        DbEngineKind::Oracle => execute_oracle_query(profile, query, started),
+        DbEngineKind::DuckDb => execute_duckdb_query(&profile.target, query, started),
     }
+}
+
+fn container_runtime_bin(profile: &DbConnectionProfile) -> &str {
+    profile.container_runtime.as_deref().unwrap_or("docker")
 }
 
 fn execute_postgres_query(
@@ -2900,63 +4375,72 @@ fn execute_postgres_query(
     started: Instant,
 ) -> DbQueryResult {
     let parsed = parse_db_uri(DbEngineKind::Postgres, &profile.target);
-    let port_str = parsed.port.to_string();
-    let mut cmd = Command::new("psql");
-    if !parsed.password.is_empty() {
-        cmd.env("PGPASSWORD", &parsed.password);
-    }
-    cmd.arg("-h").arg(&parsed.host).arg("-p").arg(&port_str);
-    if !parsed.user.is_empty() {
-        cmd.arg("-U").arg(&parsed.user);
-    }
-    if !parsed.database.is_empty() {
-        cmd.arg("-d").arg(&parsed.database);
-    }
-    cmd.args(["-v", "ON_ERROR_STOP=1", "-P", "null=NULL", "-F", "\t", "-A", "-c", query])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.output() {
-        Ok(out) => parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started),
-        Err(err) => {
-            if let Some(container) = &profile.docker_container {
-                let mut dcmd = Command::new("docker");
-                dcmd.arg("exec");
-                if !parsed.password.is_empty() {
-                    dcmd.arg("-e").arg(format!("PGPASSWORD={}", parsed.password));
-                }
-                dcmd.arg(container).arg("psql");
-                if !parsed.user.is_empty() {
-                    dcmd.arg("-U").arg(&parsed.user);
-                }
-                if !parsed.database.is_empty() {
-                    dcmd.arg("-d").arg(&parsed.database);
-                }
-                dcmd.args(["-v", "ON_ERROR_STOP=1", "-P", "null=NULL", "-F", "\t", "-A", "-c", query])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                #[cfg(target_os = "windows")]
-                {
-                    dcmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                if let Ok(out) = dcmd.output() {
-                    return parse_tsv_db_output(
-                        out.status.success(),
-                        &out.stdout,
-                        &out.stderr,
-                        started,
-                    );
-                }
-            }
-            DbQueryResult {
-                duration_ms: started.elapsed().as_millis() as u64,
-                error: Some(format!("`psql` not available ({err})")),
-                ..Default::default()
-            }
+    let mut wire_err: Option<String> = None;
+
+    // 1. Prefer Pure-Rust PostgreSQL Wire Protocol v3.0 when host port is reachable
+    if parsed.port > 0 {
+        match crate::db_protocols::execute_postgres_wire(&parsed, query, started) {
+            Ok(res) => return res,
+            Err(err) => wire_err = Some(err),
         }
+    }
+
+    // 2. Fallback to Docker / Podman container exec (`psql` inside container)
+    if let Some(container) = &profile.docker_container {
+        let mut dcmd = Command::new(container_runtime_bin(profile));
+        dcmd.arg("exec");
+        if !parsed.password.is_empty() {
+            dcmd.arg("-e").arg(format!("PGPASSWORD={}", parsed.password));
+        }
+        dcmd.arg(container).arg("psql");
+        if !parsed.user.is_empty() {
+            dcmd.arg("-U").arg(&parsed.user);
+        }
+        if !parsed.database.is_empty() {
+            dcmd.arg("-d").arg(&parsed.database);
+        }
+        dcmd.args(["-v", "ON_ERROR_STOP=1", "-P", "null=NULL", "-F", "\t", "-A", "-c", query])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            dcmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = dcmd.output() {
+            return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+        }
+    }
+
+    // 3. Fallback to host `psql` CLI (supports TLS/SSL cloud endpoints like RDS/Supabase/Neon)
+    if parsed.port > 0 {
+        let port_str = parsed.port.to_string();
+        let mut cmd = Command::new("psql");
+        if !parsed.password.is_empty() {
+            cmd.env("PGPASSWORD", &parsed.password);
+        }
+        cmd.arg("-h").arg(&parsed.host).arg("-p").arg(&port_str);
+        if !parsed.user.is_empty() {
+            cmd.arg("-U").arg(&parsed.user);
+        }
+        if !parsed.database.is_empty() {
+            cmd.arg("-d").arg(&parsed.database);
+        }
+        cmd.args(["-v", "ON_ERROR_STOP=1", "-P", "null=NULL", "-F", "\t", "-A", "-c", query])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = cmd.output() {
+            return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+        }
+    }
+
+    DbQueryResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some(wire_err.unwrap_or_else(|| "PostgreSQL connection failed".to_string())),
+        ..Default::default()
     }
 }
 
@@ -2965,71 +4449,690 @@ fn execute_mysql_query(
     query: &str,
     started: Instant,
 ) -> DbQueryResult {
-    let parsed = parse_db_uri(DbEngineKind::Mysql, &profile.target);
-    let port_str = parsed.port.to_string();
-    let mut cmd = Command::new("mysql");
-    if !parsed.password.is_empty() {
-        cmd.env("MYSQL_PWD", &parsed.password);
+    let parsed = parse_db_uri(profile.kind, &profile.target);
+    let mut wire_err: Option<String> = None;
+
+    // 1. Prefer Pure-Rust MySQL / MariaDB Wire Protocol v10
+    if parsed.port > 0 {
+        match crate::db_protocols::execute_mysql_wire(&parsed, query, started) {
+            Ok(res) => return res,
+            Err(err) => wire_err = Some(err),
+        }
     }
-    cmd.arg("-h")
-        .arg(&parsed.host)
-        .arg("-P")
-        .arg(&port_str)
-        .arg("--default-character-set=utf8mb4");
-    if !parsed.user.is_empty() {
-        cmd.arg("-u").arg(&parsed.user);
+
+    let cli_bins: &[&str] = if profile.kind == DbEngineKind::MariaDb {
+        &["mariadb", "mysql"]
+    } else {
+        &["mysql", "mariadb"]
+    };
+
+    // 2. Fallback to Docker / Podman container exec (supports both `mariadb` & `mysql` binaries)
+    if let Some(container) = &profile.docker_container {
+        for bin in cli_bins {
+            let mut dcmd = Command::new(container_runtime_bin(profile));
+            dcmd.arg("exec");
+            if !parsed.password.is_empty() {
+                dcmd.arg("-e").arg(format!("MYSQL_PWD={}", parsed.password));
+            }
+            dcmd.arg(container)
+                .arg(bin)
+                .arg("--default-character-set=utf8mb4");
+            if !parsed.user.is_empty() {
+                dcmd.arg("-u").arg(&parsed.user);
+            }
+            if !parsed.database.is_empty() {
+                dcmd.arg(&parsed.database);
+            }
+            dcmd.args(["-B", "-e", query])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                dcmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(out) = dcmd.output() {
+                let se = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success()
+                    && (se.contains("executable file not found") || se.contains("not found"))
+                {
+                    continue;
+                }
+                return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+            }
+        }
     }
-    if !parsed.database.is_empty() {
-        cmd.arg(&parsed.database);
+
+    // 3. Fallback to host `mysql` / `mariadb` CLI
+    if parsed.port > 0 {
+        let port_str = parsed.port.to_string();
+        for bin in cli_bins {
+            let mut cmd = Command::new(bin);
+            if !parsed.password.is_empty() {
+                cmd.env("MYSQL_PWD", &parsed.password);
+            }
+            cmd.arg("-h")
+                .arg(&parsed.host)
+                .arg("-P")
+                .arg(&port_str)
+                .arg("--default-character-set=utf8mb4");
+            if !parsed.user.is_empty() {
+                cmd.arg("-u").arg(&parsed.user);
+            }
+            if !parsed.database.is_empty() {
+                cmd.arg(&parsed.database);
+            }
+            cmd.args(["-B", "-e", query])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(out) = cmd.output() {
+                return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+            }
+        }
     }
-    cmd.args(["-B", "-e", query])
+
+    DbQueryResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some(wire_err.unwrap_or_else(|| "MySQL/MariaDB connection failed".to_string())),
+        ..Default::default()
+    }
+}
+
+fn fetch_mongodb_collections_blocking(
+    profile: &DbConnectionProfile,
+    started: Instant,
+) -> (Vec<DbTableEntry>, DbQueryResult) {
+    let res = execute_mongodb_query(profile, "show collections", started);
+    let mut entries = Vec::new();
+    if res.error.is_none() {
+        let name_col = res
+            .columns
+            .iter()
+            .position(|c| c == "name")
+            .unwrap_or(0);
+        for row in &res.rows {
+            if let Some(name) = row.get(name_col).filter(|s| !s.is_empty()) {
+                entries.push(DbTableEntry {
+                    name: name.clone(),
+                    kind: DbObjectKind::Collection,
+                    meta_hint: "COLL".to_string(),
+                });
+            }
+        }
+    }
+    (entries, res)
+}
+
+fn execute_mongodb_query(
+    profile: &DbConnectionProfile,
+    query: &str,
+    started: Instant,
+) -> DbQueryResult {
+    let parsed = parse_db_uri(DbEngineKind::MongoDb, &profile.target);
+    let mut wire_err: Option<String> = None;
+
+    // 1. Pure-Rust MongoDB OP_MSG (opcode 2013) + BSON + SCRAM-SHA-256
+    if parsed.port > 0 {
+        match crate::db_protocols::execute_mongodb_wire(&profile.target, &parsed, query, started) {
+            Ok(res) => return res,
+            Err(err) => wire_err = Some(err),
+        }
+    }
+
+    // 2. Fallback to Docker / Podman `mongosh` or `mongo`
+    if let Some(container) = &profile.docker_container {
+        let js_eval = format!(
+            "JSON.stringify(db.runCommand({}))",
+            if query.trim().starts_with('{') {
+                query.trim().to_string()
+            } else {
+                "{\"listCollections\":1,\"nameOnly\":true}".to_string()
+            }
+        );
+        for bin in ["mongosh", "mongo"] {
+            let mut dcmd = Command::new(container_runtime_bin(profile));
+            dcmd.args(["exec", container, bin, "--quiet"]);
+            if !parsed.database.is_empty() {
+                dcmd.arg(&parsed.database);
+            }
+            if !parsed.user.is_empty() {
+                dcmd.args(["-u", &parsed.user]);
+            }
+            if !parsed.password.is_empty() {
+                dcmd.args(["-p", &parsed.password]);
+            }
+            dcmd.args(["--eval", &js_eval])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                dcmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(out) = dcmd.output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        let bson = crate::db_protocols::BsonVal::from_json(&v);
+                        if let Some(crate::db_protocols::BsonVal::Array(batch)) =
+                            bson.doc_get("cursor").and_then(|c| c.doc_get("firstBatch"))
+                        {
+                            return crate::db_protocols::mongodb_docs_to_result(
+                                batch,
+                                started,
+                                "document",
+                            );
+                        }
+                    }
+                    return DbQueryResult {
+                        columns: vec!["result".to_string()],
+                        rows: vec![vec![txt]],
+                        null_cells: vec![vec![false]],
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        affected_rows: Some(1),
+                        status_message: format!("OK ({}ms, {bin})", started.elapsed().as_millis()),
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+
+    DbQueryResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some(wire_err.unwrap_or_else(|| "MongoDB connection failed".to_string())),
+        ..Default::default()
+    }
+}
+
+fn execute_clickhouse_query(
+    profile: &DbConnectionProfile,
+    query: &str,
+    started: Instant,
+) -> DbQueryResult {
+    let parsed = parse_db_uri(DbEngineKind::ClickHouse, &profile.target);
+    let mut http_err: Option<String> = None;
+
+    // 1. Pure-Rust ClickHouse HTTP/1.1 (`JSONCompact`)
+    if parsed.port > 0 {
+        match crate::db_protocols::execute_clickhouse_http(&parsed, query, started) {
+            Ok(res) => return res,
+            Err(err) => http_err = Some(err),
+        }
+    }
+
+    // 2. Fallback to Docker / Podman `clickhouse-client`
+    if let Some(container) = &profile.docker_container {
+        let mut dcmd = Command::new(container_runtime_bin(profile));
+        dcmd.args(["exec", container, "clickhouse-client", "--format", "TabSeparatedWithNames"]);
+        if !parsed.user.is_empty() {
+            dcmd.args(["--user", &parsed.user]);
+        }
+        if !parsed.password.is_empty() {
+            dcmd.args(["--password", &parsed.password]);
+        }
+        if !parsed.database.is_empty() {
+            dcmd.args(["--database", &parsed.database]);
+        }
+        dcmd.args(["--query", query])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            dcmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = dcmd.output() {
+            return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+        }
+    }
+
+    // 3. Fallback to host `clickhouse-client`
+    if parsed.port > 0 {
+        let mut cmd = Command::new("clickhouse-client");
+        cmd.args([
+            "--host",
+            &parsed.host,
+            "--format",
+            "TabSeparatedWithNames",
+            "--query",
+            query,
+        ]);
+        if !parsed.user.is_empty() {
+            cmd.args(["--user", &parsed.user]);
+        }
+        if !parsed.password.is_empty() {
+            cmd.args(["--password", &parsed.password]);
+        }
+        if !parsed.database.is_empty() {
+            cmd.args(["--database", &parsed.database]);
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = cmd.output() {
+            return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+        }
+    }
+
+    DbQueryResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some(http_err.unwrap_or_else(|| "ClickHouse connection failed".to_string())),
+        ..Default::default()
+    }
+}
+
+fn execute_mssql_query(
+    profile: &DbConnectionProfile,
+    query: &str,
+    started: Instant,
+) -> DbQueryResult {
+    let parsed = parse_db_uri(DbEngineKind::Mssql, &profile.target);
+    let mut last_err: Option<String> = None;
+
+    // 1. On Windows: built-in .NET `System.Data.SqlClient` via PowerShell (zero installation needed!)
+    #[cfg(target_os = "windows")]
+    if parsed.port > 0 {
+        let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$hostName = $env:IDE_MSSQL_HOST
+$port = $env:IDE_MSSQL_PORT
+$db = $env:IDE_MSSQL_DB
+$user = $env:IDE_MSSQL_USER
+$pass = $env:IDE_MSSQL_PASS
+$sql = $env:IDE_MSSQL_SQL
+$builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+$builder['Data Source'] = "$hostName,$port"
+if ($db) { $builder['Initial Catalog'] = $db }
+if ($user) {
+    $builder['User ID'] = $user
+    $builder['Password'] = $pass
+} else {
+    $builder['Integrated Security'] = $true
+}
+$builder['Connect Timeout'] = 5
+$builder['TrustServerCertificate'] = $true
+$conn = New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString)
+$conn.Open()
+try {
+    $cmd = $conn.CreateCommand()
+    $cmd.CommandTimeout = 15
+    $cmd.CommandText = $sql
+    $reader = $cmd.ExecuteReader()
+    $cols = @()
+    for ($i = 0; $i -lt $reader.FieldCount; $i++) { $cols += $reader.GetName($i) }
+    $rows = New-Object System.Collections.ArrayList
+    $nulls = New-Object System.Collections.ArrayList
+    while ($reader.Read()) {
+        $r = @()
+        $n = @()
+        for ($i = 0; $i -lt $reader.FieldCount; $i++) {
+            if ($reader.IsDBNull($i)) { $r += 'NULL'; $n += $true }
+            else { $r += [string]$reader.GetValue($i); $n += $false }
+        }
+        [void]$rows.Add($r)
+        [void]$nulls.Add($n)
+    }
+    $rc = if ($reader.RecordsAffected -ge 0) { $reader.RecordsAffected } else { $rows.Count }
+    $reader.Close()
+    @{ columns = $cols; rows = $rows; nulls = $nulls; rowcount = $rc } | ConvertTo-Json -Depth 6 -Compress
+} finally {
+    $conn.Close()
+}
+"#;
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("IDE_MSSQL_HOST", &parsed.host)
+            .env("IDE_MSSQL_PORT", parsed.port.to_string())
+            .env("IDE_MSSQL_DB", &parsed.database)
+            .env("IDE_MSSQL_USER", &parsed.user)
+            .env("IDE_MSSQL_PASS", &parsed.password)
+            .env("IDE_MSSQL_SQL", query)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                if let Some(res) = parse_json_db_output(&out.stdout, started) {
+                    return res;
+                }
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !err.is_empty() {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to Docker / Podman `sqlcmd` inside container
+    if let Some(container) = &profile.docker_container {
+        for bin in [
+            "/opt/mssql-tools18/bin/sqlcmd",
+            "/opt/mssql-tools/bin/sqlcmd",
+            "sqlcmd",
+        ] {
+            let mut dcmd = Command::new(container_runtime_bin(profile));
+            dcmd.args(["exec", container, bin, "-S", "localhost", "-C", "-s", "\t", "-W"]);
+            if !parsed.user.is_empty() {
+                dcmd.args(["-U", &parsed.user]);
+            }
+            if !parsed.password.is_empty() {
+                dcmd.args(["-P", &parsed.password]);
+            }
+            if !parsed.database.is_empty() {
+                dcmd.args(["-d", &parsed.database]);
+            }
+            dcmd.args(["-Q", query])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                dcmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(out) = dcmd.output() {
+                let se = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success()
+                    && (se.contains("no such file") || se.contains("not found"))
+                {
+                    continue;
+                }
+                return parse_sqlcmd_output(out.status.success(), &out.stdout, &out.stderr, started);
+            }
+        }
+    }
+
+    // 3. Fallback to host `sqlcmd`
+    if parsed.port > 0 {
+        let mut cmd = Command::new("sqlcmd");
+        cmd.args([
+            "-S",
+            &format!("{},{}", parsed.host, parsed.port),
+            "-C",
+            "-s",
+            "\t",
+            "-W",
+        ]);
+        if !parsed.user.is_empty() {
+            cmd.args(["-U", &parsed.user]);
+        } else {
+            cmd.arg("-E");
+        }
+        if !parsed.password.is_empty() {
+            cmd.args(["-P", &parsed.password]);
+        }
+        if !parsed.database.is_empty() {
+            cmd.args(["-d", &parsed.database]);
+        }
+        cmd.args(["-Q", query])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = cmd.output() {
+            return parse_sqlcmd_output(out.status.success(), &out.stdout, &out.stderr, started);
+        }
+    }
+
+    DbQueryResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some(
+            last_err.unwrap_or_else(|| "SQL Server connection failed (`sqlcmd` / SqlClient)".to_string()),
+        ),
+        ..Default::default()
+    }
+}
+
+fn parse_sqlcmd_output(
+    ok: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    started: Instant,
+) -> DbQueryResult {
+    // Filter sqlcmd separator line (`----\t----`) and trailing `(N rows affected)`
+    let text = String::from_utf8_lossy(stdout);
+    let cleaned: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.chars().all(|c| c == '-' || c == '\t' || c == ' ')
+                && !(t.starts_with('(') && t.ends_with("affected)"))
+        })
+        .collect();
+    let joined = cleaned.join("\n");
+    parse_tsv_db_output(ok, joined.as_bytes(), stderr, started)
+}
+
+fn execute_oracle_query(
+    profile: &DbConnectionProfile,
+    query: &str,
+    started: Instant,
+) -> DbQueryResult {
+    let parsed = parse_db_uri(DbEngineKind::Oracle, &profile.target);
+    let connect_str = format!(
+        "{}/{}@{}:{}/{}",
+        if parsed.user.is_empty() { "system" } else { &parsed.user },
+        parsed.password,
+        parsed.host,
+        if parsed.port == 0 { 1521 } else { parsed.port },
+        if parsed.database.is_empty() { "FREEPDB1" } else { &parsed.database }
+    );
+    let script = format!(
+        "SET PAGESIZE 50000\nSET LINESIZE 32767\nSET FEEDBACK OFF\nSET COLSEP '\t'\nSET UNDERLINE OFF\nSET TRIMSPOOL ON\nSET TRIMOUT ON\n{};\nEXIT;\n",
+        query.trim().trim_end_matches(';')
+    );
+
+    // 1. Try Docker / Podman `sqlplus` when container is set
+    if let Some(container) = &profile.docker_container {
+        let local_conn = format!(
+            "{}/{}@localhost:1521/{}",
+            if parsed.user.is_empty() { "system" } else { &parsed.user },
+            parsed.password,
+            if parsed.database.is_empty() { "FREEPDB1" } else { &parsed.database }
+        );
+        let mut dcmd = Command::new(container_runtime_bin(profile));
+        dcmd.args(["exec", "-i", container, "sqlplus", "-S", &local_conn])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            dcmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(mut child) = dcmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(script.as_bytes());
+            }
+            if let Ok(out) = child.wait_with_output() {
+                return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+            }
+        }
+    }
+
+    // 2. Try host `sqlplus` or `sql` (SQLcl)
+    for bin in ["sqlplus", "sql"] {
+        let mut cmd = Command::new(bin);
+        cmd.args(["-S", &connect_str])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(script.as_bytes());
+            }
+            if let Ok(out) = child.wait_with_output() {
+                return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
+            }
+        }
+    }
+
+    // 3. Try Python `oracledb` driver if installed
+    let py_script = r#"import json, sys
+try:
+    import oracledb as odb
+except Exception:
+    import cx_Oracle as odb
+user, pw, dsn, sql = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+con = odb.connect(user=user, password=pw, dsn=dsn)
+cur = con.cursor()
+cur.execute(sql.rstrip(';'))
+cols = [d[0] for d in (cur.description or [])]
+fetched = cur.fetchall() if cur.description else []
+rows = [[str(c) if c is not None else "NULL" for c in r] for r in fetched]
+nulls = [[c is None for c in r] for r in fetched]
+con.commit()
+print(json.dumps({"columns": cols, "rows": rows, "nulls": nulls, "rowcount": len(rows)}))
+"#;
+    let dsn = format!(
+        "{}:{}/{}",
+        parsed.host,
+        if parsed.port == 0 { 1521 } else { parsed.port },
+        if parsed.database.is_empty() { "FREEPDB1" } else { &parsed.database }
+    );
+    for py_bin in ["py", "python3", "python"] {
+        let mut cmd = Command::new(py_bin);
+        cmd.args(["-c", py_script, &parsed.user, &parsed.password, &dsn, query])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                if let Some(res) = parse_json_db_output(&out.stdout, started) {
+                    return res;
+                }
+            }
+        }
+    }
+
+    DbQueryResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some("Oracle requires `sqlplus`, `sql` (SQLcl), Python `oracledb`, or a Docker Oracle container.".to_string()),
+        ..Default::default()
+    }
+}
+
+fn execute_duckdb_query(target: &str, query: &str, started: Instant) -> DbQueryResult {
+    // 1. Prefer Python `duckdb` module for exact JSON + NULL masks
+    let py_script = r#"import duckdb, json, sys
+db, sql = sys.argv[1], sys.argv[2]
+con = duckdb.connect(db)
+cur = con.execute(sql)
+cols = [d[0] for d in (cur.description or [])]
+fetched = cur.fetchall() if cur.description else []
+rows = [[str(c) if c is not None else "NULL" for c in r] for r in fetched]
+nulls = [[c is None for c in r] for r in fetched]
+print(json.dumps({"columns": cols, "rows": rows, "nulls": nulls, "rowcount": len(rows)}))
+"#;
+    for py_bin in ["py", "python3", "python"] {
+        let mut cmd = Command::new(py_bin);
+        cmd.args(["-c", py_script, target, query])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                if let Some(res) = parse_json_db_output(&out.stdout, started) {
+                    return res;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to `duckdb` CLI
+    let mut cli = Command::new("duckdb");
+    cli.args(["-header", "-separator", "\t", "-nullvalue", "NULL", target, "-c", query])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cli.creation_flags(CREATE_NO_WINDOW);
     }
-    match cmd.output() {
-        Ok(out) => parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started),
-        Err(err) => {
-            if let Some(container) = &profile.docker_container {
-                let mut dcmd = Command::new("docker");
-                dcmd.arg("exec");
-                if !parsed.password.is_empty() {
-                    dcmd.arg("-e").arg(format!("MYSQL_PWD={}", parsed.password));
-                }
-                dcmd.arg(container)
-                    .arg("mysql")
-                    .arg("--default-character-set=utf8mb4");
-                if !parsed.user.is_empty() {
-                    dcmd.arg("-u").arg(&parsed.user);
-                }
-                if !parsed.database.is_empty() {
-                    dcmd.arg(&parsed.database);
-                }
-                dcmd.args(["-B", "-e", query])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                #[cfg(target_os = "windows")]
-                {
-                    dcmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                if let Ok(out) = dcmd.output() {
-                    return parse_tsv_db_output(
-                        out.status.success(),
-                        &out.stdout,
-                        &out.stderr,
-                        started,
-                    );
-                }
-            }
-            DbQueryResult {
-                duration_ms: started.elapsed().as_millis() as u64,
-                error: Some(format!("`mysql` not available ({err})")),
-                ..Default::default()
-            }
-        }
+    if let Ok(out) = cli.output() {
+        return parse_tsv_db_output(out.status.success(), &out.stdout, &out.stderr, started);
     }
+
+    DbQueryResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some("Neither `duckdb` CLI nor Python `duckdb` package is installed.".to_string()),
+        ..Default::default()
+    }
+}
+
+fn parse_json_db_output(stdout: &[u8], started: Instant) -> Option<DbQueryResult> {
+    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    let elapsed = started.elapsed().as_millis() as u64;
+    let columns: Vec<String> = val
+        .get("columns")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = val
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| row.as_array())
+                .map(|cells| {
+                    cells
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let null_cells: Vec<Vec<bool>> = val
+        .get("nulls")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| row.as_array())
+                .map(|cells| cells.iter().map(|x| x.as_bool().unwrap_or(false)).collect())
+                .collect()
+        })
+        .unwrap_or_default();
+    let rowcount = val
+        .get("rowcount")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let count = rows.len();
+    let msg = if columns.is_empty() {
+        format!(
+            "OK ({} row(s) affected in {elapsed}ms)",
+            rowcount.unwrap_or(0)
+        )
+    } else {
+        format!("{count} row(s) returned in {elapsed}ms")
+    };
+    Some(DbQueryResult {
+        columns,
+        rows,
+        null_cells,
+        duration_ms: elapsed,
+        affected_rows: rowcount,
+        status_message: msg,
+        error: None,
+    })
 }
 
 fn execute_sqlite_query(target: &str, query: &str, started: Instant) -> DbQueryResult {
@@ -3350,10 +5453,29 @@ fn connect_redis(target: &str) -> Result<(TcpStream, ParsedDbUri), String> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     if !parsed.password.is_empty() {
-        write_resp_command(&mut stream, &["AUTH", &parsed.password]).map_err(|e| e.to_string())?;
-        let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-        if let RespValue::Error(e) = read_resp_value(&mut r)? {
-            return Err(format!("Redis AUTH failed: {e}"));
+        if !parsed.user.is_empty() {
+            write_resp_command(&mut stream, &["AUTH", &parsed.user, &parsed.password])
+                .map_err(|e| e.to_string())?;
+            let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+            if let RespValue::Error(e) = read_resp_value(&mut r)? {
+                // Fallback to legacy single-argument AUTH for Redis < 6
+                if e.to_ascii_lowercase().contains("wrong number of arguments") {
+                    write_resp_command(&mut stream, &["AUTH", &parsed.password])
+                        .map_err(|e2| e2.to_string())?;
+                    if let RespValue::Error(e2) = read_resp_value(&mut r)? {
+                        return Err(format!("Redis AUTH failed: {e2}"));
+                    }
+                } else {
+                    return Err(format!("Redis AUTH failed: {e}"));
+                }
+            }
+        } else {
+            write_resp_command(&mut stream, &["AUTH", &parsed.password])
+                .map_err(|e| e.to_string())?;
+            let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+            if let RespValue::Error(e) = read_resp_value(&mut r)? {
+                return Err(format!("Redis AUTH failed: {e}"));
+            }
         }
     }
     if !parsed.database.is_empty() {
@@ -3453,8 +5575,82 @@ fn execute_redis_query(target: &str, query: &str, started: Instant) -> DbQueryRe
     }
 }
 
-fn fetch_redis_keys_blocking(target: &str, started: Instant) -> (Vec<DbTableEntry>, DbQueryResult) {
-    let (mut stream, _) = match connect_redis(target) {
+fn execute_redis_query_profile(
+    profile: &DbConnectionProfile,
+    query: &str,
+    started: Instant,
+) -> DbQueryResult {
+    let parsed = parse_db_uri(DbEngineKind::Redis, &profile.target);
+    if parsed.port > 0 {
+        let res = execute_redis_query(&profile.target, query, started);
+        if res.error.is_none() || profile.docker_container.is_none() {
+            return res;
+        }
+    }
+    if let Some(container) = &profile.docker_container {
+        let args = split_redis_args(query);
+        for bin in ["redis-cli", "valkey-cli"] {
+            let mut dcmd = Command::new(container_runtime_bin(profile));
+            dcmd.args(["exec", container, bin, "--raw"]);
+            if !parsed.password.is_empty() {
+                dcmd.args(["-a", &parsed.password, "--no-auth-warning"]);
+            }
+            if !parsed.database.is_empty() {
+                dcmd.args(["-n", &parsed.database]);
+            }
+            dcmd.args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                dcmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(out) = dcmd.output() {
+                if out.status.success() {
+                    let lines: Vec<Vec<String>> = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(|l| vec![l.to_string()])
+                        .collect();
+                    let count = lines.len();
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    return DbQueryResult {
+                        columns: vec!["result".to_string()],
+                        rows: lines,
+                        null_cells: Vec::new(),
+                        duration_ms: elapsed,
+                        affected_rows: Some(count),
+                        status_message: format!("{count} line(s) in {elapsed}ms ({bin})"),
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+    execute_redis_query(&profile.target, query, started)
+}
+
+fn fetch_redis_keys_blocking(
+    profile: &DbConnectionProfile,
+    started: Instant,
+) -> (Vec<DbTableEntry>, DbQueryResult) {
+    let parsed = parse_db_uri(DbEngineKind::Redis, &profile.target);
+    if parsed.port == 0 && profile.docker_container.is_some() {
+        let res = execute_redis_query_profile(profile, "SCAN 0 COUNT 150", started);
+        let entries: Vec<DbTableEntry> = res
+            .rows
+            .iter()
+            .skip(1) // first line from redis-cli --raw SCAN is cursor
+            .filter_map(|r| r.first())
+            .filter(|k| !k.is_empty())
+            .map(|k| DbTableEntry {
+                name: k.clone(),
+                kind: DbObjectKind::RedisKey,
+                meta_hint: "key".to_string(),
+            })
+            .collect();
+        return (entries, res);
+    }
+    let (mut stream, _) = match connect_redis(&profile.target) {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -3952,5 +6148,210 @@ mod tests {
         assert!(get_res.error.is_none());
         assert_eq!(get_res.rows[0][0], "hello");
         let _ = server.join();
+    }
+
+    #[test]
+    fn parses_docker_inspect_json_for_all_common_database_engines_and_ignores_non_db() {
+        let raw = r#"[
+            {
+                "Name": "/light-ai-postgres",
+                "Config": {
+                    "Image": "postgres:16-alpine",
+                    "Env": ["POSTGRES_USER=app", "POSTGRES_PASSWORD=pw1", "POSTGRES_DB=lightai"]
+                },
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": "15432"}]}}
+            },
+            {
+                "Name": "/shop-mariadb",
+                "Config": {
+                    "Image": "mariadb:11.4",
+                    "Env": ["MARIADB_ROOT_PASSWORD=rpw", "MARIADB_DATABASE=shop"]
+                },
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"3306/tcp": [{"HostPort": "13306"}]}}
+            },
+            {
+                "Name": "/cache-redis",
+                "Config": {
+                    "Image": "redis:7-alpine",
+                    "Cmd": ["redis-server", "--requirepass", "rsec"],
+                    "Env": []
+                },
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"6379/tcp": [{"HostPort": "16379"}]}}
+            },
+            {
+                "Name": "/docs-mongo",
+                "Config": {
+                    "Image": "mongo:7",
+                    "Env": ["MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=mpw", "MONGO_INITDB_DATABASE=docs"]
+                },
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"27017/tcp": [{"HostPort": "27018"}]}}
+            },
+            {
+                "Name": "/erp-mssql",
+                "Config": {
+                    "Image": "mcr.microsoft.com/mssql/server:2022-latest",
+                    "Env": ["MSSQL_SA_PASSWORD=Strong!Pass1"]
+                },
+                "State": {"Running": false, "Status": "exited"},
+                "NetworkSettings": {"Ports": {"1433/tcp": [{"HostPort": "11433"}]}}
+            },
+            {
+                "Name": "/analytics-ch",
+                "Config": {
+                    "Image": "clickhouse/clickhouse-server:24",
+                    "Env": ["CLICKHOUSE_USER=chuser", "CLICKHOUSE_PASSWORD=chpw", "CLICKHOUSE_DB=events"]
+                },
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"8123/tcp": [{"HostPort": "18123"}]}}
+            },
+            {
+                "Name": "/ora-free",
+                "Config": {
+                    "Image": "gvenzl/oracle-free:23-slim",
+                    "Env": ["ORACLE_PASSWORD=orapw", "ORACLE_DATABASE=FREEPDB1"]
+                },
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"1521/tcp": [{"HostPort": "1521"}]}}
+            },
+            {
+                "Name": "/video-list-db-tunnel-1",
+                "Config": {"Image": "video-list-db-tunnel", "Env": []},
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {}}
+            },
+            {
+                "Name": "/frontend-node",
+                "Config": {"Image": "node:22-bookworm-slim", "Env": []},
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"3000/tcp": [{"HostPort": "3000"}]}}
+            },
+            {
+                "Name": "/video-list-api-1",
+                "Config": {
+                    "Image": "video-list-api",
+                    "Env": ["MYSQL_HOST=db", "MYSQL_DATABASE=videos", "MYSQL_PASSWORD=secret"]
+                },
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "10913"}]}}
+            },
+            {
+                "Name": "/pgadmin-ui",
+                "Config": {"Image": "dpage/pgadmin4:latest", "Env": []},
+                "State": {"Running": true, "Status": "running"},
+                "NetworkSettings": {"Ports": {"80/tcp": [{"HostPort": "5050"}]}}
+            }
+        ]"#;
+
+        let profiles = parse_docker_inspect_json(raw, "docker");
+        assert_eq!(profiles.len(), 7, "expected 7 DB containers, got {profiles:?}");
+
+        assert!(profiles.iter().any(|p| p.kind == DbEngineKind::Postgres
+            && p.docker_container.as_deref() == Some("light-ai-postgres")
+            && p.target == "postgresql://app:pw1@127.0.0.1:15432/lightai"
+            && p.runtime_running == Some(true)));
+        assert!(profiles.iter().any(|p| p.kind == DbEngineKind::MariaDb
+            && p.docker_container.as_deref() == Some("shop-mariadb")
+            && p.target == "mariadb://root:rpw@127.0.0.1:13306/shop"));
+        assert!(profiles.iter().any(|p| p.kind == DbEngineKind::Redis
+            && p.target == "redis://:rsec@127.0.0.1:16379/0"));
+        assert!(profiles.iter().any(|p| p.kind == DbEngineKind::MongoDb
+            && p.target == "mongodb://root:mpw@127.0.0.1:27018/docs"));
+        assert!(profiles.iter().any(|p| p.kind == DbEngineKind::Mssql
+            && p.runtime_running == Some(false)
+            && p.target == "mssql://sa:Strong!Pass1@127.0.0.1:11433/master"));
+        assert!(profiles.iter().any(|p| p.kind == DbEngineKind::ClickHouse
+            && p.target == "clickhouse://chuser:chpw@127.0.0.1:18123/events"));
+        assert!(profiles.iter().any(|p| p.kind == DbEngineKind::Oracle
+            && p.target == "oracle://system:orapw@127.0.0.1:1521/FREEPDB1"));
+    }
+
+    #[test]
+    fn discovers_multi_engine_workspace_configs_and_builds_dialect_queries() {
+        let root = make_temp_db_dir("multi-engine");
+        fs::write(root.join("metrics.duckdb"), b"DUCK").unwrap();
+        fs::write(
+            root.join(".env"),
+            "MONGODB_URI=mongodb://admin:p%40ss@127.0.0.1:27017/crm\nCLICKHOUSE_URL=clickhouse://default@127.0.0.1:8123/logs\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("appsettings.json"),
+            "{\"ConnectionStrings\": {\"Default\": \"Server=localhost,1433;Database=erp;User Id=sa;Password=pw;\"}}",
+        )
+        .unwrap();
+
+        let mut explorer = DatabaseExplorerState::default();
+        explorer.discover_workspace_databases(&root);
+
+        assert!(explorer.profiles.iter().any(|p| p.kind == DbEngineKind::DuckDb));
+        assert!(explorer.profiles.iter().any(|p| p.kind == DbEngineKind::MongoDb));
+        assert!(explorer.profiles.iter().any(|p| p.kind == DbEngineKind::ClickHouse));
+        assert!(explorer.profiles.iter().any(|p| p.kind == DbEngineKind::Mssql
+            && p.target == "mssql://sa:pw@localhost:1433/erp"));
+
+        let parsed = parse_db_uri(DbEngineKind::MongoDb, "mongodb://admin:p%40ss@127.0.0.1:27017/crm");
+        assert_eq!(parsed.password, "p@ss");
+
+        let mongo_q = build_table_browse_query(
+            DbEngineKind::MongoDb,
+            "orders",
+            "{\"status\":\"paid\"}",
+            Some("created_at"),
+            true,
+            25,
+            50,
+            None,
+        );
+        assert!(mongo_q.contains("\"find\":\"orders\""));
+        assert!(mongo_q.contains("\"limit\":25"));
+        assert!(mongo_q.contains("\"skip\":50"));
+
+        let mssql_q = build_table_browse_query(
+            DbEngineKind::Mssql,
+            "Users",
+            "",
+            None,
+            false,
+            20,
+            0,
+            None,
+        );
+        assert!(mssql_q.contains("SELECT * FROM [Users] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 20 ROWS ONLY;"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "live local Docker probe smoke test"]
+    fn live_probe_local_docker_databases_smoke() {
+        let found = discover_runtime_databases();
+        println!("Discovered {} runtime DB profile(s):", found.len());
+        for p in &found {
+            println!(
+                "  - [{} / {}] {} | detail={} | running={:?}",
+                p.kind.label(),
+                p.source.badge(),
+                p.name,
+                p.source_detail,
+                p.runtime_running
+            );
+            if p.runtime_running == Some(true) {
+                let (ok, msg) = test_connection_blocking(p);
+                println!("      test_connection -> ok={ok} msg={msg}");
+                if ok {
+                    let (tables, tbl_res) = fetch_tables_blocking(p);
+                    println!(
+                        "      tables ({} found, err={:?}): {:?}",
+                        tables.len(),
+                        tbl_res.error,
+                        tables.iter().take(8).map(|t| &t.name).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
     }
 }

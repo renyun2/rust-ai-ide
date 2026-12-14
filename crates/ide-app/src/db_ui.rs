@@ -1,4 +1,5 @@
 use crate::canvas::{FontStyle, Rect, SurfaceCanvas};
+use crate::db_explorer::DbDiscoverySource;
 use crate::ide_state::{FocusTarget, HitAction, IdeApplicationState};
 use crate::ide_tools::{
     build_create_table_sql, DbEngineKind, DbModalKind, DbObjectKind, DbRightViewTab,
@@ -73,6 +74,10 @@ impl IdeApplicationState {
             self.db_explorer
                 .discover_workspace_databases(&self.workspace_root);
         }
+        if !self.db_explorer.runtime_discovered {
+            self.db_explorer
+                .discover_runtime_databases_async(self.wakeup_handle());
+        }
         let t = self.theme;
         let (hx, hy) = self.hover_pos;
         let caret_vis = self.caret_visible;
@@ -102,14 +107,28 @@ impl IdeApplicationState {
             .push((add_conn_btn, HitAction::DatabaseOpenAddConnection));
         bx += 28;
 
-        let right_controls_w = 240;
-        let profiles_max_x = (tb.x + tb.w - right_controls_w).max(bx + 120);
+        let right_controls_w = 312;
+        let overflow_btn_w = 64;
+        let profiles_max_x = (tb.x + tb.w - right_controls_w - overflow_btn_w).max(bx + 120);
         let profiles = self.db_explorer.profiles.clone();
+        let mut hidden_count = 0usize;
         for (idx, p) in profiles.iter().enumerate() {
-            let label = format!("{} · {}", p.name, p.source.badge());
+            let prefix = match p.source {
+                DbDiscoverySource::DockerContainer | DbDiscoverySource::PodmanContainer => {
+                    if p.runtime_running == Some(false) {
+                        "○ "
+                    } else {
+                        "🐳 "
+                    }
+                }
+                DbDiscoverySource::LocalService => "● ",
+                _ => "",
+            };
+            let label = format!("{prefix}{} · {}", p.name, p.source.badge());
             let (tw, _) = canvas.measure_text(&label, FontStyle::UiSmall);
-            let w_btn = (tw + 18).clamp(84, 190);
+            let w_btn = (tw + 18).clamp(84, 200);
             if bx + w_btn > profiles_max_x {
+                hidden_count = profiles.len().saturating_sub(idx);
                 break;
             }
             let b = Rect::new(bx, tb.y + 4, w_btn, 22);
@@ -129,7 +148,17 @@ impl IdeApplicationState {
                 b.x + 7,
                 b.y + 4,
                 &label,
-                if sel { 0xFFFFFF } else { t.text_secondary },
+                if sel {
+                    0xFFFFFF
+                } else if matches!(
+                    p.source,
+                    DbDiscoverySource::DockerContainer | DbDiscoverySource::PodmanContainer
+                ) && p.runtime_running == Some(true)
+                {
+                    t.accent_blue
+                } else {
+                    t.text_secondary
+                },
                 w_btn - 14,
                 FontStyle::UiSmall,
             );
@@ -138,12 +167,42 @@ impl IdeApplicationState {
             bx += w_btn + 5;
         }
 
-        // Right toolbar actions: Edit, Test, Refresh, Status
+        if hidden_count > 0 || profiles.len() > 1 {
+            let sw_lbl = if hidden_count > 0 {
+                format!("+{hidden_count} ▾")
+            } else {
+                format!("{} ▾", profiles.len())
+            };
+            let sw_btn = Rect::new(bx, tb.y + 4, 54, 22);
+            if sw_btn.x + sw_btn.w <= tb.x + tb.w - right_controls_w {
+                canvas.stroke_rounded_rect(
+                    sw_btn,
+                    4,
+                    if self.db_explorer.show_profile_switcher {
+                        t.accent_blue
+                    } else {
+                        t.border_color
+                    },
+                    if sw_btn.contains(hx, hy) {
+                        t.popup_hover_bg
+                    } else {
+                        t.window_bg
+                    },
+                );
+                canvas.draw_text_centered(sw_btn, &sw_lbl, t.text_primary, FontStyle::UiSmall);
+                self.hit_regions
+                    .push((sw_btn, HitAction::DatabaseToggleProfileSwitcher));
+            }
+        }
+
+        // Right toolbar actions: Edit, Scan, Test, Refresh
         let mut rx = tb.x + tb.w - 6;
         let refresh_btn = Rect::new(rx - 68, tb.y + 4, 68, 22);
         rx -= 74;
         let test_btn = Rect::new(rx - 62, tb.y + 4, 62, 22);
         rx -= 68;
+        let scan_btn = Rect::new(rx - 74, tb.y + 4, 74, 22);
+        rx -= 80;
         let edit_btn = Rect::new(rx - 52, tb.y + 4, 52, 22);
 
         canvas.stroke_rounded_rect(refresh_btn, 4, t.border_color, t.window_bg);
@@ -169,6 +228,20 @@ impl IdeApplicationState {
         );
         self.hit_regions
             .push((test_btn, HitAction::DatabaseTestConnection));
+
+        canvas.stroke_rounded_rect(scan_btn, 4, t.border_color, t.window_bg);
+        canvas.draw_text_centered(
+            scan_btn,
+            if self.db_explorer.is_discovering {
+                "⏳ 扫描"
+            } else {
+                self.tr("🔍 扫描", "🔍 Scan")
+            },
+            t.warning_yellow,
+            FontStyle::UiSmall,
+        );
+        self.hit_regions
+            .push((scan_btn, HitAction::DatabaseScanSources));
 
         canvas.stroke_rounded_rect(edit_btn, 4, t.border_color, t.window_bg);
         canvas.draw_text_centered(
@@ -212,8 +285,12 @@ impl IdeApplicationState {
         let t = self.theme;
         let mut y = rect.y + 6;
 
-        // Active source detail subtitle
+        // Active source detail subtitle (click to open Data Sources switcher)
         if let Some(prof) = self.db_explorer.active_profile() {
+            let hdr_r = Rect::new(rect.x + 6, y - 1, rect.w - 12, 18);
+            if hdr_r.contains(hx, hy) {
+                canvas.fill_rounded_rect(hdr_r, 3, t.popup_hover_bg);
+            }
             let info = format!(
                 "{} · {}",
                 prof.kind.short_badge(),
@@ -228,9 +305,19 @@ impl IdeApplicationState {
                 y,
                 &info,
                 t.text_muted,
-                rect.w - 16,
+                rect.w - 28,
                 FontStyle::UiSmall,
             );
+            canvas.draw_text_styled(
+                rect.x + rect.w - 18,
+                y,
+                "▾",
+                t.text_muted,
+                14,
+                FontStyle::UiSmall,
+            );
+            self.hit_regions
+                .push((hdr_r, HitAction::DatabaseToggleProfileSwitcher));
         }
         y += 18;
 
@@ -346,6 +433,7 @@ impl IdeApplicationState {
                 let (badge, bcol) = match tbl.kind {
                     DbObjectKind::Table => ("T", t.accent_blue),
                     DbObjectKind::View => ("V", t.syn_function),
+                    DbObjectKind::Collection => ("C", t.run_green),
                     DbObjectKind::RedisKey => ("K", t.warning_yellow),
                 };
                 canvas.draw_text_styled(
@@ -1223,6 +1311,7 @@ impl IdeApplicationState {
             | DbModalKind::ConfirmDeleteRow(_) => (440, 170),
             DbModalKind::NewTable => (680.min((win_w - 40).max(360)), 440.min((win_h - 40).max(300))),
             DbModalKind::AddRow => (560.min((win_w - 40).max(340)), 420.min((win_h - 40).max(260))),
+            DbModalKind::Connection { .. } => (600.min((win_w - 40).max(380)), 386.min((win_h - 40).max(320))),
             _ => (560.min((win_w - 40).max(340)), 320),
         };
         let rect = Rect::new((win_w - mw) / 2, (win_h - mh) / 2, mw, mh);
@@ -1289,20 +1378,31 @@ impl IdeApplicationState {
         let mut y = rect.y + 46;
         match &modal_snapshot.kind {
             DbModalKind::Connection { edit_idx } => {
-                // Engine chips
-                let mut ex = rect.x + 18;
-                for kind in [
-                    DbEngineKind::Sqlite,
-                    DbEngineKind::Postgres,
-                    DbEngineKind::Mysql,
-                    DbEngineKind::Redis,
-                ] {
-                    let b = Rect::new(ex, y, 92, 24);
+                // Engine chips (2 rows x 5 columns for all 10 common database engines)
+                let engines = DbEngineKind::all();
+                let cols_per_row = 5i32;
+                let gap = 6i32;
+                let chip_w = ((mw - 36 - gap * (cols_per_row - 1)) / cols_per_row).max(74);
+                for (i, &kind) in engines.iter().enumerate() {
+                    let row = (i as i32) / cols_per_row;
+                    let col = (i as i32) % cols_per_row;
+                    let b = Rect::new(
+                        rect.x + 18 + col * (chip_w + gap),
+                        y + row * 28,
+                        chip_w,
+                        23,
+                    );
                     let sel = modal_snapshot.conn_kind == kind;
                     canvas.fill_rounded_rect(
                         b,
                         4,
-                        if sel { t.editor_selection_bg } else { t.panel_bg },
+                        if sel {
+                            t.editor_selection_bg
+                        } else if b.contains(hx, hy) {
+                            t.popup_hover_bg
+                        } else {
+                            t.panel_bg
+                        },
                     );
                     canvas.draw_text_centered(
                         b,
@@ -1312,14 +1412,22 @@ impl IdeApplicationState {
                     );
                     self.hit_regions
                         .push((b, HitAction::DatabaseModalSetEngine(kind)));
-                    ex += 100;
                 }
-                y += 34;
+                y += 64;
 
+                let uri_placeholder = modal_snapshot.conn_kind.default_uri_example();
                 let field_specs = [
                     (0usize, self.tr("连接名称", "Name"), "My Database"),
-                    (1usize, self.tr("连接 URI / SQLite 路径", "URI / File Path"), "postgresql://user:pass@localhost:5432/db"),
-                    (2usize, self.tr("Docker 容器名 (可选回退)", "Docker Container (Optional)"), "postgres"),
+                    (
+                        1usize,
+                        self.tr("连接 URI / 文件路径", "URI / File Path"),
+                        uri_placeholder,
+                    ),
+                    (
+                        2usize,
+                        self.tr("Docker / Podman 容器名 (可选回退)", "Docker / Podman Container (Optional)"),
+                        "postgres / mysql / mongo",
+                    ),
                 ];
                 for (fid, lbl, ph) in field_specs {
                     canvas.draw_text_styled(rect.x + 18, y, lbl, t.text_secondary, mw - 36, FontStyle::UiSmall);
@@ -1357,6 +1465,23 @@ impl IdeApplicationState {
                         .push((box_r, HitAction::DatabaseModalFocusField(fid)));
                     y += 50;
                 }
+
+                // Modal inline Test Connection button
+                let test_x = if edit_idx.is_some() {
+                    rect.x + 112
+                } else {
+                    rect.x + 18
+                };
+                let test_b = Rect::new(test_x, rect.y + mh - 38, 92, 26);
+                canvas.stroke_rounded_rect(test_b, 4, t.run_green, t.panel_bg);
+                canvas.draw_text_centered(
+                    test_b,
+                    self.tr("⚡ 测试连接", "⚡ Test"),
+                    t.run_green,
+                    FontStyle::UiSmall,
+                );
+                self.hit_regions
+                    .push((test_b, HitAction::DatabaseModalTestConnection));
 
                 if let Some(idx) = edit_idx {
                     let del_b = Rect::new(rect.x + 18, rect.y + mh - 38, 86, 26);
@@ -1777,5 +1902,139 @@ impl IdeApplicationState {
         );
         self.hit_regions
             .push((submit_r, HitAction::DatabaseModalSubmit));
+    }
+
+    pub(crate) fn render_database_profile_switcher(
+        &mut self,
+        canvas: &mut SurfaceCanvas,
+        win_w: i32,
+        win_h: i32,
+    ) {
+        let t = self.theme;
+        let (hx, hy) = self.hover_pos;
+        let profiles = self.db_explorer.profiles.clone();
+        let row_h = 40i32;
+        let mw = 520.min((win_w - 40).max(320));
+        let max_rows = ((win_h - 140) / row_h).clamp(4, 11) as usize;
+        let list_h = (profiles.len().min(max_rows).max(1) as i32) * row_h;
+        let mh = (78 + list_h).min((win_h - 60).max(180));
+        let rect = Rect::new((win_w - mw) / 2, (win_h - mh) / 2, mw, mh);
+
+        self.active_overlay_rects.push(rect);
+        self.overlay_hit_start = self.overlay_hit_start.min(self.hit_regions.len());
+
+        canvas.fill_rounded_shadow(rect, 10);
+        canvas.fill_rounded_rect(rect, 10, t.popup_bg);
+        canvas.stroke_rounded_rect(rect, 10, t.accent_blue, t.popup_bg);
+
+        let title = format!(
+            "{} ({})",
+            self.tr("数据源与 Docker 数据库", "Data Sources & Docker Databases"),
+            profiles.len()
+        );
+        canvas.draw_text_styled(
+            rect.x + 14,
+            rect.y + 11,
+            &title,
+            t.text_primary,
+            mw - 180,
+            FontStyle::UiBold,
+        );
+
+        let scan_r = Rect::new(rect.x + mw - 160, rect.y + 8, 72, 22);
+        canvas.stroke_rounded_rect(scan_r, 4, t.border_color, t.panel_bg);
+        canvas.draw_text_centered(
+            scan_r,
+            if self.db_explorer.is_discovering {
+                "⏳..."
+            } else {
+                self.tr("🔍 扫描", "🔍 Scan")
+            },
+            t.warning_yellow,
+            FontStyle::UiSmall,
+        );
+        self.hit_regions
+            .push((scan_r, HitAction::DatabaseScanSources));
+
+        let add_r = Rect::new(rect.x + mw - 82, rect.y + 8, 70, 22);
+        canvas.fill_rounded_rect(add_r, 4, t.accent_blue);
+        canvas.draw_text_centered(
+            add_r,
+            self.tr("+ 新建", "+ New"),
+            0xFFFFFF,
+            FontStyle::UiSmall,
+        );
+        self.hit_regions
+            .push((add_r, HitAction::DatabaseOpenAddConnection));
+
+        canvas.fill_rect(
+            Rect::new(rect.x + 10, rect.y + 36, mw - 20, 1),
+            t.border_color,
+        );
+
+        let mut y = rect.y + 42;
+        for (idx, p) in profiles.iter().take(max_rows).enumerate() {
+            let row_r = Rect::new(rect.x + 10, y, mw - 20, row_h - 4);
+            let is_active = idx == self.db_explorer.active_profile_idx;
+            if is_active {
+                canvas.fill_rounded_rect(row_r, 6, blend_rgb(t.popup_bg, t.accent_blue, 0.25));
+            } else if row_r.contains(hx, hy) {
+                canvas.fill_rounded_rect(row_r, 6, t.popup_hover_bg);
+            }
+
+            // Engine badge pill
+            let eng_r = Rect::new(row_r.x + 6, row_r.y + 7, 54, 20);
+            canvas.fill_rounded_rect(eng_r, 4, t.panel_bg);
+            canvas.draw_text_centered(eng_r, p.kind.short_badge(), t.accent_blue, FontStyle::UiSmall);
+
+            // Running / source prefix + name
+            let status_dot = match p.runtime_running {
+                Some(true) => "● ",
+                Some(false) => "○ ",
+                None => "",
+            };
+            let src_icon = match p.source {
+                DbDiscoverySource::DockerContainer | DbDiscoverySource::PodmanContainer => "🐳 ",
+                _ => "",
+            };
+            let title_line = format!("{status_dot}{src_icon}{}", p.name);
+            canvas.draw_text_ellipsis(
+                row_r.x + 68,
+                row_r.y + 3,
+                &title_line,
+                if is_active { 0xFFFFFF } else { t.text_primary },
+                row_r.w - 148,
+                FontStyle::UiBold,
+            );
+            let detail_line = if p.source_detail.is_empty() {
+                p.target.as_str()
+            } else {
+                p.source_detail.as_str()
+            };
+            canvas.draw_text_ellipsis(
+                row_r.x + 68,
+                row_r.y + 19,
+                detail_line,
+                t.text_muted,
+                row_r.w - 148,
+                FontStyle::UiSmall,
+            );
+
+            // Source badge on right
+            let badge_r = Rect::new(row_r.x + row_r.w - 72, row_r.y + 8, 64, 19);
+            canvas.fill_rounded_rect(badge_r, 4, t.window_bg);
+            let badge_col = match p.source {
+                DbDiscoverySource::DockerContainer | DbDiscoverySource::PodmanContainer => {
+                    t.accent_blue
+                }
+                DbDiscoverySource::LocalService => t.run_green,
+                _ => t.text_secondary,
+            };
+            canvas.draw_text_centered(badge_r, p.source.badge(), badge_col, FontStyle::UiSmall);
+
+            self.hit_regions
+                .push((row_r, HitAction::DatabaseSelectProfile(idx)));
+            y += row_h;
+        }
     }
 }

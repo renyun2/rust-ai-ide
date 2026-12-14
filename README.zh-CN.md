@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.7.0"><img alt="Version 0.7.0" src="https://img.shields.io/badge/version-0.7.0-blue" /></a>
+    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.8.0"><img alt="Version 0.8.0" src="https://img.shields.io/badge/version-0.8.0-blue" /></a>
     <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
     <img alt="Platforms Windows | Linux | macOS" src="https://img.shields.io/badge/platform-Windows_%7C_Linux_%7C_macOS-0078D4" />
     <img alt="License MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-green" />
@@ -25,7 +25,7 @@
 
 ## 目录
 
-- [v0.7.0 新特性](#v070-新特性)
+- [v0.8.0 新特性](#v080-新特性)
 - [为什么选择 RI？（核心亮点）](#为什么选择-ri核心亮点)
 - [主流 IDE 横向对比](#主流-ide-横向对比)
 - [内存占用与性能实测](#内存占用与性能实测)
@@ -44,12 +44,11 @@
 
 ---
 
-## v0.7.0 新特性
+## v0.8.0 新特性
 
-- **语义导航与前端工程索引：** `Ctrl+Click` / `Ctrl+B` 通过常驻 LSP（`rust-analyzer`、`vtsls`、`pyright`、`gopls`、`clangd`、`jdtls`）跳转到符号定义与引用，不再弹出全文搜索。Vue、Svelte、Astro、React、Angular 支持跨文件解析，引用弹窗带语法高亮。
-- **编辑器智能与脚本运行按钮：** 补全、参数提示、Quick Fix、内联提示、分屏、多光标、折叠、书签、TODO、本地历史与全局替换。`package.json` scripts、Composer / Deno 任务以及 Makefile / Justfile / Taskfile 目标在行号旁显示运行按钮，点击后在该文件所在目录执行对应命令。
-- **数据库浏览器：** 自动识别 SQLite 文件、`.env`、Docker Compose、Prisma 与 Spring 数据源，可浏览表结构、编辑行数据并使用 SQL 控制台。Redis 使用内置 RESP 客户端。
-- **调试、测试、Git、Agent 与 Islands UI：** 接入 `codelldb`、`js-debug`、`debugpy` 与 Java 的 DAP 传输、测试运行器、三方合并与插件；画布、菜单、项目视图和设置对齐 2025.3 Islands Dark / Light。Agent 历史可搜索，并支持先规划后执行与跨 Agent 交接。
+- **官方渠道剩余额度：** AI 助手为 Cursor、Antigravity、Codex、Claude Code 的官方渠道显示剩余额度，包含 5 小时、周重置和月重置倒计时。检测到第三方 API 渠道时自动隐藏。
+- **Codex 官方模型：** Codex 使用官方 ChatGPT 登录时，模型列表读取 `~/.codex/models_cache.json` 中的可见模型，不再混入 `ccr` / `cc-switch` 第三方目录。
+- **数据库连接：** 内置 PostgreSQL（含 SCRAM-SHA-256）、MySQL/MariaDB、MongoDB、ClickHouse 纯 Rust 协议客户端。自动发现 Docker/Podman 容器与本机服务，可连接 PostgreSQL、MySQL、MariaDB、SQLite、Redis、MongoDB、SQL Server、ClickHouse、Oracle 与 DuckDB，并支持在连接弹窗内测试连接。
 
 ---
 
@@ -124,10 +123,10 @@
 
 | 目标平台 | 发行包文件名 | 包内结构 | 说明 |
 | --- | --- | --- | --- |
-| **Windows x86_64** | `RI-v0.7.0-windows-x86_64.zip` | 单文件 `ide-app.exe`（内置多分辨率图标，无需安装向导） | 原生单可执行文件 |
-| **Linux x86_64** | `RI-v0.7.0-linux-x86_64.tar.gz` | `ide-app`、`rust-ai-ide.png`、`rust-ai-ide.desktop` | 剥离符号原生二进制 + 桌面入口 |
-| **macOS Apple Silicon（`arm64`）** | `RI-v0.7.0-macos-arm64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `aarch64` 应用包 |
-| **macOS Intel（`x86_64`）** | `RI-v0.7.0-macos-x86_64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `x86_64` 应用包 |
+| **Windows x86_64** | `RI-v0.8.0-windows-x86_64.zip` | 单文件 `ide-app.exe`（内置多分辨率图标，无需安装向导） | 原生单可执行文件 |
+| **Linux x86_64** | `RI-v0.8.0-linux-x86_64.tar.gz` | `ide-app`、`rust-ai-ide.png`、`rust-ai-ide.desktop` | 剥离符号原生二进制 + 桌面入口 |
+| **macOS Apple Silicon（`arm64`）** | `RI-v0.8.0-macos-arm64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `aarch64` 应用包 |
+| **macOS Intel（`x86_64`）** | `RI-v0.8.0-macos-x86_64.zip` | `Rust AI IDE.app`（含 `Info.plist` 与 `AppIcon.icns`） | 原生 `x86_64` 应用包 |
 
 无需管理员权限、无注册表残留、无后台自动更新守护进程。
 
@@ -137,9 +136,9 @@
 
 ### 直接使用发行包
 
-- **Windows**：解压 `RI-v0.7.0-windows-x86_64.zip`，双击 `ide-app.exe` 启动，或执行 `.\ide-app.exe --workspace D:\path\to\project`。
-- **Linux**：解压 `RI-v0.7.0-linux-x86_64.tar.gz` 并运行 `./ide-app --workspace /path/to/project`（需系统具备 GTK3 及无衬线/等宽字体）。
-- **macOS**：解压 `RI-v0.7.0-macos-arm64.zip`（或 `x86_64`），将 `Rust AI IDE.app` 拖入 `/Applications`。若首次打开提示 **“Rust AI IDE”已损坏，无法打开** 或无法验证开发者（Gatekeeper 对未公证开源应用拦截），在终端执行以下两条命令清除隔离属性后即可正常打开：
+- **Windows**：解压 `RI-v0.8.0-windows-x86_64.zip`，双击 `ide-app.exe` 启动，或执行 `.\ide-app.exe --workspace D:\path\to\project`。
+- **Linux**：解压 `RI-v0.8.0-linux-x86_64.tar.gz` 并运行 `./ide-app --workspace /path/to/project`（需系统具备 GTK3 及无衬线/等宽字体）。
+- **macOS**：解压 `RI-v0.8.0-macos-arm64.zip`（或 `x86_64`），将 `Rust AI IDE.app` 拖入 `/Applications`。若首次打开提示 **“Rust AI IDE”已损坏，无法打开** 或无法验证开发者（Gatekeeper 对未公证开源应用拦截），在终端执行以下两条命令清除隔离属性后即可正常打开：
   ```bash
   xattr -cr "/Applications/Rust AI IDE.app"
   codesign --force --deep --sign - "/Applications/Rust AI IDE.app"
@@ -334,7 +333,7 @@ rust-ai-ide/
 
 ## 现状
 
-版本 **0.7.0**。已支持 Windows、Linux 与 macOS 原生运行。界面布局、配色与快捷键对齐 IntelliJ IDEA New UI，所有实现均为独立纯 Rust 构建。
+版本 **0.8.0**。已支持 Windows、Linux 与 macOS 原生运行。界面布局、配色与快捷键对齐 IntelliJ IDEA New UI，所有实现均为独立纯 Rust 构建。
 
 ---
 

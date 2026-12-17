@@ -1264,6 +1264,33 @@ pub(crate) fn wrap_md_line_segments(
     out
 }
 
+pub(crate) fn aligned_span_origin_x(
+    canvas: &SurfaceCanvas,
+    text_x: i32,
+    text: &str,
+    spans: &[MdSpan],
+    base_style: FontStyle,
+    max_w: i32,
+    align: MdAlign,
+) -> i32 {
+    if align == MdAlign::Left || max_w <= 0 {
+        return text_x;
+    }
+    let total_w = if text.is_empty() {
+        0
+    } else if spans.is_empty() {
+        canvas.measure_text(text, base_style).0
+    } else {
+        measure_md_spans_x(canvas, text, spans, base_style, usize::MAX)
+    };
+    let free = (max_w - total_w).max(0);
+    match align {
+        MdAlign::Left => text_x,
+        MdAlign::Center => text_x + free / 2,
+        MdAlign::Right => text_x + free,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_md_spans_text(
     canvas: &mut SurfaceCanvas,
@@ -1280,21 +1307,8 @@ pub(crate) fn draw_md_spans_text(
     base_style: FontStyle,
     align: MdAlign,
 ) {
-    let drawn_x = if align == MdAlign::Left {
-        text_x
-    } else {
-        let total_w = if spans.is_empty() {
-            canvas.measure_text(text, base_style).0
-        } else {
-            measure_md_spans_x(canvas, text, spans, base_style, usize::MAX)
-        };
-        let free = (max_w - total_w).max(0);
-        match align {
-            MdAlign::Left => text_x,
-            MdAlign::Center => text_x + free / 2,
-            MdAlign::Right => text_x + free,
-        }
-    };
+    let drawn_x =
+        aligned_span_origin_x(canvas, text_x, text, spans, base_style, max_w, align);
 
     if spans.is_empty() {
         canvas.draw_text_styled(drawn_x, text_y, text, base_color, max_w, base_style);
@@ -1658,6 +1672,134 @@ pub(crate) fn table_row_height(line_count: usize) -> i32 {
     (line_count.max(1) as i32) * 21 + 8
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableTextSegment {
+    pub start_char: usize,
+    pub end_char: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// 表格的可复制文本：同一视觉行用制表符分列，单元格折行用换行，便于粘贴到表格。
+pub(crate) fn table_copy_layout(prepared: &PreparedTableRow) -> (String, Vec<TableTextSegment>) {
+    let cols = if prepared.col_widths.is_empty() {
+        prepared.cells.len().max(1)
+    } else {
+        prepared.col_widths.len()
+    };
+    let lines = prepared.line_count.max(1);
+    let mut out = String::new();
+    let mut segs = Vec::new();
+    let mut char_i = 0usize;
+    for li in 0..lines {
+        for ci in 0..cols {
+            let text = prepared
+                .cells
+                .get(ci)
+                .and_then(|cell_lines| cell_lines.get(li))
+                .map(|(txt, _)| txt.as_str())
+                .unwrap_or("");
+            let start = char_i;
+            char_i += text.chars().count();
+            segs.push(TableTextSegment {
+                start_char: start,
+                end_char: char_i,
+                line: li,
+                col: ci,
+            });
+            out.push_str(text);
+            if ci + 1 < cols {
+                out.push('\t');
+                char_i += 1;
+            }
+        }
+        if li + 1 < lines {
+            out.push('\n');
+            char_i += 1;
+        }
+    }
+    (out, segs)
+}
+
+fn table_column_boxes(prepared: &PreparedTableRow, row_rect: &Rect) -> Vec<(usize, i32, i32)> {
+    let mut out = Vec::new();
+    let mut cx = row_rect.x;
+    let right = row_rect.x + row_rect.w;
+    for (ci, cw) in prepared.col_widths.iter().enumerate() {
+        let actual_w = (*cw).min((right - cx).max(0));
+        if actual_w <= 0 {
+            break;
+        }
+        out.push((ci, cx, actual_w));
+        cx += actual_w;
+    }
+    out
+}
+
+pub(crate) fn hit_test_prepared_table(
+    canvas: &SurfaceCanvas,
+    prepared: &PreparedTableRow,
+    row_rect: &Rect,
+    x: i32,
+    y: i32,
+) -> usize {
+    let (text, segs) = table_copy_layout(prepared);
+    let total = text.chars().count();
+    let boxes = table_column_boxes(prepared, row_rect);
+    if segs.is_empty() || boxes.is_empty() {
+        return 0;
+    }
+    let lines = prepared.line_count.max(1);
+    let rel_y = y - (row_rect.y + 4);
+    let li = if rel_y <= 0 {
+        0
+    } else {
+        (rel_y as usize) / 21
+    }
+    .min(lines - 1);
+    let (ci, cx, actual_w) = boxes
+        .iter()
+        .copied()
+        .find(|(_, bx, bw)| x < bx + bw)
+        .unwrap_or_else(|| *boxes.last().unwrap());
+    let style = if prepared.is_header {
+        FontStyle::ChatBodyBold
+    } else {
+        FontStyle::ChatBody
+    };
+    let align = prepared
+        .alignments
+        .get(ci)
+        .copied()
+        .unwrap_or(MdAlign::Left);
+    let (line_txt, line_spans): (&str, &[MdSpan]) = prepared
+        .cells
+        .get(ci)
+        .and_then(|cell_lines| cell_lines.get(li))
+        .map(|(txt, spans)| (txt.as_str(), spans.as_slice()))
+        .unwrap_or(("", &[]));
+    let text_x = cx + 7;
+    let text_w = (actual_w - 14).max(8);
+    let drawn_x = aligned_span_origin_x(
+        canvas,
+        text_x,
+        line_txt,
+        line_spans,
+        style,
+        text_w,
+        align,
+    );
+    let local = if x <= drawn_x {
+        0
+    } else {
+        hit_test_md_spans_col(canvas, line_txt, line_spans, style, x - drawn_x)
+    };
+    segs.iter()
+        .find(|seg| seg.line == li && seg.col == ci)
+        .map(|seg| (seg.start_char + local).min(seg.end_char))
+        .unwrap_or(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_prepared_table_row(
     canvas: &mut SurfaceCanvas,
@@ -1667,6 +1809,7 @@ pub(crate) fn render_prepared_table_row(
     row_rect: Rect,
     prepared: &PreparedTableRow,
     prose_fg: u32,
+    selection: Option<(usize, usize, u32)>,
 ) {
     let header_bg = if t.kind == ThemeKind::IslandsLight {
         blend_rgb(t.panel_bg, t.accent_blue, 0.08)
@@ -1712,12 +1855,13 @@ pub(crate) fn render_prepared_table_row(
     } else {
         FontStyle::ChatBody
     };
-    let mut cx = row_rect.x;
-    for (ci, cw) in prepared.col_widths.iter().enumerate() {
-        let actual_w = (*cw).min((row_rect.x + row_rect.w - cx).max(0));
-        if actual_w <= 0 {
-            break;
-        }
+    let selection = selection.filter(|(c0, c1, _)| c1 > c0);
+    let segs = if selection.is_some() {
+        table_copy_layout(prepared).1
+    } else {
+        Vec::new()
+    };
+    for (ci, cx, actual_w) in table_column_boxes(prepared, &row_rect) {
         if ci > 0 {
             canvas.fill_rect(Rect::new(cx, row_rect.y, 1, row_rect.h), brd);
         }
@@ -1730,6 +1874,32 @@ pub(crate) fn render_prepared_table_row(
             for (li, (line_txt, line_spans)) in cell_lines.iter().enumerate() {
                 let ly = row_rect.y + 4 + (li as i32) * 21;
                 let cell_rect = Rect::new(cx + 7, ly, (actual_w - 14).max(8), 21);
+                if let Some((c0, c1, bg)) = selection {
+                    if let Some(seg) = segs.iter().find(|seg| seg.line == li && seg.col == ci) {
+                        let ov0 = c0.max(seg.start_char);
+                        let ov1 = c1.min(seg.end_char);
+                        if ov1 > ov0 {
+                            let local0 = ov0 - seg.start_char;
+                            let local1 = ov1 - seg.start_char;
+                            let drawn_x = aligned_span_origin_x(
+                                canvas,
+                                cell_rect.x,
+                                line_txt,
+                                line_spans,
+                                style,
+                                cell_rect.w,
+                                align,
+                            );
+                            let w0 = measure_md_spans_x(canvas, line_txt, line_spans, style, local0);
+                            let w1 = measure_md_spans_x(canvas, line_txt, line_spans, style, local1);
+                            let sx = drawn_x + w0;
+                            let sw = (w1 - w0).max(2).min((cell_rect.x + cell_rect.w - sx).max(0));
+                            if sw > 0 {
+                                canvas.fill_rect(Rect::new(sx, ly, sw, 18), bg);
+                            }
+                        }
+                    }
+                }
                 draw_md_spans_text(
                     canvas,
                     t,
@@ -1751,7 +1921,6 @@ pub(crate) fn render_prepared_table_row(
                 );
             }
         }
-        cx += actual_w;
     }
 }
 
@@ -2343,6 +2512,7 @@ pub(crate) fn render_markdown_preview_body(
                     row_rect,
                     tr,
                     prose_fg,
+                    None,
                 );
             }
         }
@@ -2469,6 +2639,33 @@ fn demo() {}
             b,
             MdBlock::CodeBlock { lang_id: LanguageId::Rust, .. }
         )));
+    }
+
+    #[test]
+    fn table_copy_layout_joins_cells_with_tabs_and_wrapped_lines() {
+        let prepared = PreparedTableRow {
+            is_header: false,
+            row_idx: 1,
+            cells: vec![
+                vec![
+                    ("alpha".to_string(), Vec::new()),
+                    ("more".to_string(), Vec::new()),
+                ],
+                vec![("42".to_string(), Vec::new())],
+            ],
+            col_widths: vec![80, 40],
+            alignments: vec![MdAlign::Left, MdAlign::Right],
+            line_count: 2,
+        };
+        let (text, segs) = table_copy_layout(&prepared);
+        assert_eq!(text, "alpha\t42\nmore\t");
+        assert_eq!(segs[0].start_char, 0);
+        assert_eq!(segs[0].end_char, 5);
+        assert_eq!(segs[1].start_char, 6);
+        assert_eq!(segs[1].end_char, 8);
+        assert_eq!(segs[2].line, 1);
+        assert_eq!(segs[2].start_char, 9);
+        assert_eq!(segs[3].start_char, segs[3].end_char);
     }
 }
 

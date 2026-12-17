@@ -5,9 +5,10 @@ use crate::ide_state::{
 };
 use crate::markdown::{
     draw_list_marker, draw_md_spans_text, heading_font_style, heading_row_height,
-    hit_test_md_spans_col, layout_table_rows, list_marker_width, measure_md_spans_x,
-    parse_markdown_blocks, project_md_spans_slice, render_prepared_table_row, table_row_height,
-    wrap_md_line_segments, MdAlign, MdBlock, MdCalloutKind, MdListKind, PreparedTableRow,
+    hit_test_md_spans_col, hit_test_prepared_table, layout_table_rows, list_marker_width,
+    measure_md_spans_x, parse_markdown_blocks, project_md_spans_slice, render_prepared_table_row,
+    table_copy_layout, table_row_height, wrap_md_line_segments, MdAlign, MdBlock, MdCalloutKind,
+    MdListKind, PreparedTableRow,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use crate::markdown::{MdSpan as ChatTextSpan, MdSpanKind as ChatSpanKind};
@@ -379,6 +380,7 @@ pub(crate) enum CachedChatRow {
     },
     TableRow {
         prepared: PreparedTableRow,
+        copy_text: String,
         is_user: bool,
         bubble_w: i32,
     },
@@ -485,9 +487,10 @@ impl CachedChatRow {
             | Self::LiveThoughtLine(text)
             | Self::LiveStepLine(text)
             | Self::StreamingLine { text, .. }
-            | Self::CodeBlockLine { text, .. } => Some(text.as_str()),
+            |             Self::CodeBlockLine { text, .. } => Some(text.as_str()),
             Self::PatchDiffLine { text, .. } => Some(text.as_str()),
             Self::TurnChangedFileRow { display, .. } => Some(display.as_str()),
+            Self::TableRow { copy_text, .. } => Some(copy_text.as_str()),
             _ => None,
         }
     }
@@ -749,8 +752,10 @@ fn append_message_body_rows_from_parsed(
                     (wrap_w - 8).max(120)
                 };
                 for prepared in layout_table_rows(canvas, alignments, headers, rows, tbl_w) {
+                    let copy_text = table_copy_layout(&prepared).0;
                     out.push(CachedChatRow::TableRow {
                         prepared,
+                        copy_text,
                         is_user,
                         bubble_w,
                     });
@@ -902,6 +907,39 @@ impl IdeApplicationState {
         }
     }
 
+    fn agent_chat_row_text(&self, row: &CachedChatRow) -> String {
+        if let CachedChatRow::BlockquoteLine {
+            is_callout_header: true,
+            callout: Some(kind),
+            text,
+            ..
+        } = row
+        {
+            if text.is_empty() {
+                return kind.label(self.ui_lang).to_string();
+            }
+        }
+        row.copyable_text().unwrap_or("").to_string()
+    }
+
+    fn selection_chars_in_row(&self, row_idx: usize, char_len: usize) -> Option<(usize, usize)> {
+        let ((sr, sc), (er, ec)) = self.agent_chat_selection_ordered()?;
+        if row_idx < sr || row_idx > er {
+            return None;
+        }
+        let c0 = if row_idx == sr { sc.min(char_len) } else { 0 };
+        let c1 = if row_idx == er {
+            ec.min(char_len)
+        } else {
+            char_len
+        };
+        if c1 > c0 {
+            Some((c0, c1))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn copy_agent_chat_selection(&self) -> Option<String> {
         let ((sr, sc), (er, ec)) = self.agent_chat_selection_ordered()?;
         let rows = &self.cached_chat_rows.rows;
@@ -911,7 +949,7 @@ impl IdeApplicationState {
         let end_r = er.min(rows.len() - 1);
         let mut parts = Vec::new();
         for r in sr..=end_r {
-            let txt = rows[r].copyable_text().unwrap_or("");
+            let txt = self.agent_chat_row_text(&rows[r]);
             let chars: Vec<char> = txt.chars().collect();
             let c0 = if r == sr { sc.min(chars.len()) } else { 0 };
             let c1 = if r == end_r {
@@ -946,10 +984,7 @@ impl IdeApplicationState {
             return false;
         }
         let last_idx = rows.len() - 1;
-        let last_len = rows[last_idx]
-            .copyable_text()
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
+        let last_len = self.agent_chat_row_text(&rows[last_idx]).chars().count();
         self.agent_chat_sel_anchor = Some((0, 0));
         self.agent_chat_sel_cursor = Some((last_idx, last_len));
         self.focus = FocusTarget::AgentChatStream;
@@ -987,9 +1022,12 @@ impl IdeApplicationState {
                     None
                 }
             })?;
-        let (_, text_x, row_idx, line_txt, style) = target;
+        let (rect, text_x, row_idx, line_txt, style) = target;
         let rel_x = (x - *text_x).max(0);
         let col = match self.cached_chat_rows.rows.get(*row_idx) {
+            Some(CachedChatRow::TableRow { prepared, .. }) => {
+                hit_test_prepared_table(canvas, prepared, rect, x, y)
+            }
             Some(CachedChatRow::UserLine {
                 text,
                 spans,
@@ -1011,6 +1049,16 @@ impl IdeApplicationState {
             Some(CachedChatRow::HeadingLine {
                 level, text, spans, ..
             }) => hit_test_md_spans_col(canvas, text, spans, heading_font_style(*level), rel_x),
+            Some(CachedChatRow::BlockquoteLine {
+                is_callout_header: true,
+                callout: Some(kind),
+                text,
+                ..
+            }) if text.is_empty() => canvas.measure_caret_col_in_line(
+                kind.label(self.ui_lang),
+                rel_x,
+                FontStyle::ChatMetaBold,
+            ),
             Some(CachedChatRow::ListItemLine { text, spans, .. })
             | Some(CachedChatRow::BlockquoteLine { text, spans, .. })
             | Some(CachedChatRow::StreamingLine { text, spans }) => {
@@ -1030,14 +1078,13 @@ impl IdeApplicationState {
         let Some((row_idx, col)) = self.hit_test_agent_chat_stream(x, y, canvas) else {
             return false;
         };
-        let Some(txt) = self
-            .cached_chat_rows
-            .rows
-            .get(row_idx)
-            .and_then(|r| r.copyable_text())
-        else {
+        let Some(row) = self.cached_chat_rows.rows.get(row_idx) else {
             return false;
         };
+        let txt = self.agent_chat_row_text(row);
+        if txt.is_empty() {
+            return false;
+        }
         let chars: Vec<char> = txt.chars().collect();
         if chars.is_empty() {
             return false;
@@ -1075,8 +1122,7 @@ impl IdeApplicationState {
             .cached_chat_rows
             .rows
             .get(row_idx)
-            .and_then(|r| r.copyable_text())
-            .map(|s| s.chars().count())
+            .map(|r| self.agent_chat_row_text(r).chars().count())
             .unwrap_or(0);
         self.agent_chat_sel_anchor = Some((row_idx, 0));
         self.agent_chat_sel_cursor = Some((row_idx, len));
@@ -3208,12 +3254,32 @@ impl IdeApplicationState {
                     let tx = bx + (*depth as i32) * 8 + 10;
                     if *is_callout_header {
                         if let Some(c) = callout {
+                            let label = c.label(self.ui_lang);
+                            let max_w = (bx + bw - tx).max(32);
+                            self.agent_chat_line_rects.push((
+                                qrect,
+                                tx,
+                                *global_row_idx,
+                                label.to_string(),
+                                FontStyle::ChatMetaBold,
+                            ));
+                            self.draw_selection_highlight_in_row(
+                                canvas,
+                                qrect,
+                                tx,
+                                *global_row_idx,
+                                label,
+                                &[],
+                                false,
+                                max_w,
+                                FontStyle::ChatMetaBold,
+                            );
                             canvas.draw_text_styled(
                                 tx,
                                 cy + 3,
-                                c.label(self.ui_lang),
+                                label,
                                 accent,
-                                (bx + bw - tx).max(32),
+                                max_w,
                                 FontStyle::ChatMetaBold,
                             );
                         }
@@ -3248,6 +3314,7 @@ impl IdeApplicationState {
                 }
                 CachedChatRow::TableRow {
                     prepared,
+                    copy_text,
                     is_user,
                     bubble_w,
                 } => {
@@ -3258,6 +3325,21 @@ impl IdeApplicationState {
                     } else {
                         Rect::new(row_rect.x + 2, cy, (row_rect.w - 4).max(80), row_h)
                     };
+                    let row_style = if prepared.is_header {
+                        FontStyle::ChatBodyBold
+                    } else {
+                        FontStyle::ChatBody
+                    };
+                    self.agent_chat_line_rects.push((
+                        trect,
+                        trect.x,
+                        *global_row_idx,
+                        copy_text.clone(),
+                        row_style,
+                    ));
+                    let selection = self
+                        .selection_chars_in_row(*global_row_idx, copy_text.chars().count())
+                        .map(|(c0, c1)| (c0, c1, self.theme.editor_selection_bg));
                     render_prepared_table_row(
                         canvas,
                         &t,
@@ -3266,6 +3348,7 @@ impl IdeApplicationState {
                         trect,
                         prepared,
                         prose_fg,
+                        selection,
                     );
                 }
                 CachedChatRow::CodeBlockHeader {
@@ -6901,5 +6984,213 @@ mod session_list_tests {
             .hit_regions
             .iter()
             .any(|(_, a)| matches!(a, HitAction::RefreshAgentQuotas)));
+    }
+}
+
+#[cfg(test)]
+mod chat_selection_tests {
+    use super::CachedChatRow;
+    use crate::canvas::{Rect, SurfaceCanvas};
+    use crate::ide_state::IdeApplicationState;
+    use ide_agent_hub::{AgentChatMessage, AgentProviderKind};
+    use ide_core::UiLanguage;
+
+    fn chat_message(role: &str, content: &str) -> AgentChatMessage {
+        AgentChatMessage {
+            role: role.to_string(),
+            agent: AgentProviderKind::CursorCli,
+            content: content.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rendered_table_callout_and_styled_text_can_be_selected() {
+        let unique = format!(
+            "rust_ai_ide_chat_copy_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = IdeApplicationState::new(root.clone());
+        state.ui_lang = UiLanguage::ZhCn;
+        state.right_agent_open = true;
+        state.right_panel_tab = crate::ide_state::RightPanelTab::Chat;
+        state.agent_hub.messages.push(chat_message(
+            "user",
+            "|U|V|\n|---|---|\n|left|right|\n",
+        ));
+        state.agent_hub.messages.push(chat_message(
+            "assistant",
+            "\
+# Title Here
+
+Styled **boldword** and `codeword`.
+
+| **Name** | `code` |
+| :--- | ---: |
+| alpha | 42 |
+
+> [!NOTE]
+> copied body
+",
+        ));
+
+        let mut canvas = SurfaceCanvas::new(1440, 900);
+        let rect = Rect::new(860, 40, 540, 820);
+        state.right_pane_rect = rect;
+        state.render_right_agent_hub(&mut canvas, rect);
+
+        let rows = &state.cached_chat_rows.rows;
+        let heading_idx = rows
+            .iter()
+            .position(|r| matches!(r, CachedChatRow::HeadingLine { text, .. } if text == "Title Here"))
+            .expect("heading row");
+        let prose_idx = rows
+            .iter()
+            .position(|r| {
+                matches!(r, CachedChatRow::AgentLine { text, .. } if text.contains("boldword"))
+            })
+            .expect("styled prose row");
+        let header_idx = rows
+            .iter()
+            .position(|r| {
+                matches!(r, CachedChatRow::TableRow { copy_text, .. } if copy_text.starts_with("Name"))
+            })
+            .expect("table header");
+        let data_idx = rows
+            .iter()
+            .position(|r| {
+                matches!(r, CachedChatRow::TableRow { copy_text, .. } if copy_text.contains("alpha"))
+            })
+            .expect("table data row");
+        let user_idx = rows
+            .iter()
+            .position(|r| {
+                matches!(r, CachedChatRow::TableRow { copy_text, is_user: true, .. } if copy_text.contains("left"))
+            })
+            .expect("user table row");
+        let callout_idx = rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    CachedChatRow::BlockquoteLine {
+                        is_callout_header: true,
+                        ..
+                    }
+                )
+            })
+            .expect("callout header");
+
+        let rect_for = |state: &IdeApplicationState, idx: usize| {
+            state
+                .agent_chat_line_rects
+                .iter()
+                .find(|(_, _, row_idx, _, _)| *row_idx == idx)
+                .map(|(rect, text_x, _, _, _)| (Rect::new(rect.x, rect.y, rect.w, rect.h), *text_x))
+                .unwrap_or_else(|| panic!("missing line rect for row {idx}"))
+        };
+
+        let (heading_rect, heading_x) = rect_for(&state, heading_idx);
+        assert!(state.select_line_in_agent_chat(heading_x + 8, heading_rect.y + 8, &canvas));
+        assert_eq!(
+            state.copy_agent_chat_selection().as_deref(),
+            Some("Title Here")
+        );
+
+        let (prose_rect, prose_x) = rect_for(&state, prose_idx);
+        assert!(state.select_line_in_agent_chat(prose_x + 8, prose_rect.y + 8, &canvas));
+        let prose = state.copy_agent_chat_selection().unwrap();
+        assert!(prose.contains("boldword"));
+        assert!(prose.contains("codeword"));
+        assert!(!prose.contains("**"));
+        assert!(!prose.contains('`'));
+
+        let data_text = match &state.cached_chat_rows.rows[data_idx] {
+            CachedChatRow::TableRow { copy_text, .. } => copy_text.clone(),
+            _ => unreachable!(),
+        };
+        assert!(data_text.contains("alpha"));
+        assert!(data_text.contains("42"));
+        assert!(data_text.contains('\t'));
+        assert!(!data_text.contains('|'));
+        let (data_rect, _) = rect_for(&state, data_idx);
+        let y = data_rect.y + 10;
+        let left = state
+            .hit_test_agent_chat_stream(data_rect.x + 20, y, &canvas)
+            .expect("hit first cell");
+        let right = state
+            .hit_test_agent_chat_stream(data_rect.x + data_rect.w - 16, y, &canvas)
+            .expect("hit last cell");
+        assert_eq!(left.0, data_idx);
+        assert_eq!(right.0, data_idx);
+        let tab_at = data_text.chars().position(|c| c == '\t').unwrap();
+        assert!(
+            left.1 < tab_at && right.1 > tab_at,
+            "drag should cross the column tab, left={left:?} right={right:?} text={data_text}"
+        );
+        state.agent_chat_sel_anchor = Some(left);
+        state.agent_chat_sel_cursor = Some(right);
+        let partial = state.copy_agent_chat_selection().unwrap();
+        let expected: String = data_text.chars().skip(left.1).take(right.1 - left.1).collect();
+        assert_eq!(partial, expected);
+        assert!(partial.contains('\t'));
+        assert!(!partial.contains('|'));
+        assert!(!partial.contains('`'));
+
+        assert!(state.select_word_in_agent_chat(data_rect.x + 20, y, &canvas));
+        assert_eq!(state.copy_agent_chat_selection().as_deref(), Some("alpha"));
+        assert!(state.select_line_in_agent_chat(data_rect.x + 20, y, &canvas));
+        assert_eq!(
+            state.copy_agent_chat_selection().as_deref(),
+            Some(data_text.as_str())
+        );
+
+        let header_text = match &state.cached_chat_rows.rows[header_idx] {
+            CachedChatRow::TableRow { copy_text, .. } => copy_text.clone(),
+            _ => unreachable!(),
+        };
+        assert!(header_text.contains("Name"));
+        assert!(header_text.contains("code"));
+        assert!(header_text.contains('\t'));
+        assert!(!header_text.contains("**"));
+        assert!(!header_text.contains('`'));
+        state.agent_chat_sel_anchor = Some((header_idx, 0));
+        state.agent_chat_sel_cursor = Some((data_idx, data_text.chars().count()));
+        let both_rows = state.copy_agent_chat_selection().unwrap();
+        assert!(both_rows.contains("Name"));
+        assert!(both_rows.contains("alpha"));
+        assert!(both_rows.contains('\n'));
+        assert!(both_rows.contains('\t'));
+
+        state.focus = crate::ide_state::FocusTarget::AgentChatStream;
+        state.render_right_agent_hub(&mut canvas, rect);
+        assert_eq!(
+            state.copy_agent_chat_selection().as_deref(),
+            Some(both_rows.as_str())
+        );
+
+        let (user_rect, _) = rect_for(&state, user_idx);
+        assert!(state.select_line_in_agent_chat(user_rect.x + 20, user_rect.y + 10, &canvas));
+        let user_copied = state.copy_agent_chat_selection().unwrap();
+        assert!(user_copied.contains("left"));
+        assert!(user_copied.contains("right"));
+        assert!(user_copied.contains('\t'));
+
+        let (callout_rect, callout_x) = rect_for(&state, callout_idx);
+        assert!(state.select_line_in_agent_chat(callout_x + 6, callout_rect.y + 8, &canvas));
+        assert_eq!(
+            state.copy_agent_chat_selection().as_deref(),
+            Some("提示 Note")
+        );
+
+        state.handle_mouse_click_with_mods(data_rect.x + 20, y, false, &canvas);
+        assert_eq!(state.agent_chat_sel_anchor.map(|p| p.0), Some(data_idx));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

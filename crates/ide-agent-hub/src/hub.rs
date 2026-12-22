@@ -35,14 +35,13 @@ fn build_turn_file_changes(
 }
 
 /// 恢复上次选中的模型。官方 Codex 渠道只接受官方目录中的模型，避免把第三方目录模型写回列表。
-fn restore_selected_model(reg: &mut AgentRegistration, model: &str) -> bool {
+pub fn restore_selected_model(reg: &mut AgentRegistration, model: &str) -> bool {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lock_official = reg.kind == AgentProviderKind::OpenAiCodexCli
-        && reg.channel_kind == CliChannelKind::Official
-        && !reg.discovered_models.is_empty();
+        && reg.channel_kind == CliChannelKind::Official;
     let listed = reg
         .discovered_models
         .iter()
@@ -949,9 +948,8 @@ impl AgentHub {
             return;
         }
         if let Some(reg) = self.providers.iter_mut().find(|p| p.kind == kind) {
-            reg.active_model = trimmed.clone();
-            if !reg.discovered_models.iter().any(|x| x == &trimmed) {
-                reg.discovered_models.insert(0, trimmed);
+            if !restore_selected_model(reg, &trimmed) {
+                return;
             }
         }
         self.update_registration_status(kind);
@@ -1066,10 +1064,7 @@ impl AgentHub {
             .iter_mut()
             .find(|p| p.kind == decision.provider)
         {
-            if !decision.model.trim().is_empty() {
-                reg.active_model = decision.model.clone();
-                push_unique_model(&mut reg.discovered_models, &decision.model);
-            }
+            restore_selected_model(reg, &decision.model);
             if decision.provider.supports_fast_mode() {
                 reg.fast_mode = decision.fast_mode;
             }
@@ -2703,7 +2698,8 @@ impl AgentHub {
         supports_resume: bool,
         allow_session_resume: bool,
     ) -> (Option<String>, bool, usize) {
-        if !allow_session_resume || !supports_resume {
+        // Codex runs a fresh "exec -" without a resume argument. Include full handoff history.
+        if !allow_session_resume || !supports_resume || kind == AgentProviderKind::OpenAiCodexCli {
             return (None, false, 0);
         }
         // 优先检查当前单槽指针（兼容历史数据及测试显式覆盖）
@@ -3755,7 +3751,11 @@ impl AgentHub {
             &pasted_snippets,
             &meta,
         );
-        let combined_prompt = format!("{sys_prompt}\n\n{user_prompt}");
+        let combined_prompt = if cfg!(windows) && params.kind == AgentProviderKind::GoogleAntigravityAcp {
+            crate::cli_runner::agy_chat_prompt(&sys_prompt, &user_prompt, &prompt)
+        } else {
+            format!("{sys_prompt}\n\n{user_prompt}")
+        };
 
         let inbox = self.async_inbox.clone();
         let sync_inbox = self.async_cli_sync_inbox.clone();
@@ -4188,6 +4188,38 @@ mod tests {
         assert!(!hub.active_model().is_empty());
         hub.select_model_for_active("custom-local-cli-model");
         assert_eq!(hub.active_model(), "custom-local-cli-model");
+    }
+
+    #[test]
+    fn codex_exec_uses_full_handoff_even_with_a_saved_session_id() {
+        let mut hub = AgentHub::new(Path::new("."));
+        let kind = AgentProviderKind::OpenAiCodexCli;
+        let session = hub.active_session_mut();
+        session.cli_session_provider = Some(kind);
+        session.cli_session_id = Some("old-thread".into());
+        session.cli_session_mode = Some(AgentWorkbenchMode::Agent);
+        let resume = AgentHub::resolve_resume_session_for_provider(
+            session, kind, AgentWorkbenchMode::Agent, true, true,
+        );
+        assert_eq!(resume, (None, false, 0));
+    }
+
+    #[test]
+    fn official_codex_rejects_stale_model_preferences_and_manual_selection() {
+        let mut hub = AgentHub::new(Path::new("."));
+        let kind = AgentProviderKind::OpenAiCodexCli;
+        let reg = hub.providers.iter_mut().find(|p| p.kind == kind).unwrap();
+        reg.channel_kind = CliChannelKind::Official;
+        reg.discovered_models = vec!["gpt-test".into()];
+        reg.active_model = "gpt-test".into();
+        let stale = "Google Gemini/gemini-4-argon";
+        assert!(!restore_selected_model(reg, stale));
+        hub.select_model_for_provider(kind, stale.into());
+        let reg = hub.providers.iter_mut().find(|p| p.kind == kind).unwrap();
+        assert_eq!(reg.active_model, "gpt-test");
+        assert_eq!(reg.discovered_models, ["gpt-test"]);
+        reg.channel_kind = CliChannelKind::ThirdPartyApi;
+        assert!(restore_selected_model(reg, stale));
     }
 
     #[test]

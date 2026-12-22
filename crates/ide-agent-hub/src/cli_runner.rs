@@ -1549,6 +1549,39 @@ fn capture_git_mtime_snapshot(root: &Path) -> HashMap<PathBuf, Option<SystemTime
     map
 }
 
+// Reserve room for flags, executable paths and Windows argument quoting.
+const AGY_PROMPT_UNITS: usize = 20_000;
+
+pub(crate) fn agy_chat_prompt(system: &str, user: &str, request: &str) -> String {
+    let prefix = format!("{system}\n\n");
+    let budget = AGY_PROMPT_UNITS.saturating_sub(prefix.encode_utf16().count());
+    if user.encode_utf16().count() <= budget {
+        return prefix + user;
+    }
+
+    // Use the actual request length. Pasted text may itself contain request headings.
+    let notice = "[Earlier context omitted to fit the command line]\n";
+    let Some(context) = user
+        .strip_suffix(request)
+        .and_then(|s| s.strip_suffix("## User Request\n"))
+    else {
+        return prefix + user;
+    };
+    let current = &user[context.len()..];
+    let Some(mut remaining) = budget.checked_sub(notice.len() + current.encode_utf16().count()) else {
+        return prefix + current;
+    };
+    let mut start = context.len();
+    for line in context.split_inclusive('\n').rev() {
+        let Some(left) = remaining.checked_sub(line.encode_utf16().count()) else {
+            break;
+        };
+        remaining = left;
+        start -= line.len();
+    }
+    prefix + notice + &user[start..]
+}
+
 fn spawn_cli_process(
     params: &CliRunParams,
     resolved_model: &str,
@@ -1651,13 +1684,13 @@ fn spawn_cli_process(
                 args.push("--effort".to_string());
                 args.push(eff.to_string());
             }
-            // Windows CreateProcessW 单命令行最大 32,767 字符，安全裁切长上下文
-            let prompt_arg: String = if combined_prompt.chars().count() > 20_000 {
-                combined_prompt.chars().take(20_000).collect()
-            } else {
-                combined_prompt.to_string()
-            };
-            args.push(format!("-p={prompt_arg}"));
+            if cfg!(windows) && combined_prompt.encode_utf16().count() > AGY_PROMPT_UNITS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "本轮请求超出 Antigravity 命令行长度限制，请分段发送或改用文件附件。",
+                ));
+            }
+            args.push(format!("-p={combined_prompt}"));
             spawn_agy_piped_cli(&native_bin, &params.root, &args)
         }
         AgentProviderKind::ClaudeCodeCli => {
@@ -1860,6 +1893,18 @@ pub fn parse_path_and_line_token(token: &str) -> Option<(&str, Option<usize>)> {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn agy_long_chat_keeps_system_recent_context_and_complete_request() {
+        let request = "会话太多怎么办？🚀\n## User Request\n继续";
+        let tail = format!("上一轮回复\n## User Request\n{request}");
+        assert_eq!(agy_chat_prompt("规则", &tail, request), format!("规则\n\n{tail}"));
+        let history = "较早消息🚀\n".repeat(4000);
+        let result = agy_chat_prompt("规则", &(history + &tail), request);
+        assert!(result.starts_with("规则\n\n[Earlier context omitted"));
+        assert!(result.ends_with(&tail));
+        assert!(result.encode_utf16().count() <= AGY_PROMPT_UNITS);
+    }
 
     #[test]
     fn normalize_abs_path_resolves_ancestors_for_missing_files() {

@@ -931,6 +931,12 @@ pub fn detect_pasted_code_snippet(text: &str) -> Option<(String, String, usize)>
     let normalized = text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
     let line_count = lines.len();
+    // Keep the question and its fenced example together in the composer.
+    if let Some((intro, _)) = normalized.split_once("\n```") {
+        if !intro.trim().is_empty() && !intro.trim_start().starts_with("```") {
+            return None;
+        }
+    }
     let total_chars = normalized.chars().count();
     let looks_like_markup = normalized.contains("<template")
         || normalized.contains("</template>")
@@ -1022,6 +1028,12 @@ pub fn detect_pasted_code_snippet(text: &str) -> Option<(String, String, usize)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_question_with_fenced_example_stays_in_composer() {
+        let question = "会话太多会出现这种情况，如何解决\r\n\r\n```code\r\n已接续会话。\r\n暂未看到新的具体指令。\r\n```";
+        assert!(detect_pasted_code_snippet(question).is_none());
+    }
 
     #[test]
     fn test_png_roundtrip_preview_and_pasted_code_detection() {

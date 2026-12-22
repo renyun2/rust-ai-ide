@@ -2863,13 +2863,7 @@ impl IdeApplicationState {
                     .iter_mut()
                     .find(|p| p.kind == pref.kind)
                 {
-                    if !pref.active_model.trim().is_empty() {
-                        reg.active_model = pref.active_model.clone();
-                        ide_agent_hub::cli_discovery::push_unique_model(
-                            &mut reg.discovered_models,
-                            &pref.active_model,
-                        );
-                    }
+                    ide_agent_hub::hub::restore_selected_model(reg, &pref.active_model);
                     reg.fast_mode = pref.fast_mode;
                     reg.reasoning_effort = pref.reasoning_effort;
                 }

@@ -1276,6 +1276,75 @@ fn focus_already_open_project(
     true
 }
 
+fn compute_event_loop_control_flow(
+    windows: &HashMap<WindowId, IdeWindowHost>,
+    close_burst: Option<&(Instant, Vec<PathBuf>)>,
+    ui_test_mode: bool,
+) -> ControlFlow {
+    if ui_test_mode {
+        return ControlFlow::Poll;
+    }
+    let now = Instant::now();
+    let mut soonest: Option<Instant> = None;
+    let mut push_deadline = |dl: Instant| {
+        soonest = Some(match soonest {
+            Some(prev) => prev.min(dl),
+            None => dl,
+        });
+    };
+
+    if let Some((started, _)) = close_burst {
+        push_deadline(*started + Duration::from_millis(800));
+    }
+
+    for host in windows.values() {
+        if host.app_state.window_attention_until.is_some()
+            || host.app_state.external_drag_hover.is_some()
+            || host.app_state.active_ide_drag.is_some()
+        {
+            push_deadline(now + Duration::from_millis(16));
+            break;
+        }
+        if host.is_minimized {
+            continue;
+        }
+        if let Some(anim_interval) = host.app_state.animation_frame_interval(host.is_focused) {
+            if anim_interval <= Duration::from_millis(16) {
+                push_deadline(now + anim_interval);
+            } else {
+                let elapsed = host.app_state.last_spinner_redraw.elapsed();
+                let rem = anim_interval.saturating_sub(elapsed);
+                push_deadline(now + rem.max(Duration::from_millis(16)));
+            }
+        }
+        if host.is_focused {
+            if host.app_state.has_pending_debounce() {
+                let elapsed = host.app_state.last_input_activity.elapsed();
+                let rem = Duration::from_millis(250).saturating_sub(elapsed);
+                push_deadline(now + rem.max(Duration::from_millis(16)));
+            }
+            if host.app_state.has_blinking_caret() {
+                let elapsed = host.app_state.last_input_activity.elapsed();
+                let rem = Duration::from_millis(530).saturating_sub(elapsed);
+                push_deadline(now + rem.max(Duration::from_millis(20)));
+            }
+        } else if !host.idle_trimmed {
+            if let Some(since) = host.unfocused_since {
+                let rem = Duration::from_secs(60).saturating_sub(since.elapsed());
+                push_deadline(now + rem.max(Duration::from_millis(500)));
+            }
+        }
+        if host.app_state.terminal.any_run_active() {
+            push_deadline(now + Duration::from_millis(250));
+        }
+    }
+
+    match soonest {
+        Some(dl) => ControlFlow::WaitUntil(dl),
+        None => ControlFlow::Wait,
+    }
+}
+
 fn schedule_attention_frames(
     windows: &HashMap<WindowId, IdeWindowHost>,
     control_flow: &mut ControlFlow,
@@ -2135,40 +2204,15 @@ fn main() -> Result<()> {
     let mut ui_test_frames: u32 = 0;
     let mut recent_reopen: Option<(WindowId, u32, Instant)> = None;
     let mut close_burst: Option<(Instant, Vec<PathBuf>)> = None;
+    let mut session_dirty = false;
     let mut active_cross_drag: Option<CrossWindowDragState> = None;
 
     event_loop.run(move |event, elwt, control_flow| {
-        let mut any_anim = false;
-        let mut any_active_terminal = false;
-        for host in windows.values() {
-            if !host.is_minimized && host.app_state.has_active_animations() {
-                any_anim = true;
-            }
-            if !host.is_minimized
-                && ((host.app_state.bottom_tool == Some(ToolWindowId::Terminal)
-                    && (host.is_focused
-                        || host
-                            .app_state
-                            .terminal
-                            .active_pty()
-                            .alive
-                            .load(std::sync::atomic::Ordering::Relaxed)))
-                    || host.app_state.terminal.any_run_active())
-            {
-                any_active_terminal = true;
-            }
-        }
-        if ui_test_mode {
-            *control_flow = ControlFlow::Poll;
-        } else if any_anim {
-            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
-        } else if any_active_terminal {
-            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(80));
-        } else {
-            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(260));
-        }
+        *control_flow =
+            compute_event_loop_control_flow(&windows, close_burst.as_ref(), ui_test_mode);
 
-        let mut spawn_pending = |windows: &mut HashMap<WindowId, IdeWindowHost>| {
+        let mut spawn_pending = |windows: &mut HashMap<WindowId, IdeWindowHost>| -> bool {
+            let mut topology_changed = false;
             let mut new_window_requests: Vec<(WindowId, PathBuf)> = Vec::new();
             let mut switch_requests: Vec<(WindowId, PathBuf)> = Vec::new();
             for (&origin_id, host) in windows.iter_mut() {
@@ -2208,6 +2252,7 @@ fn main() -> Result<()> {
                         reveal_ide_window(&mut new_host, !ui_test_mode);
                         windows.insert(new_id, new_host);
                         created_this_batch.insert(new_id);
+                        topology_changed = true;
                         if let Some(origin) = windows.get_mut(&origin_id) {
                             origin.app_state.status_notification = format!(
                                 "{}: {}",
@@ -2245,8 +2290,10 @@ fn main() -> Result<()> {
                     sync_window_title(&origin.window, &mut origin.app_state);
                     origin.pending_redraw = true;
                     origin.window.request_redraw();
+                    topology_changed = true;
                 }
             }
+            topology_changed
         };
 
         match event {
@@ -2255,21 +2302,30 @@ fn main() -> Result<()> {
             }
             Event::UserEvent(IdeWakeupEvent::ExternalOpen(targets)) => {
                 deliver_external_targets(&mut windows, &targets);
-                spawn_pending(&mut windows);
+                if spawn_pending(&mut windows) {
+                    session_dirty = true;
+                }
                 schedule_attention_frames(&windows, control_flow, ui_test_mode);
             }
             Event::UserEvent(IdeWakeupEvent::Wakeup(wid)) => {
                 if let Some(host) = windows.get_mut(&wid) {
-                    if host.drain_pending_win_text() {
-                        host.pending_redraw = true;
+                    let mut changed = host.drain_pending_win_text();
+                    if host.app_state.poll_background_updates() {
+                        sync_window_title(&host.window, &mut host.app_state);
+                        changed = true;
                     }
-                    let _ = host.app_state.poll_background_updates();
-                    sync_window_title(&host.window, &mut host.app_state);
-                    if !host.is_minimized {
+                    let current_rev = host.app_state.active_terminal_revision();
+                    if current_rev != host.last_pty_rev {
+                        host.last_pty_rev = current_rev;
+                        changed = true;
+                    }
+                    if changed && !host.is_minimized {
                         host.pending_redraw = true;
                     }
                 }
-                spawn_pending(&mut windows);
+                if spawn_pending(&mut windows) {
+                    session_dirty = true;
+                }
                 schedule_attention_frames(&windows, control_flow, ui_test_mode);
             }
             Event::MainEventsCleared => {
@@ -2297,7 +2353,9 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                spawn_pending(&mut windows);
+                if spawn_pending(&mut windows) {
+                    session_dirty = true;
+                }
                 schedule_attention_frames(&windows, control_flow, ui_test_mode);
                 if ui_test_mode {
                     if let Some(host) = windows.get_mut(&primary_window_id) {
@@ -2339,16 +2397,18 @@ fn main() -> Result<()> {
                             session_order = keep.clone();
                             remember_open_windows(storage_dir.as_deref(), &keep);
                             close_burst = None;
+                            session_dirty = false;
                         } else {
                             *control_flow =
                                 ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(40));
                         }
-                    } else {
+                    } else if session_dirty {
                         let latest = collect_open_paths(&windows, &session_order);
                         if !same_session(&latest, &session_order) {
                             session_order = latest.clone();
                             remember_open_windows(storage_dir.as_deref(), &latest);
                         }
+                        session_dirty = false;
                     }
                     let mut all_minimized = !windows.is_empty();
                     let mut newly_trimmed_any = false;
@@ -2371,7 +2431,7 @@ fn main() -> Result<()> {
                             sync_window_title(&host.window, &mut host.app_state);
                             need_redraw = true;
                         }
-                        if host.app_state.step_animations() {
+                        if host.app_state.step_animations_for_frame(host.is_focused) {
                             need_redraw = true;
                         }
                         let current_rev = host.app_state.active_terminal_revision();
@@ -2380,6 +2440,7 @@ fn main() -> Result<()> {
                             need_redraw = true;
                         }
                         if host.is_focused
+                            && host.app_state.has_blinking_caret()
                             && host.app_state.last_input_activity.elapsed()
                                 >= Duration::from_millis(530)
                         {
@@ -2394,7 +2455,7 @@ fn main() -> Result<()> {
                         } else if !host.is_focused && !host.idle_trimmed {
                             if host
                                 .unfocused_since
-                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(8))
+                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
                             {
                                 host.surface_canvas.release_idle_framebuffer();
                                 host.app_state.trim_caches_when_background_idle();
@@ -2403,14 +2464,17 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    if newly_trimmed_any {
-                        if all_minimized {
-                            if let Some(first) = windows.values().next() {
-                                first.surface_canvas.trim_text_caches();
-                            }
+                    if newly_trimmed_any && all_minimized {
+                        if let Some(first) = windows.values().next() {
+                            first.surface_canvas.trim_text_caches();
                         }
                         trim_process_working_set();
                     }
+                    *control_flow = compute_event_loop_control_flow(
+                        &windows,
+                        close_burst.as_ref(),
+                        ui_test_mode,
+                    );
                 }
             }
             Event::RedrawRequested(wid) => {
@@ -2528,10 +2592,10 @@ fn main() -> Result<()> {
                         }
                         *control_flow = ControlFlow::Exit;
                     }
-                } else {
-                    spawn_pending(&mut windows);
-                    schedule_attention_frames(&windows, control_flow, ui_test_mode);
+                } else if spawn_pending(&mut windows) {
+                    session_dirty = true;
                 }
+                schedule_attention_frames(&windows, control_flow, ui_test_mode);
             }
             _ => {}
         }
@@ -3902,14 +3966,24 @@ fn dispatch_keyboard_pressed(
                                     .handle_focused_key_nav(TextInputNavAction::DeleteWordForward)
                                     && app_state.focus == FocusTarget::Editor
                                 {
+                                    let before_line = app_state.active_buffer().cursor_line;
                                     app_state.active_buffer_mut().delete_word_forward();
+                                    let after_line = app_state.active_buffer().cursor_line;
+                                    app_state.note_active_buffer_edited_near(before_line.min(after_line));
+                                    app_state.invalidate_active_inlay_hints();
+                                    app_state.schedule_or_refresh_active_buffer_diagnostics();
                                     app_state.ensure_editor_cursor_visible();
                                 }
                             } else if !app_state
                                 .handle_focused_key_nav(TextInputNavAction::DeleteForward)
                                 && app_state.focus == FocusTarget::Editor
                             {
+                                let before_line = app_state.active_buffer().cursor_line;
                                 app_state.active_buffer_mut().delete_forward_at_cursor();
+                                let after_line = app_state.active_buffer().cursor_line;
+                                app_state.note_active_buffer_edited_near(before_line.min(after_line));
+                                app_state.invalidate_active_inlay_hints();
+                                app_state.schedule_or_refresh_active_buffer_diagnostics();
                                 app_state.ensure_editor_cursor_visible();
                             }
                         }
@@ -3952,6 +4026,7 @@ fn dispatch_keyboard_pressed(
                             } else if app_state.focus == FocusTarget::TerminalInput {
                                 app_state.terminal.active_pty_mut().send_raw_bytes(b"\t");
                             } else if app_state.focus == FocusTarget::Editor {
+                                let before_line = app_state.active_buffer().cursor_line;
                                 if shift {
                                     app_state.active_buffer_mut().unindent_selection_or_line();
                                 } else if !app_state.active_buffer().has_selection()
@@ -3966,7 +4041,10 @@ fn dispatch_keyboard_pressed(
                                 } else {
                                     app_state.active_buffer_mut().indent_selection_or_line();
                                 }
-                                app_state.refresh_active_buffer_diagnostics();
+                                let after_line = app_state.active_buffer().cursor_line;
+                                app_state.note_active_buffer_edited_near(before_line.min(after_line));
+                                app_state.invalidate_active_inlay_hints();
+                                app_state.schedule_or_refresh_active_buffer_diagnostics();
                                 app_state.ensure_editor_cursor_visible();
                             }
                         }
@@ -4400,11 +4478,15 @@ fn dispatch_keyboard_pressed(
                                 } else if alt {
                                     app_state.execute_ide_action(IdeAction::ShowIntentionActions);
                                 } else {
+                                    let before_line = app_state.active_buffer().cursor_line;
                                     if app_state.auto_indent_on_enter {
                                         app_state.active_buffer_mut().insert_newline_with_auto_indent();
                                     } else {
                                         app_state.active_buffer_mut().insert_char_at_cursor('\n');
                                     }
+                                    app_state.note_active_buffer_edited_near(before_line);
+                                    app_state.invalidate_active_inlay_hints();
+                                    app_state.schedule_or_refresh_active_buffer_diagnostics();
                                     app_state.ensure_editor_cursor_visible();
                                 }
                             }

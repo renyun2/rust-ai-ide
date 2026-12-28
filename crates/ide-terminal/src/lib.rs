@@ -58,6 +58,20 @@ pub struct TerminalSnapshot {
     pub alt_screen_active: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TerminalViewportSnapshot {
+    pub lines: Vec<StyledTerminalLine>,
+    pub total_lines: usize,
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub scroll_up: usize,
+    pub max_up: usize,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub cursor_visible: bool,
+    pub alt_screen_active: bool,
+}
+
 pub struct LivePtyTab {
     pub title: String,
     pub cwd: PathBuf,
@@ -566,6 +580,10 @@ impl LivePtyTab {
 
     pub fn snapshot(&self) -> TerminalSnapshot {
         self.grid.lock().snapshot()
+    }
+
+    pub fn snapshot_viewport(&self, max_lines: usize) -> TerminalViewportSnapshot {
+        self.grid.lock().snapshot_viewport(self.scroll_offset, max_lines)
     }
 
     pub fn snapshot_lines(&self) -> Vec<StyledTerminalLine> {
@@ -1158,6 +1176,55 @@ impl TerminalGrid {
             cursor_col: self.cursor_col,
             cursor_visible: self.cursor_visible,
             alt_screen_active: self.alt_backup.is_some(),
+        }
+    }
+
+    pub fn snapshot_viewport(&self, scroll_offset: usize, max_lines: usize) -> TerminalViewportSnapshot {
+        let mut last_nonempty = self.cursor_row;
+        for r in (0..self.rows).rev() {
+            let has_text = self.screen[r]
+                .iter()
+                .any(|c| c.width > 0 && c.ch != ' ');
+            if has_text || r == self.cursor_row {
+                last_nonempty = r.max(self.cursor_row);
+                break;
+            }
+        }
+        let alt_screen_active = self.alt_backup.is_some();
+        let sb_len = if alt_screen_active { 0 } else { self.scrollback.len() };
+        let screen_rows = last_nonempty.min(self.rows.saturating_sub(1)) + 1;
+        let total_lines = sb_len + screen_rows;
+        let max_up = total_lines.saturating_sub(max_lines);
+        let scroll_up = scroll_offset.min(max_up);
+        let end_idx = total_lines.saturating_sub(scroll_up);
+        let start_idx = end_idx.saturating_sub(max_lines);
+
+        let mut lines = Vec::with_capacity(end_idx.saturating_sub(start_idx));
+        for idx in start_idx..end_idx {
+            if idx < sb_len {
+                lines.push(self.scrollback[idx].clone());
+            } else {
+                let r = idx - sb_len;
+                let keep_cols = if r == self.cursor_row {
+                    Some(self.cursor_col)
+                } else {
+                    None
+                };
+                lines.push(row_to_styled_line_with_min_col(&self.screen[r], keep_cols));
+            }
+        }
+        let cursor_line = sb_len + self.cursor_row;
+        TerminalViewportSnapshot {
+            lines,
+            total_lines,
+            start_idx,
+            end_idx,
+            scroll_up,
+            max_up,
+            cursor_line,
+            cursor_col: self.cursor_col,
+            cursor_visible: self.cursor_visible,
+            alt_screen_active,
         }
     }
 
@@ -1972,5 +2039,22 @@ mod tests {
 
         assert!(sess.stop_bound_run_configuration(&key_b));
         assert!(!sess.is_run_config_running(&key_b));
+    }
+
+    #[test]
+    fn test_snapshot_viewport_matches_full_snapshot() {
+        let mut grid = TerminalGrid::new(6, 40);
+        let mut parser = VtStreamParser::new();
+        for i in 0..15 {
+            parser.feed(&format!("line_{i}\r\n"), &mut grid);
+        }
+        let full = grid.snapshot();
+        let vp = grid.snapshot_viewport(2, 4);
+        assert_eq!(vp.total_lines, full.lines.len());
+        assert_eq!(vp.end_idx - vp.start_idx, vp.lines.len());
+        assert_eq!(vp.lines.len(), 4);
+        for (i, line) in vp.lines.iter().enumerate() {
+            assert_eq!(line.raw_text(), full.lines[vp.start_idx + i].raw_text());
+        }
     }
 }

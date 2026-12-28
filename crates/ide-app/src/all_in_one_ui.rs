@@ -432,14 +432,25 @@ impl IdeApplicationState {
         if !self.inlay_hints_enabled || self.open_buffers.is_empty() {
             return;
         }
+        if self.wakeup_enabled
+            && self.pending_inlay_hints_refresh
+            && self.last_input_activity.elapsed() < std::time::Duration::from_millis(220)
+            && self
+                .cached_inlay_hints
+                .as_ref()
+                .is_some_and(|(p, _, s, e, _)| p == path && start_line >= *s && end_line <= *e)
+        {
+            return;
+        }
         let needs_recompute = self
             .cached_inlay_hints
             .as_ref()
             .map(|(p, r, s, e, _)| p != path || *r != rev || start_line < *s || end_line > *e)
             .unwrap_or(true);
-        if !needs_recompute {
+        if !needs_recompute && !self.pending_inlay_hints_refresh {
             return;
         }
+        self.pending_inlay_hints_refresh = false;
         let buf = self.active_buffer();
         if buf.is_large_file() || buf.len_bytes() > 512 * 1024 {
             self.cached_inlay_hints = Some((path.to_path_buf(), rev, 0, usize::MAX, Vec::new()));
@@ -461,7 +472,12 @@ impl IdeApplicationState {
     }
 
     pub fn invalidate_active_inlay_hints(&mut self) {
-        self.cached_inlay_hints = None;
+        if self.wakeup_enabled && self.cached_inlay_hints.is_some() {
+            self.pending_inlay_hints_refresh = true;
+        } else {
+            self.cached_inlay_hints = None;
+            self.pending_inlay_hints_refresh = false;
+        }
     }
 
     pub fn inlay_hints_for_line(&self, path: &Path, line_0: usize) -> Vec<LspInlayHint> {

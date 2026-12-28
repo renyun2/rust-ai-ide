@@ -1727,6 +1727,7 @@ pub struct IdeApplicationState {
     pub is_indexing_workspace: Arc<AtomicBool>,
     pub anim_start: Instant,
     pub last_anim_tick: Instant,
+    pub last_spinner_redraw: Instant,
     pub startup_anim_started_at: Option<Instant>,
     pub startup_anim_alpha: f32,
     pub startup_loading_until: Instant,
@@ -1745,17 +1746,23 @@ pub struct IdeApplicationState {
     cached_runnables: Option<(PathBuf, usize, Vec<RunnableGutterEntry>)>,
     cached_structure: Option<(PathBuf, usize, Vec<StructureSymbol>)>,
     cached_fold_regions: Option<(PathBuf, usize, Vec<FoldRegion>)>,
+    cached_fold_line_count: usize,
+    pending_fold_refresh: bool,
     cached_sticky_headers: Option<(PathBuf, usize, usize, Vec<StickyHeaderLine>)>,
     cached_highlight_lines: (PathBuf, usize, HashMap<usize, Vec<HighlightSpan>>),
     cached_highlight_states: (PathBuf, usize, Vec<HighlightState>),
+    highlight_dirty_hint: Option<(PathBuf, usize, usize)>,
     cached_active_defs: RefCell<Option<(PathBuf, usize, Vec<SymbolDefinition>)>>,
     cached_max_editor_line_w: (PathBuf, usize, i32, i32),
+    pending_max_line_w_refresh: bool,
     cached_editor_find: RefCell<Option<EditorFindCache>>,
+    cached_terminal_viewport: Option<TerminalViewportCache>,
     pub pending_file_loads: Vec<PendingFileLoad>,
     pub active_loading_file_id: Option<u64>,
     next_file_load_id: u64,
     pub large_file_async_threshold_bytes: u64,
     pending_diagnostics_refresh: bool,
+    pub(crate) pending_inlay_hints_refresh: bool,
     pub(crate) cached_chat_rows: AgentChatCache,
     pub hit_regions: Vec<(Rect, HitAction)>,
     pub status_notification: String,
@@ -2070,10 +2077,25 @@ fn pick_initial_buffers(workspace_root: &Path, project_tree: &ProjectTreeState) 
     open_buffers
 }
 
+#[derive(Clone)]
 struct TerminalTextLink {
     start_char: usize,
     end_char: usize,
     action: HitAction,
+}
+
+struct TerminalViewportCache {
+    tab_idx: usize,
+    pty_rev: u64,
+    rows: u16,
+    cols: u16,
+    scroll_offset: usize,
+    max_lines: usize,
+    workspace_root: PathBuf,
+    cwd: PathBuf,
+    snapshot: ide_terminal::TerminalViewportSnapshot,
+    raw_texts: Vec<String>,
+    links: Vec<Vec<TerminalTextLink>>,
 }
 
 fn terminal_links_in_line(text: &str, workspace: &Path, cwd: &Path) -> Vec<TerminalTextLink> {
@@ -2141,14 +2163,27 @@ fn terminal_links_in_line(text: &str, workspace: &Path, cwd: &Path) -> Vec<Termi
 }
 
 fn url_scheme_len(chars: &[char], start: usize) -> Option<usize> {
-    let rest: String = chars[start..]
-        .iter()
-        .take(8)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if rest.starts_with("https://") {
+    let slice = &chars[start..];
+    if slice.len() >= 8
+        && slice[0].eq_ignore_ascii_case(&'h')
+        && slice[1].eq_ignore_ascii_case(&'t')
+        && slice[2].eq_ignore_ascii_case(&'t')
+        && slice[3].eq_ignore_ascii_case(&'p')
+        && slice[4].eq_ignore_ascii_case(&'s')
+        && slice[5] == ':'
+        && slice[6] == '/'
+        && slice[7] == '/'
+    {
         Some(8)
-    } else if rest.starts_with("http://") {
+    } else if slice.len() >= 7
+        && slice[0].eq_ignore_ascii_case(&'h')
+        && slice[1].eq_ignore_ascii_case(&'t')
+        && slice[2].eq_ignore_ascii_case(&'t')
+        && slice[3].eq_ignore_ascii_case(&'p')
+        && slice[4] == ':'
+        && slice[5] == '/'
+        && slice[6] == '/'
+    {
         Some(7)
     } else {
         None
@@ -2697,6 +2732,7 @@ impl IdeApplicationState {
             is_indexing_workspace,
             anim_start: now,
             last_anim_tick: now,
+            last_spinner_redraw: now,
             startup_anim_started_at: if wakeup_enabled { Some(now) } else { None },
             startup_anim_alpha: if wakeup_enabled { 1.0 } else { 0.0 },
             startup_loading_until: if wakeup_enabled {
@@ -2719,17 +2755,23 @@ impl IdeApplicationState {
             cached_runnables: None,
             cached_structure: None,
             cached_fold_regions: None,
+            cached_fold_line_count: 0,
+            pending_fold_refresh: false,
             cached_sticky_headers: None,
             cached_highlight_lines: (PathBuf::new(), usize::MAX, HashMap::new()),
             cached_highlight_states: (PathBuf::new(), usize::MAX, Vec::new()),
+            highlight_dirty_hint: None,
             cached_active_defs: RefCell::new(None),
             cached_max_editor_line_w: (PathBuf::new(), usize::MAX, 0, 0),
+            pending_max_line_w_refresh: false,
             cached_editor_find: RefCell::new(None),
+            cached_terminal_viewport: None,
             pending_file_loads: Vec::new(),
             active_loading_file_id: None,
             next_file_load_id: 1,
             large_file_async_threshold_bytes: LARGE_FILE_ASYNC_THRESHOLD_BYTES,
             pending_diagnostics_refresh: false,
+            pending_inlay_hints_refresh: false,
             cached_chat_rows: AgentChatCache::default(),
             terminal_launch_env: Vec::new(),
             external_integration: None,
@@ -3495,7 +3537,10 @@ impl IdeApplicationState {
         self.cached_structure = None;
         self.cached_runnables = None;
         self.cached_fold_regions = None;
+        self.cached_fold_line_count = 0;
+        self.pending_fold_refresh = false;
         self.cached_sticky_headers = None;
+        self.cached_terminal_viewport = None;
         self.cached_chat_rows = AgentChatCache::default();
         self.agent_chat_line_rects.clear();
         self.agent_chat_line_rects.shrink_to_fit();
@@ -3699,6 +3744,145 @@ impl IdeApplicationState {
         attention_frame || self.has_active_animations()
     }
 
+    #[inline]
+    fn has_visible_spinner(&self) -> bool {
+        let now = Instant::now();
+        let startup_busy = self.wakeup_enabled
+            && (now < self.startup_loading_until
+                || !self.git_engine.has_loaded_snapshot
+                || self.is_indexing_workspace.load(Ordering::Acquire));
+        let git_busy_visible = (self.git_engine.is_busy()
+            || (self.wakeup_enabled && !self.git_engine.has_loaded_snapshot))
+            && (self.git_load_alpha > 0.02
+                || (self.pane_is_open(DockPane::Project)
+                    && self.left_tool == Some(ToolWindowId::Commit))
+                || (self.pane_is_open(DockPane::Tooling)
+                    && self.bottom_tool == Some(ToolWindowId::GitLog)));
+        let agent_busy_visible = self.agent_hub.is_busy.load(Ordering::Relaxed)
+            && self.pane_is_open(DockPane::Agent)
+            && self.right_panel_tab == RightPanelTab::Chat
+            && self.agent_hub.is_active_session_busy();
+        let search_busy_visible = self.search_loading
+            && matches!(
+                self.focus,
+                FocusTarget::SearchEverywhereModal
+                    | FocusTarget::FindInFilesModal
+                    | FocusTarget::ReplaceInFilesModal
+            );
+        startup_busy
+            || git_busy_visible
+            || agent_busy_visible
+            || search_busy_visible
+            || self.ai_commit_generating
+            || self.git_install_in_progress
+            || self.git_clone_in_progress
+            || self.cli_install_in_progress.is_some()
+            || !self.pending_file_loads.is_empty()
+            || self.startup_load_alpha > 0.02
+            || self.git_load_alpha > 0.02
+            || self.tree_load_alpha > 0.02
+    }
+
+    /// Returns the desired redraw interval for active animations in this window.
+    /// Smooth alpha fades/attention flashes run at ~60 FPS (`16ms`), while spinner-only
+    /// background states are throttled (`100ms` focused / `320ms` unfocused) so multiple
+    /// windows never saturate the UI thread with full-screen software rasterization.
+    #[inline]
+    pub fn animation_frame_interval(&self, is_focused: bool) -> Option<Duration> {
+        let now = Instant::now();
+        let attention = self
+            .window_attention_until
+            .is_some_and(|until| now < until);
+        if self.startup_anim_started_at.is_some() || self.startup_anim_alpha > 0.01 || attention {
+            return Some(Duration::from_millis(16));
+        }
+        let startup_target = if self.wakeup_enabled
+            && (now < self.startup_loading_until
+                || !self.git_engine.has_loaded_snapshot
+                || self.is_indexing_workspace.load(Ordering::Acquire))
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let git_target = if self.git_engine.is_busy()
+            || (self.wakeup_enabled && !self.git_engine.has_loaded_snapshot)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let tree_target = if self.is_indexing_workspace.load(Ordering::Acquire) {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.startup_load_alpha - startup_target).abs() > 0.01
+            || (self.git_load_alpha - git_target).abs() > 0.01
+            || (self.tree_load_alpha - tree_target).abs() > 0.01
+        {
+            return Some(Duration::from_millis(16));
+        }
+        if self.has_visible_spinner() {
+            return Some(if is_focused {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(320)
+            });
+        }
+        None
+    }
+
+    pub fn step_animations_for_frame(&mut self, is_focused: bool) -> bool {
+        let prev_startup_a = self.startup_anim_alpha;
+        let prev_load_a = self.startup_load_alpha;
+        let prev_git_a = self.git_load_alpha;
+        let prev_tree_a = self.tree_load_alpha;
+        let had_attention = self.window_attention_until.is_some();
+
+        let _ = self.step_animations();
+
+        let has_attention = self.window_attention_until.is_some();
+        let alpha_changed = (self.startup_anim_alpha - prev_startup_a).abs() > 0.001
+            || (self.startup_load_alpha - prev_load_a).abs() > 0.001
+            || (self.git_load_alpha - prev_git_a).abs() > 0.001
+            || (self.tree_load_alpha - prev_tree_a).abs() > 0.001
+            || self.startup_anim_alpha > 0.01
+            || had_attention
+            || has_attention;
+
+        if alpha_changed {
+            self.last_spinner_redraw = Instant::now();
+            return true;
+        }
+        if let Some(interval) = self.animation_frame_interval(is_focused) {
+            if self.last_spinner_redraw.elapsed() >= interval {
+                self.last_spinner_redraw = Instant::now();
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn has_blinking_caret(&self) -> bool {
+        self.active_text_input().is_some()
+            || self.focus == FocusTarget::TerminalInput
+            || (self.focus == FocusTarget::Editor
+                && !self.open_buffers.is_empty()
+                && self.active_editor_diff.is_none()
+                && self.active_media_tab.is_none()
+                && self.active_loading_file_id.is_none())
+    }
+
+    #[inline]
+    pub fn has_pending_debounce(&self) -> bool {
+        self.pending_diagnostics_refresh
+            || self.pending_inlay_hints_refresh
+            || self.pending_fold_refresh
+            || self.pending_max_line_w_refresh
+    }
+
     pub fn switch_workspace(&mut self, new_root: PathBuf) {
         let clean = clean_workspace_path(new_root);
         if !clean.is_dir() {
@@ -3818,8 +4002,15 @@ impl IdeApplicationState {
         self.modal_scroll = 0;
         self.cached_runnables = None;
         self.cached_structure = None;
+        self.cached_fold_regions = None;
+        self.cached_fold_line_count = 0;
+        self.pending_fold_refresh = false;
         self.cached_highlight_lines = (PathBuf::new(), usize::MAX, HashMap::new());
         self.cached_highlight_states = (PathBuf::new(), usize::MAX, Vec::new());
+        self.highlight_dirty_hint = None;
+        self.pending_max_line_w_refresh = false;
+        self.pending_inlay_hints_refresh = false;
+        self.cached_terminal_viewport = None;
         self.project_popup_open = false;
         self.git_branch_popup_open = false;
         self.close_agent_model_popup();
@@ -4050,6 +4241,33 @@ impl IdeApplicationState {
         }
     }
 
+    pub(crate) fn note_active_buffer_edited_near(&mut self, line: usize) {
+        if self.open_buffers.is_empty() {
+            return;
+        }
+        let (path, rev) = {
+            let b = self.active_buffer();
+            (b.path.clone(), b.revision())
+        };
+        let chained = match &self.highlight_dirty_hint {
+            Some((p, tracked_rev, prev_line))
+                if *p == path && rev == tracked_rev.saturating_add(1) =>
+            {
+                Some((*prev_line).min(line))
+            }
+            _ => None,
+        };
+        if let Some(min_line) = chained {
+            self.highlight_dirty_hint = Some((path, rev, min_line));
+        } else if self.cached_highlight_states.0 == path
+            && rev == self.cached_highlight_states.1.saturating_add(1)
+        {
+            self.highlight_dirty_hint = Some((path, rev, line));
+        } else {
+            self.highlight_dirty_hint = None;
+        }
+    }
+
     fn ensure_highlight_lines_cached(
         &mut self,
         path: &PathBuf,
@@ -4057,16 +4275,38 @@ impl IdeApplicationState {
         lang: ide_core::LanguageId,
         visible_lines: &[(usize, String)],
     ) {
+        let dirty_hint = self.highlight_dirty_hint.take();
+        let incremental_from = match dirty_hint {
+            Some((hp, tracked_rev, dirty_line))
+                if hp == *path
+                    && tracked_rev == rev
+                    && self.cached_highlight_states.0 == *path
+                    && self.cached_highlight_states.1 != rev
+                    && self.cached_highlight_states.2.len() > dirty_line =>
+            {
+                Some(dirty_line)
+            }
+            _ => None,
+        };
         if self.cached_highlight_lines.0 != *path || self.cached_highlight_lines.1 != rev {
             self.cached_highlight_lines.0 = path.clone();
             self.cached_highlight_lines.1 = rev;
-            self.cached_highlight_lines.2.clear();
+            if let Some(dirty_line) = incremental_from {
+                self.cached_highlight_lines.2.retain(|&l, _| l < dirty_line);
+            } else {
+                self.cached_highlight_lines.2.clear();
+            }
         }
         if self.cached_highlight_states.0 != *path || self.cached_highlight_states.1 != rev {
-            self.cached_highlight_states.0 = path.clone();
-            self.cached_highlight_states.1 = rev;
-            self.cached_highlight_states.2.clear();
-            self.cached_highlight_states.2.push(HighlightState::default());
+            if let Some(dirty_line) = incremental_from {
+                self.cached_highlight_states.1 = rev;
+                self.cached_highlight_states.2.truncate(dirty_line + 1);
+            } else {
+                self.cached_highlight_states.0 = path.clone();
+                self.cached_highlight_states.1 = rev;
+                self.cached_highlight_states.2.clear();
+                self.cached_highlight_states.2.push(HighlightState::default());
+            }
         }
         if self.cached_highlight_lines.2.len() > 2048 {
             self.cached_highlight_lines.2.clear();
@@ -4148,12 +4388,39 @@ impl IdeApplicationState {
         canvas: &SurfaceCanvas,
     ) -> i32 {
         let is_large = self.active_buffer().is_large_file();
-        let cache_hit = self.cached_max_editor_line_w.0 == *path
-            && self.cached_max_editor_line_w.1 == rev
+        let same_file_and_font = self.cached_max_editor_line_w.0 == *path
             && self.cached_max_editor_line_w.2 == char_w;
-        if cache_hit && !is_large {
+        let cache_hit = same_file_and_font && self.cached_max_editor_line_w.1 == rev;
+        if cache_hit && !is_large && !self.pending_max_line_w_refresh {
             return self.cached_max_editor_line_w.3;
         }
+        if self.wakeup_enabled
+            && !is_large
+            && same_file_and_font
+            && !cache_hit
+            && self.last_input_activity.elapsed() < Duration::from_millis(250)
+        {
+            let buf = self.active_buffer();
+            let total_lines = buf.line_count().max(1);
+            let vis_start = self.scroll_line.min(total_lines - 1);
+            let vis_end = (vis_start + self.editor_visible_lines.max(32)).min(total_lines);
+            let mut max_px = self.cached_max_editor_line_w.3;
+            for idx in vis_start..vis_end {
+                let px = if buf.line_len_chars(idx) > 2048 {
+                    buf.line_display_width_est(idx, char_w)
+                } else {
+                    let s = buf.line_text(idx);
+                    canvas.measure_text(&s, FontStyle::CodeMono).0
+                };
+                if px > max_px {
+                    max_px = px;
+                }
+            }
+            self.cached_max_editor_line_w = (path.clone(), rev, char_w, max_px);
+            self.pending_max_line_w_refresh = true;
+            return max_px;
+        }
+        self.pending_max_line_w_refresh = false;
         if is_large {
             let buf = self.active_buffer();
             let total_lines = buf.line_count().max(1);
@@ -5654,20 +5921,11 @@ impl IdeApplicationState {
         self.lsp_hub.refresh_buffer_diagnostics(&path, lang, &text);
     }
 
-    fn schedule_or_refresh_active_buffer_diagnostics(&mut self) {
-        let should_debounce = self.wakeup_enabled
-            && !self.open_buffers.is_empty()
-            && (self.active_buffer().line_count() > 800
-                || (self.lsp_hub.live_lsp_enabled
-                    && matches!(
-                        self.active_buffer().language,
-                        ide_core::LanguageId::Vue
-                            | ide_core::LanguageId::Svelte
-                            | ide_core::LanguageId::Astro
-                            | ide_core::LanguageId::TypeScript
-                            | ide_core::LanguageId::JavaScript
-                    )));
-        if should_debounce {
+    pub(crate) fn schedule_or_refresh_active_buffer_diagnostics(&mut self) {
+        if self.open_buffers.is_empty() {
+            return;
+        }
+        if self.wakeup_enabled {
             self.pending_diagnostics_refresh = true;
         } else {
             self.refresh_active_buffer_diagnostics();
@@ -10373,6 +10631,26 @@ impl IdeApplicationState {
             self.refresh_active_buffer_diagnostics();
             changed = true;
         }
+        if self.pending_inlay_hints_refresh
+            && self.last_input_activity.elapsed() >= Duration::from_millis(220)
+        {
+            self.pending_inlay_hints_refresh = false;
+            self.cached_inlay_hints = None;
+            changed = true;
+        }
+        if (self.pending_fold_refresh || self.pending_max_line_w_refresh)
+            && self.last_input_activity.elapsed() >= Duration::from_millis(250)
+        {
+            if self.pending_fold_refresh {
+                self.cached_fold_regions = None;
+            }
+            if self.pending_max_line_w_refresh {
+                self.cached_max_editor_line_w.1 = usize::MAX;
+            }
+            self.pending_fold_refresh = false;
+            self.pending_max_line_w_refresh = false;
+            changed = true;
+        }
         if self.agent_hub.poll_inline_edit_result() {
             if let Some(s) = &self.agent_hub.inline_edit {
                 if let Some(err) = &s.error {
@@ -10860,6 +11138,7 @@ impl IdeApplicationState {
             if self.open_buffers.is_empty() || self.active_loading_file_id.is_some() {
                 return;
             }
+            let before_line = self.active_buffer().cursor_line;
             let auto_pair = self.auto_pair_brackets;
             let mut chars = text.chars();
             let single_ch = match (chars.next(), chars.next()) {
@@ -10887,6 +11166,8 @@ impl IdeApplicationState {
                 self.active_buffer_mut().insert_str_at_cursor(text);
                 self.completion_popup = None;
             }
+            let after_line = self.active_buffer().cursor_line;
+            self.note_active_buffer_edited_near(before_line.min(after_line));
             self.invalidate_active_inlay_hints();
             self.schedule_or_refresh_active_buffer_diagnostics();
             self.ensure_editor_cursor_visible();
@@ -10910,11 +11191,14 @@ impl IdeApplicationState {
             if self.open_buffers.is_empty() || self.active_loading_file_id.is_some() {
                 return;
             }
+            let before_line = self.active_buffer().cursor_line;
             let auto_pair = self.auto_pair_brackets;
             self.active_buffer_mut().backspace_with_auto_pair(auto_pair);
             if self.completion_popup.is_some() {
                 self.trigger_code_completion(false);
             }
+            let after_line = self.active_buffer().cursor_line;
+            self.note_active_buffer_edited_near(before_line.min(after_line));
             self.invalidate_active_inlay_hints();
             self.schedule_or_refresh_active_buffer_diagnostics();
             self.ensure_editor_cursor_visible();
@@ -18325,11 +18609,30 @@ impl IdeApplicationState {
                 let list_h = (rect.y + rect.h - list_top - 4).max(row_h);
                 let visible_rows = (list_h / row_h).max(1) as usize;
 
-                // 根据视图范围收集展示条目（Project / Open Files / Changed Files）
+                let total_rows = match self.project_view_scope {
+                    ProjectViewScope::Project => self.project_tree.visible_entries.len(),
+                    ProjectViewScope::OpenFiles => self.open_buffers.len(),
+                    ProjectViewScope::ChangedFiles => self.git_engine.changed_files.len(),
+                };
+                let max_scroll = total_rows.saturating_sub(visible_rows);
+                if let Some(reveal_idx) = self.pending_tree_reveal_idx.take() {
+                    if self.project_view_scope == ProjectViewScope::Project
+                        && (reveal_idx < self.tree_scroll
+                            || reveal_idx >= self.tree_scroll + visible_rows)
+                    {
+                        self.tree_scroll = reveal_idx.saturating_sub(visible_rows / 2);
+                    }
+                }
+                if self.tree_scroll > max_scroll {
+                    self.tree_scroll = max_scroll;
+                }
+
+                // 仅切片当前可视区条目，避免每帧克隆数千条树节点
+                let vis_start = self.tree_scroll.min(total_rows);
+                let vis_end = vis_start.saturating_add(visible_rows).min(total_rows);
                 let scope_entries: Vec<ide_vfs::FileTreeEntry> = match self.project_view_scope {
-                    ProjectViewScope::Project => self.project_tree.visible_entries.clone(),
-                    ProjectViewScope::OpenFiles => self
-                        .open_buffers
+                    ProjectViewScope::Project => self.project_tree.visible_entries[vis_start..vis_end].to_vec(),
+                    ProjectViewScope::OpenFiles => self.open_buffers[vis_start..vis_end]
                         .iter()
                         .map(|b| {
                             let rel = b
@@ -18348,9 +18651,7 @@ impl IdeApplicationState {
                             }
                         })
                         .collect(),
-                    ProjectViewScope::ChangedFiles => self
-                        .git_engine
-                        .changed_files
+                    ProjectViewScope::ChangedFiles => self.git_engine.changed_files[vis_start..vis_end]
                         .iter()
                         .map(|ch| {
                             let rel = ch
@@ -18371,27 +18672,13 @@ impl IdeApplicationState {
                         .collect(),
                 };
 
-                let total_rows = scope_entries.len();
-                let max_scroll = total_rows.saturating_sub(visible_rows);
-                if let Some(reveal_idx) = self.pending_tree_reveal_idx.take() {
-                    if self.project_view_scope == ProjectViewScope::Project
-                        && (reveal_idx < self.tree_scroll
-                            || reveal_idx >= self.tree_scroll + visible_rows)
-                    {
-                        self.tree_scroll = reveal_idx.saturating_sub(visible_rows / 2);
-                    }
-                }
-                if self.tree_scroll > max_scroll {
-                    self.tree_scroll = max_scroll;
-                }
-
-                // 预先索引 Git 变更状态以支持 IDEA 风格文件树色彩标识
-                let git_status_map: HashMap<PathBuf, ide_git::GitFileStatusKind> =
-                    if self.show_git_file_colors {
+                // 预先借用索引 Git 变更状态以支持 IDEA 风格文件树色彩标识（零 PathBuf 克隆）
+                let git_status_map: HashMap<&Path, ide_git::GitFileStatusKind> =
+                    if self.show_git_file_colors && !self.git_engine.changed_files.is_empty() {
                         self.git_engine
                             .changed_files
                             .iter()
-                            .map(|f| (f.path.clone(), f.status))
+                            .map(|f| (f.path.as_path(), f.status))
                             .collect()
                     } else {
                         HashMap::new()
@@ -18420,11 +18707,7 @@ impl IdeApplicationState {
                 }
 
                 let mut y = list_top;
-                for entry in scope_entries
-                    .into_iter()
-                    .skip(self.tree_scroll)
-                    .take(visible_rows)
-                {
+                for entry in scope_entries {
                     let row_rect = Rect::new(rect.x + 6, y, (rect.w - 18).max(20), row_h);
                     let is_active = (!self.open_buffers.is_empty()
                         && !entry.is_dir
@@ -18502,7 +18785,7 @@ impl IdeApplicationState {
                     };
 
                     let git_color = if !entry.is_dir && self.show_git_file_colors {
-                        git_status_map.get(&entry.path).map(|st| match st {
+                        git_status_map.get(entry.path.as_path()).map(|st| match st {
                             ide_git::GitFileStatusKind::Modified => t.syn_function,
                             ide_git::GitFileStatusKind::Added => t.run_green,
                             ide_git::GitFileStatusKind::Untracked => {
@@ -20726,18 +21009,32 @@ impl IdeApplicationState {
         }
 
         let http_reqs_in_buf = http_request_lines_for_buffer(self.active_buffer());
-        // 按 (path, rev) 缓存代码折叠区域，彻底消除每帧全量扫行导致的卡顿
-        let fold_needs_rebuild = match &self.cached_fold_regions {
-            Some((p, r, _)) => *p != buf_path || *r != buf_rev,
-            None => true,
-        };
-        if fold_needs_rebuild {
+        // 按 (path, rev) 缓存代码折叠区域；快速打字期间防抖避免每键扫描全文件
+        let fold_same_path = self
+            .cached_fold_regions
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == buf_path);
+        let fold_exact = self
+            .cached_fold_regions
+            .as_ref()
+            .is_some_and(|(p, r, _)| *p == buf_path && *r == buf_rev);
+        let defer_fold_while_typing = self.wakeup_enabled
+            && fold_same_path
+            && !fold_exact
+            && self.active_buffer().folded_lines.is_empty()
+            && self.last_input_activity.elapsed() < Duration::from_millis(250)
+            && total_lines == self.cached_fold_line_count;
+        if defer_fold_while_typing {
+            self.pending_fold_refresh = true;
+        } else if !fold_exact {
+            self.pending_fold_refresh = false;
             let computed = if self.active_buffer().is_large_file() {
                 Vec::new()
             } else {
                 self.active_buffer().compute_fold_regions()
             };
             self.cached_fold_regions = Some((buf_path.clone(), buf_rev, computed));
+            self.cached_fold_line_count = total_lines;
         }
         let fold_regions: Vec<FoldRegion> = self
             .cached_fold_regions
@@ -21117,8 +21414,12 @@ impl IdeApplicationState {
 
             let col_to_screen_x = |c: &SurfaceCanvas, col: usize| -> i32 {
                 if !vline.is_windowed {
-                    let p: String = line_str.chars().take(col).collect();
-                    let (w, _) = c.measure_text(&p, FontStyle::CodeMono);
+                    let byte_end = line_str
+                        .char_indices()
+                        .nth(col)
+                        .map(|(b, _)| b)
+                        .unwrap_or(line_str.len());
+                    let (w, _) = c.measure_text(&line_str[..byte_end], FontStyle::CodeMono);
                     code_start_x - self.editor_scroll_x + w
                 } else if col <= vline.win_start_col {
                     let delta = (vline.win_start_col - col).min(50_000) as i32;
@@ -21126,8 +21427,12 @@ impl IdeApplicationState {
                 } else {
                     let local_col = col - vline.win_start_col;
                     if local_col <= vline.win_char_len {
-                        let p: String = line_str.chars().take(local_col).collect();
-                        let (w, _) = c.measure_text(&p, FontStyle::CodeMono);
+                        let byte_end = line_str
+                            .char_indices()
+                            .nth(local_col)
+                            .map(|(b, _)| b)
+                            .unwrap_or(line_str.len());
+                        let (w, _) = c.measure_text(&line_str[..byte_end], FontStyle::CodeMono);
                         code_start_x - self.editor_scroll_x + vline.win_start_px + w
                     } else {
                         right_limit + 16
@@ -22520,25 +22825,66 @@ impl IdeApplicationState {
                     self.terminal.active_pty_mut().resize_pty(rows, cols);
                 }
 
-                let (snap, scroll_offset, sel_range) = {
+                let term_tab_idx = self.terminal.active_tab;
+                let (pty_rev, scroll_offset, sel_range) = {
                     let pty = self.terminal.active_pty();
-                    (pty.snapshot(), pty.scroll_offset, pty.selection_range())
+                    (pty.current_revision(), pty.scroll_offset, pty.selection_range())
                 };
-                let total_lines = snap.lines.len();
-                let max_up = total_lines.saturating_sub(max_lines);
-                let scroll_up = scroll_offset.min(max_up);
-                let end_idx = total_lines.saturating_sub(scroll_up);
-                let start_idx = end_idx.saturating_sub(max_lines);
+                let link_root = self.workspace_root.clone();
+                let link_cwd = self.terminal.cwd.clone();
+                let cache_hit = self.cached_terminal_viewport.as_ref().is_some_and(|c| {
+                    c.tab_idx == term_tab_idx
+                        && c.pty_rev == pty_rev
+                        && c.rows == rows
+                        && c.cols == cols
+                        && c.scroll_offset == scroll_offset
+                        && c.max_lines == max_lines
+                        && c.workspace_root == link_root
+                        && c.cwd == link_cwd
+                });
+                if !cache_hit {
+                    let snap = self.terminal.active_pty().snapshot_viewport(max_lines);
+                    let mut raw_texts = Vec::with_capacity(snap.lines.len());
+                    let mut links = Vec::with_capacity(snap.lines.len());
+                    for line in &snap.lines {
+                        let raw = line.raw_text();
+                        links.push(terminal_links_in_line(&raw, &link_root, &link_cwd));
+                        raw_texts.push(raw);
+                    }
+                    self.cached_terminal_viewport = Some(TerminalViewportCache {
+                        tab_idx: term_tab_idx,
+                        pty_rev,
+                        rows,
+                        cols,
+                        scroll_offset,
+                        max_lines,
+                        workspace_root: link_root,
+                        cwd: link_cwd,
+                        snapshot: snap,
+                        raw_texts,
+                        links,
+                    });
+                }
+                let term_cache = self
+                    .cached_terminal_viewport
+                    .as_ref()
+                    .expect("terminal viewport cache populated");
+                let total_lines = term_cache.snapshot.total_lines;
+                let max_up = term_cache.snapshot.max_up;
+                let scroll_up = term_cache.snapshot.scroll_up;
+                let start_idx = term_cache.snapshot.start_idx;
+                let end_idx = term_cache.snapshot.end_idx;
+                let cursor_line = term_cache.snapshot.cursor_line;
+                let cursor_col = term_cache.snapshot.cursor_col;
+                let cursor_visible = term_cache.snapshot.cursor_visible;
                 self.terminal_scroll_anchor_line = start_idx;
 
                 let term_focused = self.focus == FocusTarget::TerminalInput;
                 let text_left = content_rect.x + 12;
                 let right_limit = content_rect.x + content_rect.w - 16;
                 let term_clamp_right = right_limit.max(text_left);
-                let link_root = self.workspace_root.clone();
-                let link_cwd = self.terminal.cwd.clone();
 
-                if snap.lines.is_empty() && term_focused {
+                if total_lines == 0 && term_focused {
                     if self.caret_visible {
                         canvas.fill_rect(
                             Rect::new(text_left, y + 1, 2, line_h - 3),
@@ -22548,9 +22894,9 @@ impl IdeApplicationState {
                     self.ime_spot = (text_left, y + line_h);
                 }
 
-                for idx in start_idx..end_idx {
-                    let line = &snap.lines[idx];
-                    let raw = line.raw_text();
+                for (vis_i, idx) in (start_idx..end_idx).enumerate() {
+                    let line = &term_cache.snapshot.lines[vis_i];
+                    let raw = &term_cache.raw_texts[vis_i];
 
                     // 终端鼠标选区高亮
                     if let Some(((sl, sc), (el, ec))) = sel_range {
@@ -22562,12 +22908,20 @@ impl IdeApplicationState {
                             } else {
                                 char_len
                             };
-                            let p0: String = raw.chars().take(c0).collect();
-                            let p1: String = raw.chars().take(c1).collect();
-                            let x0 = (text_left + canvas.measure_text(&p0, FontStyle::CodeMono).0)
+                            let b0 = raw
+                                .char_indices()
+                                .nth(c0)
+                                .map(|(b, _)| b)
+                                .unwrap_or(raw.len());
+                            let b1 = raw
+                                .char_indices()
+                                .nth(c1)
+                                .map(|(b, _)| b)
+                                .unwrap_or(raw.len());
+                            let x0 = (text_left + canvas.measure_text(&raw[..b0], FontStyle::CodeMono).0)
                                 .clamp(text_left, term_clamp_right);
                             let mut x1 = (text_left
-                                + canvas.measure_text(&p1, FontStyle::CodeMono).0)
+                                + canvas.measure_text(&raw[..b1], FontStyle::CodeMono).0)
                                 .clamp(text_left, term_clamp_right);
                             if idx < el && x1 < right_limit && c1 == char_len {
                                 x1 = (x1 + char_w).min(right_limit);
@@ -22581,26 +22935,31 @@ impl IdeApplicationState {
                         }
                     }
 
-                    let links = terminal_links_in_line(&raw, &link_root, &link_cwd);
                     let mut link_geom = Vec::new();
-                    for link in links {
-                        let prefix: String = raw.chars().take(link.start_char).collect();
-                        let slice: String = raw
-                            .chars()
-                            .skip(link.start_char)
-                            .take(link.end_char.saturating_sub(link.start_char))
-                            .collect();
+                    for link in &term_cache.links[vis_i] {
+                        let b_start = raw
+                            .char_indices()
+                            .nth(link.start_char)
+                            .map(|(b, _)| b)
+                            .unwrap_or(raw.len());
+                        let b_end = raw
+                            .char_indices()
+                            .nth(link.end_char)
+                            .map(|(b, _)| b)
+                            .unwrap_or(raw.len());
+                        let slice = &raw[b_start..b_end];
                         if slice.is_empty() {
                             continue;
                         }
-                        let x0 = text_left + canvas.measure_text(&prefix, FontStyle::CodeMono).0;
+                        let x0 = text_left
+                            + canvas.measure_text(&raw[..b_start], FontStyle::CodeMono).0;
                         if x0 >= right_limit {
                             continue;
                         }
-                        let width = canvas.measure_text(&slice, FontStyle::CodeMono).0.max(4);
+                        let width = canvas.measure_text(slice, FontStyle::CodeMono).0.max(4);
                         let rect = Rect::new(x0, y, (width).min(right_limit - x0).max(4), line_h);
                         let hot = rect.contains(hx, hy);
-                        link_geom.push((rect, slice, link.action, hot));
+                        link_geom.push((rect, slice, link.action.clone(), hot));
                     }
 
                     let mut sx = text_left;
@@ -22623,7 +22982,7 @@ impl IdeApplicationState {
                             canvas.draw_text_styled(
                                 rect.x,
                                 y,
-                                &slice,
+                                slice,
                                 t.syn_function,
                                 rect.w + 4,
                                 FontStyle::CodeMono,
@@ -22637,18 +22996,22 @@ impl IdeApplicationState {
                     }
 
                     // 原生 ConPTY 网格光标渲染与 IME 定位
-                    if idx == snap.cursor_line && term_focused {
+                    if idx == cursor_line && term_focused {
                         let raw_chars = raw.chars().count();
-                        let px_off = if snap.cursor_col <= raw_chars {
-                            let prefix: String = raw.chars().take(snap.cursor_col).collect();
-                            canvas.measure_text(&prefix, FontStyle::CodeMono).0
+                        let px_off = if cursor_col <= raw_chars {
+                            let b_col = raw
+                                .char_indices()
+                                .nth(cursor_col)
+                                .map(|(b, _)| b)
+                                .unwrap_or(raw.len());
+                            canvas.measure_text(&raw[..b_col], FontStyle::CodeMono).0
                         } else {
-                            let full_w = canvas.measure_text(&raw, FontStyle::CodeMono).0;
-                            full_w + (snap.cursor_col - raw_chars) as i32 * char_w
+                            let full_w = canvas.measure_text(raw, FontStyle::CodeMono).0;
+                            full_w + (cursor_col - raw_chars) as i32 * char_w
                         };
                         let caret_x = (text_left + px_off)
                             .clamp(text_left, (right_limit - 3).max(text_left));
-                        if snap.cursor_visible && self.caret_visible {
+                        if cursor_visible && self.caret_visible {
                             canvas.fill_rect(
                                 Rect::new(caret_x, y + 1, 2, line_h - 3),
                                 t.warning_yellow,
@@ -30957,6 +31320,51 @@ mod tests {
             state.cached_structure.as_ref().map(|(_, r, _)| *r),
             Some(initial_rev)
         );
+    }
+
+    #[test]
+    fn incremental_highlight_preserves_prefix_and_spinner_throttles_in_background() {
+        let mut state = IdeApplicationState::new(PathBuf::from("."));
+        let mut canvas = SurfaceCanvas::new(1280, 800);
+        let mut lines = String::new();
+        for i in 0..120 {
+            lines.push_str(&format!("let v{i} = {i};\n"));
+        }
+        state.open_buffers = vec![TextBuffer::from_text(PathBuf::from("demo.rs"), &lines)];
+        state.active_tab = 0;
+        state.scroll_line = 90;
+        state.focus = FocusTarget::Editor;
+        state.render(&mut canvas);
+        assert!(state.cached_highlight_states.2.len() >= 95);
+        assert!(state.cached_highlight_lines.2.contains_key(&90));
+
+        // Typing near line 95 invalidates from line 95 onward while keeping line 90 cached.
+        state.active_buffer_mut().set_cursor(95, 0, false);
+        state.insert_text_at_focus("x");
+        state.render(&mut canvas);
+        assert!(state.cached_highlight_lines.2.contains_key(&90));
+        assert!(state.cached_highlight_lines.2.contains_key(&95));
+
+        // Background busy agent with closed panel triggers 0 redraws; open panel throttles to 100ms/320ms.
+        state.right_agent_open = false;
+        state.agent_hub.set_active_streaming_progress(Some(
+            ide_agent_hub::StreamingAgentProgress::with_phase("working"),
+        ));
+        assert_eq!(state.animation_frame_interval(true), None);
+        state.right_agent_open = true;
+        state.right_panel_tab = RightPanelTab::Chat;
+        assert_eq!(
+            state.animation_frame_interval(true),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            state.animation_frame_interval(false),
+            Some(Duration::from_millis(320))
+        );
+        state.last_spinner_redraw = Instant::now();
+        assert!(!state.step_animations_for_frame(true));
+        state.last_spinner_redraw = Instant::now() - Duration::from_millis(120);
+        assert!(state.step_animations_for_frame(true));
     }
 
     #[test]

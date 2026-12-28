@@ -3268,10 +3268,10 @@ use windows::Win32::Graphics::Gdi::{
     GetCurrentObject, GetObjectW, DIBSECTION, OBJ_BITMAP,
 };
 
-const MEASURE_CACHE_CAP: usize = 16384;
-const LAYOUT_CACHE_CAP: usize = 4096;
-const MASK_CACHE_CAP: usize = 12288;
-const MASK_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const MEASURE_CACHE_CAP: usize = 32768;
+const LAYOUT_CACHE_CAP: usize = 8192;
+const MASK_CACHE_CAP: usize = 24576;
+const MASK_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 const MAX_CACHED_TEXT_BYTES: usize = 512;
 const MAX_PERSISTENT_BITMAP_W: i32 = 2400;
 const MAX_PERSISTENT_BITMAP_H: i32 = 256;
@@ -3967,9 +3967,12 @@ impl DWriteTextEngine {
                         let br = dst.red() as u32;
                         let bg = dst.green() as u32;
                         let bb = dst.blue() as u32;
-                        let nr = ((br * (255 - ar) + fg_r * ar + 127) / 255) as u8;
-                        let ng = ((bg * (255 - ag) + fg_g * ag + 127) / 255) as u8;
-                        let nb = ((bb * (255 - ab) + fg_b * ab + 127) / 255) as u8;
+                        let xr = br * (255 - ar) + fg_r * ar + 128;
+                        let xg = bg * (255 - ag) + fg_g * ag + 128;
+                        let xb = bb * (255 - ab) + fg_b * ab + 128;
+                        let nr = ((xr + (xr >> 8)) >> 8) as u8;
+                        let ng = ((xg + (xg >> 8)) >> 8) as u8;
+                        let nb = ((xb + (xb >> 8)) >> 8) as u8;
                         if let Some(p) = PremultipliedColorU8::from_rgba(nr, ng, nb, 255) {
                             *dst = p;
                         }

@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.8.0"><img alt="Version 0.8.0" src="https://img.shields.io/badge/version-0.8.0-blue" /></a>
+    <a href="https://github.com/renyun2/rust-ai-ide/releases/tag/v0.9.0"><img alt="Version 0.9.0" src="https://img.shields.io/badge/version-0.9.0-blue" /></a>
     <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
     <img alt="Platforms Windows | Linux | macOS" src="https://img.shields.io/badge/platform-Windows_%7C_Linux_%7C_macOS-0078D4" />
     <img alt="License MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-green" />
@@ -25,7 +25,7 @@
 
 ## Contents
 
-- [What's New in v0.8.0](#whats-new-in-v080)
+- [What's New in v0.9.0](#whats-new-in-v090)
 - [Why RI? (Highlights)](#why-ri-highlights)
 - [Comparison with Other IDEs](#comparison-with-other-ides)
 - [Memory & Performance](#memory--performance)
@@ -44,11 +44,11 @@
 
 ---
 
-## What's New in v0.8.0
+## What's New in v0.9.0
 
-- **Official CLI quota:** The AI Assistant shows remaining quota for official Cursor, Antigravity, Codex, and Claude Code channels, with 5-hour, weekly, and monthly reset countdowns. Third-party API channels are detected and hidden.
-- **Official Codex models:** When Codex is signed in through the official ChatGPT channel, the model list is read from `~/.codex/models_cache.json`. Third-party `ccr` / `cc-switch` catalogs stay off that list.
-- **Database connections:** Pure-Rust clients for PostgreSQL (including SCRAM-SHA-256), MySQL/MariaDB, MongoDB, and ClickHouse. Discovers running Docker/Podman containers and local services, and connects PostgreSQL, MySQL, MariaDB, SQLite, Redis, MongoDB, SQL Server, ClickHouse, Oracle, and DuckDB, with an in-dialog connection test.
+- **Multi-window performance & typing responsiveness:** Throttles background spinner animations by panel visibility and window focus, removes idle polling loops, preserves incremental syntax-highlight state above edited lines, and debounces diagnostics, inlay hints, folds, and line-width scans.
+- **Zero-copy terminal & tree rendering:** Extracts viewport-only terminal snapshots with cached link detection, slices visible project-tree entries with borrowed Git-status lookups, expands shared DirectWrite text caches, and defers working-set trimming until all windows are minimized or closed.
+- **CLI chat context & Codex model validation:** Preserves full handoff history for fresh Codex runs, trims older oversized Antigravity context on Windows, rejects invalid Codex models outside the official catalog, and improves official CLI quota probing and native database client support.
 
 ---
 
@@ -123,10 +123,10 @@ RI distributes self-contained portable packages for all three desktop operating 
 
 | Platform | Release Asset | Contents | Notes |
 | --- | --- | --- | --- |
-| **Windows x86_64** | `RI-v0.8.0-windows-x86_64.zip` | Portable `ide-app.exe` (embedded multi-res ICO, no installer wizard) | Single native executable |
-| **Linux x86_64** | `RI-v0.8.0-linux-x86_64.tar.gz` | `ide-app`, `rust-ai-ide.png`, `rust-ai-ide.desktop` | Stripped native binary + desktop entry |
-| **macOS Apple Silicon (`arm64`)** | `RI-v0.8.0-macos-arm64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `aarch64` bundle |
-| **macOS Intel (`x86_64`)** | `RI-v0.8.0-macos-x86_64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `x86_64` bundle |
+| **Windows x86_64** | `RI-v0.9.0-windows-x86_64.zip` | Portable `ide-app.exe` (embedded multi-res ICO, no installer wizard) | Single native executable |
+| **Linux x86_64** | `RI-v0.9.0-linux-x86_64.tar.gz` | `ide-app`, `rust-ai-ide.png`, `rust-ai-ide.desktop` | Stripped native binary + desktop entry |
+| **macOS Apple Silicon (`arm64`)** | `RI-v0.9.0-macos-arm64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `aarch64` bundle |
+| **macOS Intel (`x86_64`)** | `RI-v0.9.0-macos-x86_64.zip` | `Rust AI IDE.app` bundle (`Info.plist` + `AppIcon.icns`) | Native `x86_64` bundle |
 
 Each archive is accompanied by a `.sha256` checksum file. Extract and run — no installer admin prompt, registry bloat, or background updater service.
 
@@ -136,9 +136,9 @@ Each archive is accompanied by a `.sha256` checksum file. Extract and run — no
 
 ### Run from a Release Archive
 
-- **Windows**: Extract `RI-v0.8.0-windows-x86_64.zip` and double-click `ide-app.exe` (or run `.\ide-app.exe --workspace D:\path\to\project`).
-- **Linux**: Extract `RI-v0.8.0-linux-x86_64.tar.gz` and run `./ide-app --workspace /path/to/project` (ensure GTK3 and a sans/mono system font are installed).
-- **macOS**: Extract `RI-v0.8.0-macos-arm64.zip` (or `x86_64`) and move `Rust AI IDE.app` to `/Applications`. If macOS Gatekeeper reports **"Rust AI IDE" is damaged and can't be opened** (due to the browser download quarantine attribute on unsigned/non-notarized open-source builds), clear the quarantine attribute in Terminal before launching:
+- **Windows**: Extract `RI-v0.9.0-windows-x86_64.zip` and double-click `ide-app.exe` (or run `.\ide-app.exe --workspace D:\path\to\project`).
+- **Linux**: Extract `RI-v0.9.0-linux-x86_64.tar.gz` and run `./ide-app --workspace /path/to/project` (ensure GTK3 and a sans/mono system font are installed).
+- **macOS**: Extract `RI-v0.9.0-macos-arm64.zip` (or `x86_64`) and move `Rust AI IDE.app` to `/Applications`. If macOS Gatekeeper reports **"Rust AI IDE" is damaged and can't be opened** (due to the browser download quarantine attribute on unsigned/non-notarized open-source builds), clear the quarantine attribute in Terminal before launching:
   ```bash
   xattr -cr "/Applications/Rust AI IDE.app"
   codesign --force --deep --sign - "/Applications/Rust AI IDE.app"
@@ -333,7 +333,7 @@ rust-ai-ide/
 
 ## Status
 
-Version **0.8.0**. Runs natively on Windows, Linux, and macOS. Visual layout, themes, and keymap follow IntelliJ IDEA New UI; the implementation is independent.
+Version **0.9.0**. Runs natively on Windows, Linux, and macOS. Visual layout, themes, and keymap follow IntelliJ IDEA New UI; the implementation is independent.
 
 ---
 
